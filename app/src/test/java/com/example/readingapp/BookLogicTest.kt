@@ -58,6 +58,19 @@ class BookLogicTest {
         assertEquals(null, epubPosition(0, .5f, 0))
     }
 
+    @Test fun readiumTotalProgressionWinsOverUnequalSpineResourceApproximation() {
+        assertEquals(.73f, readiumProgress("epub", .73, 0, .95, 5), .0001f)
+        assertEquals(.39f, readiumProgress("epub", null, 1, .95, 5), .0001f)
+        assertEquals(0f, readiumProgress("pdf", null, 0, null, 0), .0001f)
+        assertEquals(0f, readiumProgress("pdf", 0.0, 0, null, 1), .0001f)
+    }
+
+    @Test fun staleSearchRequestsCannotMutateNewQueryResults() {
+        assertEquals(true, isCurrentSearchRequest(2, 2, "new", "new"))
+        assertEquals(false, isCurrentSearchRequest(1, 2, "old", "new"))
+        assertEquals(false, isCurrentSearchRequest(2, 2, "old", "new"))
+    }
+
     private fun book(progress: Float = 0f, saved: Boolean = false, format: String = "epub") =
         Book("id", "Title", "Author", "/book", format, progress = progress, saved = saved)
 }

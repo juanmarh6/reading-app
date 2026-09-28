@@ -35,7 +35,6 @@ import com.example.readingapp.CatalogScreen
 import com.example.readingapp.ui.detail.BookDetailScreen
 import com.example.readingapp.ui.detail.MetadataUiState
 import com.example.readingapp.ui.home.HomeScreen
-import com.example.readingapp.ReaderScreen
 import com.example.readingapp.ui.settings.SettingsScreen
 import com.example.readingapp.ui.theme.AppTheme
 import kotlinx.coroutines.Dispatchers
@@ -77,7 +76,6 @@ private fun AppRoot() {
     val metadataStates = remember { mutableStateMapOf<String, MetadataUiState>() }
     val metadataJobs = remember { mutableMapOf<String, kotlinx.coroutines.Job>() }
     var selected by remember { mutableStateOf<Book?>(null) }
-    var reading by remember { mutableStateOf(false) }
     var destination by rememberSaveable { mutableStateOf(Destination.HOME) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
@@ -89,23 +87,16 @@ private fun AppRoot() {
         }
     }
     val current = selected?.let { saved -> books.firstOrNull { it.id == saved.id } ?: saved }
-    BackHandler(reading || selected != null || destination != Destination.HOME) {
-        when { reading -> reading = false; selected != null -> selected = null; else -> destination = Destination.HOME }
-    }
-    if (current != null && reading) {
-        ReaderScreen(current, onBack = { reading = false }, onPage = { page, count -> scope.launch {
-            dao.updatePage(current.id, page)
-            dao.updateProgress(current.id, if (count <= 1) 0f else page.toFloat() / (count - 1))
-        } }, onEpubPosition = { chapter, offset, count ->
-            epubPosition(chapter, offset, count)?.let { position ->
-                scope.launch { dao.updateEpubPosition(current.id, position.chapterIndex, position.itemFraction, position.progress, count) }
-            }
-        })
-        return
+    BackHandler(selected != null || destination != Destination.HOME) {
+        when { selected != null -> selected = null; else -> destination = Destination.HOME }
     }
     if (current != null) {
         BookDetailScreen(current, metadataStates[current.id] ?: MetadataUiState.UNAVAILABLE,
-            onBack = { selected = null }, onOpen = { reading = true; scope.launch { dao.markOpened(current.id, System.currentTimeMillis()) } },
+            onBack = { selected = null }, onOpen = {
+                scope.launch { dao.markOpened(current.id, System.currentTimeMillis()) }
+                context.startActivity(android.content.Intent(context, com.example.readingapp.ui.reader.BookReaderActivity::class.java)
+                    .putExtra(com.example.readingapp.ui.reader.BookReaderActivity.EXTRA_BOOK_ID, current.id))
+            },
             onSaved = { scope.launch { dao.setSaved(current.id, it) } },
             onFinished = { scope.launch { dao.updateProgress(current.id, if (it) 1f else 0f) } },
             onRetryMetadata = { enrichMetadata(current, service, dao, metadataStates, metadataJobs, scope) })

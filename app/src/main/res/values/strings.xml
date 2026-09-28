@@ -106,6 +106,7 @@
     <string name="metadata_pending">Buscando datos de edición…</string>
     <string name="metadata_unavailable">No hay datos adicionales disponibles.</string>
     <string name="reader_settings_epub_only">Estos ajustes tipográficos se aplican únicamente a EPUB.</string>
+    <string name="reader_pdf_appearance_note">El PDF conserva la tipografía y los colores definidos por el documento.</string>
     <string name="reader_loading">Preparando el libro…</string>
     <string name="retry">Reintentar</string>
     <string name="toggle_layout">Cambiar diseño de biblioteca</string>
@@ -137,4 +138,16 @@
     <string name="reader_back">Volver: %1$s</string>
     <string name="book_accessibility_label">%1$s, %2$s</string>
     <string name="book_row_description">%1$s · %2$s</string>
+    <string name="reader_contents">Contenido y marcadores</string>
+    <string name="reader_bookmark">Agregar marcador</string>
+    <string name="close_reader_controls">Cerrar controles</string>
+    <string name="reader_search">Buscar en el libro</string>
+    <string name="reader_search_hint">Palabra o frase</string>
+    <string name="reader_search_action">Buscar</string>
+    <string name="reader_search_empty">No hay resultados para esta búsqueda.</string>
+    <string name="remove_bookmark">Quitar</string>
+    <string name="reader_search_unavailable">La búsqueda no está disponible para este libro.</string>
+    <string name="reader_chapter_progress">%1$s · %2$d%%</string>
+    <string name="reader_font_decrease">Reducir texto</string>
+    <string name="reader_font_increase">Aumentar texto</string>
 </resources>

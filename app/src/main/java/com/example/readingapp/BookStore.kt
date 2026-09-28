@@ -10,20 +10,29 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 @Entity(tableName = "books")
-data class Book(@PrimaryKey val id: String, val title: String, val author: String, val filePath: String, val format: String, val coverPath: String? = null, val progress: Float = 0f, val currentPage: Int = 0, val saved: Boolean = false, val importedAt: Long = System.currentTimeMillis(), val lastOpenedAt: Long? = null, val isbn: String? = null, val publisher: String? = null, val description: String? = null, val year: String? = null, val readerOffset: Float? = null)
+data class Book(@PrimaryKey val id: String, val title: String, val author: String, val filePath: String, val format: String, val coverPath: String? = null, val progress: Float = 0f, val currentPage: Int = 0, val saved: Boolean = false, val importedAt: Long = System.currentTimeMillis(), val lastOpenedAt: Long? = null, val isbn: String? = null, val publisher: String? = null, val description: String? = null, val year: String? = null, val readerOffset: Float? = null, val readiumLocatorJson: String? = null)
+
+@Entity(tableName = "reader_bookmarks", primaryKeys = ["bookId", "locatorJson"], foreignKeys = [ForeignKey(entity = Book::class, parentColumns = ["id"], childColumns = ["bookId"], onDelete = ForeignKey.CASCADE)], indices = [Index("bookId")])
+data class ReaderBookmark(val bookId: String, val locatorJson: String, val title: String, val createdAt: Long = System.currentTimeMillis())
 
 @Dao interface BookDao {
     @Query("SELECT * FROM books ORDER BY title") fun observeAll(): Flow<List<Book>>
+    @Query("SELECT * FROM books WHERE id = :id") suspend fun getById(id: String): Book?
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun put(book: Book)
+    @Query("DELETE FROM books WHERE id = :id") suspend fun deleteById(id: String)
     @Query("UPDATE books SET progress = :progress WHERE id = :id") suspend fun updateProgress(id: String, progress: Float)
     @Query("UPDATE books SET currentPage = :page WHERE id = :id") suspend fun updatePage(id: String, page: Int)
     @Query("UPDATE books SET currentPage = :chapter, readerOffset = :offset, progress = :progress WHERE id = :id AND :chapterCount > 0") suspend fun updateEpubPosition(id: String, chapter: Int, offset: Float, progress: Float, chapterCount: Int)
+    @Query("UPDATE books SET readiumLocatorJson = :locatorJson, progress = :progress, currentPage = :page, readerOffset = :offset WHERE id = :id") suspend fun updateReadiumPosition(id: String, locatorJson: String, progress: Float, page: Int, offset: Float?)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putBookmark(bookmark: ReaderBookmark)
+    @Query("SELECT * FROM reader_bookmarks WHERE bookId = :bookId ORDER BY createdAt DESC") fun observeBookmarks(bookId: String): Flow<List<ReaderBookmark>>
+    @Query("DELETE FROM reader_bookmarks WHERE bookId = :bookId AND locatorJson = :locatorJson") suspend fun removeBookmark(bookId: String, locatorJson: String)
     @Query("UPDATE books SET saved = :saved WHERE id = :id") suspend fun setSaved(id: String, saved: Boolean)
     @Query("UPDATE books SET lastOpenedAt = :time WHERE id = :id") suspend fun markOpened(id: String, time: Long)
      @Query("UPDATE books SET title = CASE WHEN title = '' OR title = 'Untitled book' THEN :title ELSE title END, author = CASE WHEN author = '' OR author = 'Unknown author' THEN :author ELSE author END, isbn = COALESCE(isbn, :isbn), publisher = COALESCE(publisher, :publisher), description = COALESCE(description, :description), year = COALESCE(year, :year), coverPath = COALESCE(coverPath, :coverPath) WHERE id = :id") suspend fun enrich(id: String, title: String, author: String, isbn: String?, publisher: String?, description: String?, year: String?, coverPath: String?)
 }
 
-@Database(entities = [Book::class], version = 5, exportSchema = false)
+@Database(entities = [Book::class, ReaderBookmark::class], version = 6, exportSchema = false)
 abstract class ReadingDatabase : RoomDatabase() {
     abstract fun books(): BookDao
     companion object {
@@ -55,9 +64,16 @@ abstract class ReadingDatabase : RoomDatabase() {
                 database.execSQL("ALTER TABLE books ADD COLUMN readerOffset REAL")
             }
         }
+        internal val migration5To6 = object : Migration(5, 6) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE books ADD COLUMN readiumLocatorJson TEXT")
+                database.execSQL("CREATE TABLE IF NOT EXISTS reader_bookmarks (bookId TEXT NOT NULL, locatorJson TEXT NOT NULL, title TEXT NOT NULL, createdAt INTEGER NOT NULL, PRIMARY KEY(bookId, locatorJson), FOREIGN KEY(bookId) REFERENCES books(id) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                database.execSQL("CREATE INDEX IF NOT EXISTS index_reader_bookmarks_bookId ON reader_bookmarks(bookId)")
+            }
+        }
         fun get(context: Context) = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context, ReadingDatabase::class.java, "reading.db")
-                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5).build().also { instance = it }
+                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6).build().also { instance = it }
         }
     }
 }
@@ -71,6 +87,18 @@ fun epubPosition(chapterIndex: Int, itemFraction: Float, chapterCount: Int): Epu
     val progress = if (chapterCount == 1) fraction else (index + fraction) / chapterCount
     return EpubPosition(index, fraction, progress.coerceIn(0f, 1f))
 }
+
+fun readiumProgress(format: String, totalProgression: Double?, resourceIndex: Int, progression: Double?, resourceCount: Int): Float {
+    val total = totalProgression?.takeIf { it.isFinite() }
+    val value = if (format == "epub" && total != null) total
+    else if (total != null) total
+    else if (resourceCount > 0) (resourceIndex.coerceIn(0, resourceCount - 1) + (progression?.takeIf { it.isFinite() } ?: 0.0).coerceIn(0.0, 1.0)) / resourceCount
+    else 0.0
+    return value.toFloat().coerceIn(0f, 1f)
+}
+
+fun isCurrentSearchRequest(requestToken: Long, latestToken: Long, requestQuery: String, latestQuery: String): Boolean =
+    requestToken == latestToken && requestQuery == latestQuery
 
 private val Context.preferences by preferencesDataStore("reader")
 class ReaderPreferences(private val context: Context) {
