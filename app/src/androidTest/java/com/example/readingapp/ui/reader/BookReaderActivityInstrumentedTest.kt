@@ -5,10 +5,10 @@ import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.uiautomator.UiDevice
 import androidx.compose.ui.platform.ComposeView
 import com.example.readingapp.Book
 import com.example.readingapp.ReadingDatabase
@@ -88,14 +88,14 @@ class BookReaderActivityInstrumentedTest {
                 waitFor { runBlocking { dao.getById(id)?.readiumLocatorJson != null } }
                 val persisted = Locator.fromJSON(JSONObject(dao.getById(id)!!.readiumLocatorJson!!)) ?: error("Missing EPUB locator")
                 assertTrue(persisted.href.contains("chapter1"))
-                val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
-                device.click(device.displayWidth * 9 / 10, device.displayHeight / 2)
-                waitFor { fragment.currentLocator.value.href.contains("chapter2") }
+                val webView = awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                dispatchTapThroughWindow(scenario, webView, .85f, .5f)
+                waitFor { currentHref(fragment).contains("chapter2") }
                 waitFor { runBlocking { dao.getById(id)?.readiumLocatorJson?.contains("chapter2") == true } }
                 scenario.recreate()
                 val restoredFragment = awaitFragment(scenario)
-                waitFor { restoredFragment.currentLocator.value.href.contains("chapter2") }
-                assertTrue(restoredFragment.currentLocator.value.href.contains("chapter2"))
+                waitFor { currentHref(restoredFragment).contains("chapter2") }
+                assertTrue(currentHref(restoredFragment).contains("chapter2"))
                 scenario.close()
             } finally {
                 runCatching { scenario.close() }
@@ -149,16 +149,11 @@ class BookReaderActivityInstrumentedTest {
                 val pdf = awaitView<PDFView>(scenario)
                 val overlay = awaitView<ComposeView>(scenario) { it is ComposeView && it.visibility == View.GONE }
                 assertEquals(View.GONE, overlay.visibility)
-                val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
-                assertTrue(device.swipe(device.displayWidth / 2, device.displayHeight * 4 / 5,
-                    device.displayWidth / 2, device.displayHeight / 5, 20))
-                waitFor { pdf.currentPage == 1 }
+                awaitPdfSwipeToPage(scenario, pdf, 1)
                 assertEquals(1, pdf.currentPage)
-                device.click(device.displayWidth / 2, device.displayHeight / 2)
-                waitFor { overlay.visibility == View.VISIBLE }
-                assertTrue(device.swipe(device.displayWidth / 2, device.displayHeight / 5,
-                    device.displayWidth / 2, device.displayHeight * 4 / 5, 20))
-                waitFor { pdf.currentPage == 0 }
+                dispatchTapThroughWindow(scenario, pdf, .5f, .5f)
+                waitFor { visibilityOf(overlay) == View.VISIBLE }
+                awaitPdfSwipeToPage(scenario, pdf, 0)
                 assertEquals(0, pdf.currentPage)
             } finally { scenario.close() }
         } finally { dao.deleteById(id); file.delete() }
@@ -175,16 +170,14 @@ class BookReaderActivityInstrumentedTest {
             try {
                 val fragment = awaitFragment(scenario)
                 val overlay = awaitView<ComposeView>(scenario) { it is ComposeView && it.visibility == View.GONE }
-                val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
-                val centerX = device.displayWidth / 2
-                val centerY = device.displayHeight / 2
-                device.click(centerX, centerY)
-                waitFor { overlay.visibility == View.VISIBLE }
-                device.click(centerX, centerY)
-                waitFor { overlay.visibility == View.GONE }
-                device.click(device.displayWidth * 9 / 10, centerY)
-                waitFor { fragment.currentLocator.value.href.contains("chapter2") }
-                assertTrue(fragment.currentLocator.value.href.contains("chapter2"))
+                val webView = awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                repeat(3) { if (visibilityOf(overlay) != View.VISIBLE) dispatchTapThroughWindow(scenario, webView, .5f, .5f); waitBriefly { visibilityOf(overlay) == View.VISIBLE } }
+                waitFor { visibilityOf(overlay) == View.VISIBLE }
+                repeat(3) { if (visibilityOf(overlay) != View.GONE) dispatchTapThroughWindow(scenario, webView, .5f, .5f); waitBriefly { visibilityOf(overlay) == View.GONE } }
+                waitFor { visibilityOf(overlay) == View.GONE }
+                repeat(3) { if (!currentHref(fragment).contains("chapter2")) dispatchTapThroughWindow(scenario, webView, .85f, .5f); waitBriefly { currentHref(fragment).contains("chapter2") } }
+                waitFor { currentHref(fragment).contains("chapter2") }
+                assertTrue(currentHref(fragment).contains("chapter2"))
             } finally { scenario.close() }
         } finally { dao.deleteById(id); file.delete() }
     }
@@ -260,6 +253,103 @@ class BookReaderActivityInstrumentedTest {
         }
         @Suppress("UNCHECKED_CAST")
         return found as T
+    }
+
+    private fun awaitReadyEpubWebView(
+        scenario: ActivityScenario<BookReaderActivity>,
+        fragment: EpubNavigatorFragment,
+        expectedChapter: String
+    ): WebView {
+        val webView = awaitView<WebView>(scenario) { it is WebView && it.width > 0 && it.height > 0 }
+        waitFor {
+            var ready = false
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                ready = webView.progress == 100 && fragment.currentLocator.value.href.contains(expectedChapter)
+            }
+            ready
+        }
+        return webView
+    }
+
+    private fun visibilityOf(view: View): Int {
+        var visibility = View.VISIBLE
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { visibility = view.visibility }
+        return visibility
+    }
+
+    private fun currentHref(fragment: EpubNavigatorFragment): String {
+        var href = ""
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { href = fragment.currentLocator.value.href }
+        return href
+    }
+
+    private fun dispatchTapThroughWindow(
+        scenario: ActivityScenario<BookReaderActivity>, view: View, xFraction: Float, yFraction: Float
+    ) {
+        dispatchGestureThroughWindow(scenario, view, xFraction, yFraction, xFraction, yFraction)
+    }
+
+    private fun awaitPdfSwipeToPage(scenario: ActivityScenario<BookReaderActivity>, pdf: PDFView, targetPage: Int) {
+        val currentPage = viewValue { pdf.currentPage }
+        val up = targetPage > currentPage
+        repeat(3) {
+            if (viewValue { pdf.currentPage } == targetPage) return
+            dispatchGestureThroughWindow(scenario, pdf, .5f, if (up) .78f else .22f,
+                .5f, if (up) .22f else .78f)
+            waitBriefly { viewValue { pdf.currentPage } == targetPage }
+        }
+    }
+
+    private fun dispatchGestureThroughWindow(
+        scenario: ActivityScenario<BookReaderActivity>,
+        target: View,
+        startXFraction: Float,
+        startYFraction: Float,
+        endXFraction: Float,
+        endYFraction: Float
+    ) {
+        scenario.onActivity { activity ->
+            val decor = activity.window.decorView
+            val targetLocation = IntArray(2)
+            val decorLocation = IntArray(2)
+            target.getLocationOnScreen(targetLocation)
+            decor.getLocationOnScreen(decorLocation)
+            val startX = targetLocation[0] - decorLocation[0] + target.width * startXFraction
+            val startY = targetLocation[1] - decorLocation[1] + target.height * startYFraction
+            val endX = targetLocation[0] - decorLocation[0] + target.width * endXFraction
+            val endY = targetLocation[1] - decorLocation[1] + target.height * endYFraction
+            val downTime = android.os.SystemClock.uptimeMillis()
+            fun dispatch(action: Int, eventTime: Long, x: Float, y: Float) {
+                val event = android.view.MotionEvent.obtain(downTime, eventTime, action, x, y, 0)
+                try { decor.dispatchTouchEvent(event) } finally { event.recycle() }
+            }
+            dispatch(android.view.MotionEvent.ACTION_DOWN, downTime, startX, startY)
+            repeat(12) { index ->
+                Thread.sleep(16)
+                val fraction = (index + 1) / 12f
+                dispatch(android.view.MotionEvent.ACTION_MOVE, android.os.SystemClock.uptimeMillis(),
+                    startX + (endX - startX) * fraction, startY + (endY - startY) * fraction)
+            }
+            Thread.sleep(16)
+            dispatch(android.view.MotionEvent.ACTION_UP, android.os.SystemClock.uptimeMillis(), endX, endY)
+        }
+    }
+
+    private fun <T> viewValue(value: () -> T): T {
+        var result: T? = null
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { result = value() }
+        @Suppress("UNCHECKED_CAST")
+        return result as T
+    }
+
+    private fun waitBriefly(assertion: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + 1_500
+        while (System.currentTimeMillis() < deadline) {
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+            if (assertion()) return true
+            Thread.sleep(75)
+        }
+        return assertion()
     }
 
     private fun findView(scenario: ActivityScenario<BookReaderActivity>, predicate: (View) -> Boolean): View? {

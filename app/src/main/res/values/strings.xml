@@ -107,6 +107,7 @@
     <string name="metadata_unavailable">No hay datos adicionales disponibles.</string>
     <string name="reader_settings_epub_only">Estos ajustes tipográficos se aplican únicamente a EPUB.</string>
     <string name="reader_pdf_appearance_note">El PDF conserva la tipografía y los colores definidos por el documento.</string>
+    <string name="reader_pdf_content_description">Documento PDF: %1$s</string>
     <string name="reader_loading">Preparando el libro…</string>
     <string name="retry">Reintentar</string>
     <string name="toggle_layout">Cambiar diseño de biblioteca</string>

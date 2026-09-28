@@ -243,7 +243,10 @@ class BookReaderActivity : FragmentActivity() {
                     val firstLink = opened.readingOrder.firstOrNull() ?: error("unsupported")
                     val restoredPage = initial?.locations?.fragments?.firstNotNullOfOrNull { Regex("page=(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull()?.minus(1) }
                         ?: loaded.currentPage
-                    val view = PDFView(this, null)
+                    val view = PDFView(this, null).apply {
+                        contentDescription = getString(R.string.reader_pdf_content_description, loaded.title)
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                    }
                     var initialFitApplied = false
                     pdfView = view
                     navigatorContainer.addView(view, FrameLayout.LayoutParams(-1, -1))
