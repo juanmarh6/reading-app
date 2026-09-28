@@ -1,80 +1,166 @@
 package com.example.readingapp
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.pdf.PdfRenderer
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
-import android.text.Html
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.room.Room
+import com.example.readingapp.data.EpubBookParser
+import com.example.readingapp.R
+import com.example.readingapp.CatalogScreen
+import com.example.readingapp.ui.detail.BookDetailScreen
+import com.example.readingapp.ui.detail.MetadataUiState
+import com.example.readingapp.ui.home.HomeScreen
+import com.example.readingapp.ReaderScreen
+import com.example.readingapp.ui.settings.SettingsScreen
+import com.example.readingapp.ui.theme.AppTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.ensureActive
 import java.io.File
-import android.os.ParcelFileDescriptor
 import java.util.UUID
-import java.util.zip.ZipFile
-import java.util.zip.ZipEntry
 
 class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); setContent { MaterialTheme { LibraryScreen() } } }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { ReadingApp() }
+    }
 }
 
-@Composable private fun LibraryScreen() {
+@Composable
+private fun ReadingApp() {
+    val context = LocalContext.current
+    val preferences = remember { ReaderPreferences(context) }
+    val theme by preferences.appTheme.collectAsState(initial = "system")
+    val highContrast by preferences.highContrast.collectAsState(initial = false)
+    AppTheme(theme, highContrast) { AppRoot() }
+}
+
+private enum class Destination { HOME, LIBRARY, DISCOVER, SETTINGS }
+
+@Composable
+private fun AppRoot() {
     val context = LocalContext.current
     val dao = remember { ReadingDatabase.get(context).books() }
     val books by dao.observeAll().collectAsState(initial = emptyList())
+    val preferences = remember { ReaderPreferences(context) }
+    val hideFinished by preferences.hideFinished.collectAsState(initial = false)
+    val reduceMotion by preferences.reduceMotion.collectAsState(initial = false)
+    val service = remember(context) { OpenLibraryMetadata(context) }
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+    val metadataStates = remember { mutableStateMapOf<String, MetadataUiState>() }
+    val metadataJobs = remember { mutableMapOf<String, kotlinx.coroutines.Job>() }
     var selected by remember { mutableStateOf<Book?>(null) }
     var reading by remember { mutableStateOf(false) }
-    LaunchedEffect(books) {
-        selected = selected?.let { current -> books.firstOrNull { it.id == current.id } ?: current }
-    }
-    val scope = rememberCoroutineScope()
+    var destination by rememberSaveable { mutableStateOf(Destination.HOME) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
-            runCatching { withContext(Dispatchers.IO) { importBook(context, uri) } }.onSuccess { dao.put(it) }
+            val imported = runCatching { withContext(Dispatchers.IO) { importBook(context, uri) } }
+                .getOrElse { snackbar.showSnackbar(context.getString(R.string.add_book_error)); return@launch }
+            dao.put(imported)
+            snackbar.showSnackbar(context.getString(R.string.import_started))
+            enrichMetadata(imported, service, dao, metadataStates, metadataJobs, scope)
         }
     }
-    if (selected != null && reading) {
-        ReaderScreen(selected!!, onBack = { reading = false }, onPage = { page, count -> scope.launch { dao.updatePage(selected!!.id, page); dao.updateProgress(selected!!.id, if (count <= 1) 0f else page.toFloat() / (count - 1)) } }, onProgress = { progress -> scope.launch { dao.updateProgress(selected!!.id, progress) } })
-    } else if (selected != null) {
-        BookDetailScreen(selected!!, onBack = { selected = null }, onOpen = { reading = true })
-    } else Scaffold(floatingActionButton = { FloatingActionButton(onClick = { picker.launch(arrayOf("application/epub+zip", "application/pdf")) }) { Text("+") } }) { padding ->
-        Column(Modifier.padding(padding).padding(20.dp)) {
-            Text("My library", style = MaterialTheme.typography.headlineMedium)
-            Text("Your books stay on this device.", Modifier.padding(bottom = 12.dp))
-            if (books.isEmpty()) Text("Import an EPUB or PDF to get started.")
-            LazyColumn { items(books) { book ->
-                ListItem(headlineContent = { Text(book.title) }, supportingContent = { Text("${book.author} · ${book.format.uppercase()} · ${(book.progress * 100).toInt()}%") }, modifier = Modifier.clickable { selected = book })
-                LinearProgressIndicator(progress = { book.progress }, modifier = Modifier.fillMaxWidth())
-            } }
+    val current = selected?.let { saved -> books.firstOrNull { it.id == saved.id } ?: saved }
+    BackHandler(reading || selected != null || destination != Destination.HOME) {
+        when { reading -> reading = false; selected != null -> selected = null; else -> destination = Destination.HOME }
+    }
+    if (current != null && reading) {
+        ReaderScreen(current, onBack = { reading = false }, onPage = { page, count -> scope.launch {
+            dao.updatePage(current.id, page)
+            dao.updateProgress(current.id, if (count <= 1) 0f else page.toFloat() / (count - 1))
+        } }, onEpubPosition = { chapter, offset, count ->
+            epubPosition(chapter, offset, count)?.let { position ->
+                scope.launch { dao.updateEpubPosition(current.id, position.chapterIndex, position.itemFraction, position.progress, count) }
+            }
+        })
+        return
+    }
+    if (current != null) {
+        BookDetailScreen(current, metadataStates[current.id] ?: MetadataUiState.UNAVAILABLE,
+            onBack = { selected = null }, onOpen = { reading = true; scope.launch { dao.markOpened(current.id, System.currentTimeMillis()) } },
+            onSaved = { scope.launch { dao.setSaved(current.id, it) } },
+            onFinished = { scope.launch { dao.updateProgress(current.id, if (it) 1f else 0f) } },
+            onRetryMetadata = { enrichMetadata(current, service, dao, metadataStates, metadataJobs, scope) })
+        return
+    }
+    Scaffold(snackbarHost = { SnackbarHost(snackbar) }, bottomBar = {
+        NavigationBar {
+            listOf(Destination.HOME to Icons.Filled.Home, Destination.LIBRARY to null,
+                Destination.DISCOVER to Icons.Filled.Search, Destination.SETTINGS to Icons.Filled.Settings).forEach { (route, icon) ->
+                val label = stringResource(when (route) {
+                    Destination.HOME -> R.string.nav_home; Destination.LIBRARY -> R.string.nav_library
+                    Destination.DISCOVER -> R.string.nav_discover; Destination.SETTINGS -> R.string.nav_settings
+                })
+                NavigationBarItem(destination == route, { destination = route }, icon = { if (route == Destination.LIBRARY) Icon(painterResource(R.drawable.ic_library), label) else Icon(icon!!, label) },
+                    label = { Text(label) }, modifier = Modifier.heightIn(min = 48.dp))
+            }
         }
+    }, floatingActionButton = {
+        FloatingActionButton(onClick = { picker.launch(arrayOf("application/epub+zip", "application/pdf")) }) {
+            Icon(Icons.Filled.Add, stringResource(R.string.add_books))
+        }
+    }) { padding ->
+        AnimatedContent(destination, transitionSpec = {
+            if (reduceMotion) EnterTransition.None togetherWith ExitTransition.None else fadeIn() togetherWith fadeOut()
+        }, label = stringResource(R.string.navigation_transition)) { route ->
+            when (route) {
+                Destination.HOME -> HomeScreen(books.filterNot { hideFinished && readingStatus(it) == ReadingStatus.FINISHED },
+                    onSelect = { selected = it }, onImport = { picker.launch(arrayOf("application/epub+zip", "application/pdf")) },
+                    onSettings = { destination = Destination.SETTINGS }, reduceMotion = reduceMotion, modifier = Modifier.padding(padding))
+                Destination.LIBRARY -> CatalogScreen(books, { selected = it }, false, Modifier.padding(padding))
+                Destination.DISCOVER -> CatalogScreen(books, { selected = it }, true, Modifier.padding(padding))
+                Destination.SETTINGS -> SettingsScreen(onBack = { destination = Destination.HOME }, modifier = Modifier.padding(padding))
+            }
+        }
+    }
+}
+
+private fun enrichMetadata(book: Book, service: OpenLibraryMetadata, dao: BookDao,
+                           states: MutableMap<String, MetadataUiState>, jobs: MutableMap<String, kotlinx.coroutines.Job>,
+                           scope: kotlinx.coroutines.CoroutineScope) {
+    jobs.remove(book.id)?.cancel()
+    states[book.id] = MetadataUiState.PENDING
+    jobs[book.id] = scope.launch {
+        try {
+            val metadata = service.enrich(book)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (metadata == null) { states[book.id] = MetadataUiState.UNAVAILABLE; return@launch }
+            val cover = service.cacheCover(metadata.coverUrl, book.id)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val merged = mergeMetadata(BookMetadata(book.title, book.author, book.isbn, book.coverPath), metadata)
+            dao.enrich(book.id, merged.title ?: book.title, merged.author ?: book.author, merged.isbn,
+                metadata.publisher, metadata.description, metadata.year, if (book.coverPath == null) cover else null)
+            states[book.id] = MetadataUiState.AVAILABLE
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (_: Exception) { states[book.id] = MetadataUiState.UNAVAILABLE }
     }
 }
 
@@ -82,119 +168,18 @@ private fun importBook(context: Context, uri: Uri): Book {
     val name = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
         val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
         if (cursor.moveToFirst() && index >= 0) cursor.getString(index) else null
-    } ?: "Untitled book"
-    val ext = name.substringAfterLast('.', "").lowercase()
-    require(ext == "pdf" || ext == "epub") { "Only PDF and EPUB files are supported." }
-    val destination = File(context.filesDir, "${UUID.randomUUID()}.$ext")
-    context.contentResolver.openInputStream(uri).use { input -> requireNotNull(input).use { it.copyTo(destination.outputStream()) } }
-    val epub = if (ext == "epub") EpubContent.read(destination) else null
-    return Book(destination.nameWithoutExtension, epub?.title ?: name.substringBeforeLast('.'), epub?.author ?: "Unknown author", destination.absolutePath, ext, epub?.coverPath)
-}
-
-@Composable private fun BookDetailScreen(book: Book, onBack: () -> Unit, onOpen: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(20.dp)) {
-        Text("‹ Library", Modifier.clickable(onClick = onBack).padding(vertical = 8.dp))
-        val cover = remember(book.coverPath) { book.coverPath?.let { BitmapFactory.decodeFile(it) } }
-        if (cover != null) Image(cover.asImageBitmap(), contentDescription = "Cover of ${book.title}", modifier = Modifier.fillMaxWidth().weight(1f), contentScale = ContentScale.Fit)
-        else Box(Modifier.fillMaxWidth().weight(1f).background(Color.LightGray), contentAlignment = androidx.compose.ui.Alignment.Center) { Text("${book.format.uppercase()}\nNo cover", textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
-        Text(book.title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 16.dp))
-        Text(book.author)
-        Text("${(book.progress * 100).toInt()}% complete", Modifier.padding(vertical = 12.dp))
-        LinearProgressIndicator(progress = { book.progress }, modifier = Modifier.fillMaxWidth())
-        Button(onClick = onOpen, modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) { Text("Open reader") }
+    }.orEmpty()
+    val extension = name.substringAfterLast('.', "").lowercase()
+    val mime = context.contentResolver.getType(uri)?.lowercase()
+    val format = when {
+        extension == "pdf" || mime == "application/pdf" -> "pdf"
+        extension == "epub" || mime == "application/epub+zip" || mime == "application/zip" -> "epub"
+        else -> throw IllegalArgumentException(context.getString(R.string.add_book_error))
     }
-}
-
-private data class EpubContent(val title: String, val author: String, val text: String, val coverPath: String?) {
-    companion object {
-        fun read(file: File): EpubContent = ZipFile(file).use { zip ->
-            val opfEntry = zip.entries().asSequence().firstOrNull { it.name.endsWith(".opf") }
-            val opf = opfEntry?.let { zip.getInputStream(it).bufferedReader().readText() }.orEmpty()
-            val title = Regex("<dc:title[^>]*>(.*?)</dc:title>", RegexOption.IGNORE_CASE).find(opf)?.groupValues?.get(1)?.let(::plainText) ?: file.nameWithoutExtension
-            val author = Regex("<dc:creator[^>]*>(.*?)</dc:creator>", RegexOption.IGNORE_CASE).find(opf)?.groupValues?.get(1)?.let(::plainText) ?: "Unknown author"
-            val base = opfEntry?.name?.substringBeforeLast('/', "")?.plus("/").orEmpty()
-            val manifest = Regex("<item\\b([^>]*)/?>", RegexOption.IGNORE_CASE).findAll(opf).associate { match ->
-                val attrs = match.groupValues[1]
-                val id = Regex("id=[\"']([^\"']+)").find(attrs)?.groupValues?.get(1).orEmpty()
-                id to (Regex("href=[\"']([^\"']+)").find(attrs)?.groupValues?.get(1).orEmpty() to Regex("media-type=[\"']([^\"']+)").find(attrs)?.groupValues?.get(1).orEmpty())
-            }
-            val spine = Regex("<itemref\\b[^>]*idref=[\"']([^\"']+)", RegexOption.IGNORE_CASE).findAll(opf).mapNotNull { manifest[it.groupValues[1]]?.first }.toList()
-            val chapterEntries = spine.mapNotNull { path -> zip.getEntry(base + path.removePrefix("./")) }
-            val fallback = zip.entries().asSequence().filter { it.name.endsWith(".html") || it.name.endsWith(".xhtml") }.toList()
-            val chapters = (chapterEntries.ifEmpty { fallback }).map { zip.getInputStream(it).bufferedReader().readText() }
-            val coverHref = manifest.values.firstOrNull { (_, media) -> media.startsWith("image/") }?.first
-            val coverEntry = coverHref?.let { zip.getEntry(base + it.removePrefix("./")) }
-            val coverPath = coverEntry?.let { entry -> extractCover(zip, entry, file) }
-            EpubContent(title, author, chapters.joinToString("\n\n") { plainText(it) }, coverPath)
-        }
-        private fun extractCover(zip: ZipFile, entry: ZipEntry, book: File): String? = runCatching {
-            val coverFile = File(book.parentFile, "${book.nameWithoutExtension}-cover.${entry.name.substringAfterLast('.', "jpg")}")
-            zip.getInputStream(entry).use { input -> coverFile.outputStream().use(input::copyTo) }
-            coverFile.absolutePath
-        }.getOrNull()
-        private fun plainText(value: String) = Html.fromHtml(value, Html.FROM_HTML_MODE_COMPACT).toString().trim()
-    }
-}
-
-@Composable private fun ReaderScreen(book: Book, onBack: () -> Unit, onPage: (Int, Int) -> Unit, onProgress: (Float) -> Unit) {
-    val context = LocalContext.current
-    val preferences = remember { ReaderPreferences(context) }
-    val fontSize by preferences.fontSize.collectAsState(initial = 18f)
-    val scope = rememberCoroutineScope()
-    var page by remember(book.id) { mutableIntStateOf(book.currentPage) }
-    var pageCount by remember(book.id) { mutableIntStateOf(1) }
-    var pdfBitmap by remember(book.id) { mutableStateOf<Bitmap?>(null) }
-    var epubText by remember(book.id) { mutableStateOf("") }
-    LaunchedEffect(book.id) {
-        if (book.format == "epub") epubText = withContext(Dispatchers.IO) { EpubContent.read(File(book.filePath)).text }
-    }
-    LaunchedEffect(book.id, page) {
-        if (book.format == "pdf") runCatching {
-            withContext(Dispatchers.IO) {
-                ParcelFileDescriptor.open(File(book.filePath), ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor -> PdfRenderer(descriptor).use { renderer ->
-                    val count = renderer.pageCount.coerceAtLeast(1)
-                    val validPage = page.coerceIn(0, count - 1)
-                    val bitmap = renderer.openPage(validPage).use { pdfPage ->
-                        Bitmap.createBitmap(pdfPage.width, pdfPage.height, Bitmap.Config.ARGB_8888).also {
-                            pdfPage.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        }
-                    }
-                    Triple(count, validPage, bitmap)
-                } }
-            }
-        }.onSuccess { (count, validPage, bitmap) ->
-            pageCount = count
-            pdfBitmap = bitmap
-            if (page != validPage) {
-                page = validPage
-                onPage(validPage, count)
-            }
-        }
-    }
-    val epubScroll = rememberScrollState()
-    LaunchedEffect(book.id, epubScroll) {
-        snapshotFlow { epubScroll.value to epubScroll.maxValue }
-            .map { (value, max) -> if (max <= 0) 0f else (value.toFloat() / max).coerceIn(0f, 1f) }
-            .distinctUntilChanged()
-            .collect(onProgress)
-    }
-    Column(Modifier.fillMaxSize().padding(18.dp)) {
-        Text("‹ Library", Modifier.clickable(onClick = onBack).padding(vertical = 8.dp))
-        Text(book.title, style = MaterialTheme.typography.titleLarge)
-        Text(book.author)
-        if (book.format == "pdf") {
-            pdfBitmap?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxWidth().weight(1f)) }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Button(onClick = { if (page > 0) { page--; onPage(page, pageCount) } }, enabled = page > 0) { Text("Previous") }
-                Text("Page ${page + 1} of $pageCount", Modifier.padding(top = 14.dp))
-                Button(onClick = { if (page < pageCount - 1) { page++; onPage(page, pageCount) } }, enabled = page < pageCount - 1) { Text("Next") }
-            }
-        }
-        else Text(epubText.ifBlank { "Loading book…" }, Modifier.weight(1f).verticalScroll(epubScroll).padding(vertical = 16.dp), fontSize = fontSize.sp)
-        if (book.format == "epub") {
-            Text("Text size · ${fontSize.toInt()} sp")
-            Slider(value = fontSize, onValueChange = { scope.launch { preferences.setFontSize(it) } }, valueRange = 14f..30f)
-        }
-        if (book.format == "epub") Text("Reading progress · ${(book.progress * 100).toInt()}%")
-    }
+    val file = File(context.filesDir, "${UUID.randomUUID()}.$format")
+    context.contentResolver.openInputStream(uri).use { input -> requireNotNull(input).use { source -> file.outputStream().use(source::copyTo) } }
+    val fallbackTitle = name.substringBeforeLast('.', name)
+    val metadata = if (format == "epub") runCatching { EpubBookParser.metadata(file) }.getOrNull() else null
+    return Book(file.nameWithoutExtension, metadata?.title?.takeIf(String::isNotBlank) ?: fallbackTitle,
+        metadata?.author?.takeIf(String::isNotBlank).orEmpty(), file.absolutePath, format, metadata?.coverPath, isbn = metadata?.isbn)
 }
