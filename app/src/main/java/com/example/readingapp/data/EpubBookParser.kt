@@ -13,6 +13,46 @@ import javax.xml.parsers.DocumentBuilderFactory
 object EpubBookParser {
     private const val DC_NS = "http://purl.org/dc/elements/1.1/"
 
+    /**
+     * Strictly validates that [file] is a well-formed EPUB package: a readable ZIP
+     * with a valid OCF `META-INF/container.xml` that declares a package document
+     * actually present in the archive, and that package document is well-formed XML.
+     *
+     * Throws [IllegalArgumentException] when any of those checks fail. Parser
+     * fallback (see [metadata]) is not validation: it intentionally tolerates a
+     * bare ZIP, so callers must gate permanent import on this function.
+     */
+    fun requireValidEpub(file: File) {
+        require(file.isFile) { "EPUB is not a regular file" }
+        val zip = try {
+            ZipFile(file)
+        } catch (e: java.util.zip.ZipException) {
+            throw IllegalArgumentException("not a valid ZIP archive", e)
+        } catch (e: java.io.IOException) {
+            throw IllegalArgumentException("unreadable EPUB archive", e)
+        }
+        zip.use { archive ->
+            val containerEntry = archive.getEntry("META-INF/container.xml")
+                ?: throw IllegalArgumentException("missing META-INF/container.xml")
+            val containerDoc = runCatching {
+                archive.getInputStream(containerEntry).use { secureBuilder().parse(it) }
+            }.getOrElse { throw IllegalArgumentException("malformed OCF container.xml", it) }
+            val fullPath = (0 until containerDoc.getElementsByTagNameNS("*", "rootfile").length)
+                .mapNotNull { containerDoc.getElementsByTagNameNS("*", "rootfile").item(it) as? Element }
+                .mapNotNull { it.getAttribute("full-path").takeIf(String::isNotBlank) }
+                .firstOrNull()
+                ?: throw IllegalArgumentException("container.xml declares no package document")
+            val packagePath = resolveInsidePackage("", fullPath)
+                ?: throw IllegalArgumentException("invalid package document path")
+            val packageEntry = archive.getEntry(packagePath)
+                ?: throw IllegalArgumentException("package document missing from archive")
+            val packageDoc = runCatching {
+                archive.getInputStream(packageEntry).use { secureBuilder().parse(it) }
+            }.getOrElse { throw IllegalArgumentException("malformed package document", it) }
+            require(packageDoc.documentElement != null) { "empty package document" }
+        }
+    }
+
     fun metadata(file: File): EpubMetadata = ZipFile(file).use { zip ->
         val opfPath = packagePath(zip) ?: return@use EpubMetadata(file.nameWithoutExtension, "", null, null)
         val document = parse(zip, opfPath) ?: return@use EpubMetadata(file.nameWithoutExtension, "", null, null)

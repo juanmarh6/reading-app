@@ -30,6 +30,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.example.readingapp.data.EpubBookParser
+import com.example.readingapp.data.catalog.AcquiredFile
+import com.example.readingapp.data.catalog.CatalogEdition
+import com.example.readingapp.data.catalog.DefaultCatalogRepository
+import com.example.readingapp.data.catalog.GutendexCatalog
+import com.example.readingapp.ui.catalog.DiscoverScreen
 import com.example.readingapp.R
 import com.example.readingapp.CatalogScreen
 import com.example.readingapp.ui.detail.BookDetailScreen
@@ -38,6 +43,7 @@ import com.example.readingapp.ui.home.HomeScreen
 import com.example.readingapp.ui.settings.SettingsScreen
 import com.example.readingapp.ui.theme.AppTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
@@ -71,6 +77,7 @@ private fun AppRoot() {
     val hideFinished by preferences.hideFinished.collectAsState(initial = false)
     val reduceMotion by preferences.reduceMotion.collectAsState(initial = false)
     val service = remember(context) { OpenLibraryMetadata(context) }
+    val catalogRepository = remember { DefaultCatalogRepository(listOf(GutendexCatalog(GutendexCatalog.httpClient(), context.cacheDir))) }
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val metadataStates = remember { mutableStateMapOf<String, MetadataUiState>() }
@@ -127,7 +134,21 @@ private fun AppRoot() {
                     onSelect = { selected = it }, onImport = { picker.launch(arrayOf("application/epub+zip", "application/pdf")) },
                     onSettings = { destination = Destination.SETTINGS }, reduceMotion = reduceMotion, modifier = Modifier.padding(padding))
                 Destination.LIBRARY -> CatalogScreen(books, { selected = it }, false, Modifier.padding(padding))
-                Destination.DISCOVER -> CatalogScreen(books, { selected = it }, true, Modifier.padding(padding))
+                Destination.DISCOVER -> DiscoverScreen(catalogRepository, onImport = { acquired, edition ->
+                    scope.launch {
+                        try {
+                            importDownloadedEpub(context, dao, acquired.file, edition)
+                            acquired.file.delete()
+                            snackbar.showSnackbar(context.getString(R.string.import_started))
+                        } catch (c: kotlinx.coroutines.CancellationException) {
+                            acquired.file.delete()
+                            throw c
+                        } catch (e: Exception) {
+                            acquired.file.delete()
+                            snackbar.showSnackbar(context.getString(R.string.add_book_error))
+                        }
+                    }
+                }, Modifier.padding(padding))
                 Destination.SETTINGS -> SettingsScreen(onBack = { destination = Destination.HOME }, modifier = Modifier.padding(padding))
             }
         }
@@ -173,4 +194,64 @@ private fun importBook(context: Context, uri: Uri): Book {
     val metadata = if (format == "epub") runCatching { EpubBookParser.metadata(file) }.getOrNull() else null
     return Book(file.nameWithoutExtension, metadata?.title?.takeIf(String::isNotBlank) ?: fallbackTitle,
         metadata?.author?.takeIf(String::isNotBlank).orEmpty(), file.absolutePath, format, metadata?.coverPath, isbn = metadata?.isbn)
+}
+
+/**
+ * Imports a provider-acquired EPUB transactionally: validates the source, copies
+ * it to permanent storage, parses metadata/cover, then commits via the DAO. The
+ * permanent EPUB and extracted cover are retained only when [BookDao.put]
+ * succeeds; any cancellation, parse, copy, promotion, or DAO failure removes
+ * them. The temporary acquired file is owned by the caller.
+ */
+private suspend fun importDownloadedEpub(
+    context: Context,
+    dao: BookDao,
+    source: File,
+    edition: CatalogEdition,
+): Book {
+    val prepared = withContext(Dispatchers.IO) { prepareDownloadedEpub(context, source, edition) }
+    try {
+        dao.put(prepared)
+        return prepared
+    } catch (c: kotlinx.coroutines.CancellationException) {
+        withContext(NonCancellable + Dispatchers.IO) { cleanupImportedBook(prepared) }
+        throw c
+    } catch (e: Exception) {
+        withContext(NonCancellable + Dispatchers.IO) { cleanupImportedBook(prepared) }
+        throw e
+    }
+}
+
+/** Copies, validates, and parses the downloaded source into a permanent [Book]. Throws on any failure. */
+private fun prepareDownloadedEpub(context: Context, source: File, edition: CatalogEdition): Book {
+    val file = File(context.filesDir, "${UUID.randomUUID()}.epub")
+    try {
+        EpubBookParser.requireValidEpub(source)
+        source.copyTo(file, overwrite = true)
+        // Throws if the copied body is not a readable EPUB, which rejects the import.
+        val metadata = EpubBookParser.metadata(file)
+        val title = edition.title.takeIf(String::isNotBlank)
+            ?: metadata.title.takeIf(String::isNotBlank) ?: file.nameWithoutExtension
+        val author = edition.authors.firstOrNull()?.name?.takeIf(String::isNotBlank)
+            ?: metadata.author.takeIf(String::isNotBlank).orEmpty()
+        return Book(file.nameWithoutExtension, title, author, file.absolutePath, "epub",
+            metadata.coverPath, isbn = metadata.isbn, description = edition.description)
+    } catch (e: Exception) {
+        cleanupFinalCopy(file)
+        throw e
+    }
+}
+
+/** Deletes the permanent EPUB and its extracted cover after a failed import. */
+private fun cleanupImportedBook(book: Book) {
+    File(book.filePath).delete()
+    book.coverPath?.let { File(it).delete() }
+}
+
+/** Deletes a partial final copy plus any cover extracted next to it before the Book was built. */
+private fun cleanupFinalCopy(file: File) {
+    file.delete()
+    file.parentFile?.listFiles()
+        ?.filter { it.name.startsWith("${file.nameWithoutExtension}-cover.") }
+        ?.forEach { it.delete() }
 }
