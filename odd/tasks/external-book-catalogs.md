@@ -42,10 +42,11 @@ The Discover destination currently filters only books already stored locally. Ex
 - Route: delegated direct; architecture mapping and implementation span provider/domain/network/UI/import/test seams.
 - Trigger evidence: six existing concerns must compose into a real vertical slice, while normalized models and provider-specific API behavior require coordinated implementation and tests.
 - Forecast: approximately 600 authored changed lines; delivery strategy: ask-on-risk. No chain/PR or push is authorized.
-- Work units, verification, RDD outcome, and commit identity will be recorded as observed.
+- Work unit CAT-1..CAT-5 commit: `822168be5061351dd8f70b339dc5cf01a6140733` (`feat(catalog): add Gutenberg discovery and import`).
+- Verification is recorded below; native RDD remains unavailable for this runtime.
 
 ## Next step
-CAT-2..CAT-5 are implemented and verified; the vertical slice is ready for the parent to review and decide commit disposition (native review lifecycle remains parent-owned; RDD transport unavailable).
+CAT-1..CAT-5 are implemented and committed locally. Add a second source later against the same repository/model interfaces; no push or PR was performed.
 
 ## Results (observed)
 
@@ -83,6 +84,7 @@ Test files: `GutendexMappingTest` (normalization/mapping/pagination/copyright/ju
 - Independent read-only verification found production `UrlPolicy` defaults to any HTTPS host, provider calls perform blocking I/O from Compose scope, import/DAO failures can orphan files, malformed ZIPs can pass parser fallback metadata, and Gutenberg rights were presented as unqualified public domain. It also found promotion-copy leftovers and unbounded HTTP error-body reads.
 - All six findings are now fixed (see "Corrections" above) and covered by regression tests; CAT-2..CAT-5 are checked from observed, passing results.
 - The RDD preflight returned `immutable_review_transport_unsupported` with `mutation_outcome: not_started`; no review lineage was created. Preserve this as unavailable and do not claim native approval.
+- Post-commit assessment against branch point `aff2f6244e1d6446a7eb9ff5a6440236d3599184` returned `risk: high`, `review_due: true` (`high_risk`), unassessable because this OpenCode runtime lacks immutable receipt-review transport. The corresponding exact selector-bound STATUS returned `immutable_review_transport_unsupported`, `mutation_outcome: not_started`; no review lineage or approval exists. Commit remains local under ordinary repository policy.
 
 ## Design caveats
 
