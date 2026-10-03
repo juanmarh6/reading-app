@@ -5,32 +5,232 @@ import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.view.View
 import android.view.ViewGroup
+import android.view.MotionEvent
 import android.webkit.WebView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
 import androidx.compose.ui.platform.ComposeView
 import com.example.readingapp.Book
+import com.example.readingapp.ReaderBookmark
 import com.example.readingapp.ReadingDatabase
 import com.github.barteksc.pdfviewer.PDFView
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNotEquals
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.readium.r2.navigator.epub.EpubNavigatorFragment
 import org.readium.r2.shared.publication.Locator
+import org.readium.r2.shared.publication.asset.FileAsset
+import org.readium.r2.shared.publication.epub.EpubLayout
+import org.readium.r2.shared.publication.presentation.presentation
+import org.readium.r2.streamer.Streamer
 import java.io.File
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import android.util.Log
 
 @RunWith(AndroidJUnit4::class)
 class BookReaderActivityInstrumentedTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val dao get() = ReadingDatabase.get(context).books()
+
+    @Test
+    fun reflowableEpubPinchDispatchChangesPersistedFontSize() = runBlocking {
+        val id = "epub-pinch-it-${System.currentTimeMillis()}"
+        val file = File(context.filesDir, "$id.epub")
+        createEpub(file)
+        val layout = openFixtureLayout(file)
+        assertEquals("Fixture must be explicitly reflowable", EpubLayout.REFLOWABLE as EpubLayout?, layout)
+        Log.i("ReaderInstrumentation", "Readium fixture layout=$layout (reflowable)")
+        val preferences = com.example.readingapp.ReaderPreferences(context)
+        dao.put(Book(id, "EPUB pinch fixture", "", file.absolutePath, "epub"))
+        try {
+            val scenario = ActivityScenario.launch<BookReaderActivity>(Intent(context, BookReaderActivity::class.java).putExtra(BookReaderActivity.EXTRA_BOOK_ID, id))
+            try {
+                val fragment = awaitFragment(scenario)
+                val webView = awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                val before = preferences.fontSize.first()
+                dispatchPinchThroughWindow(scenario, webView)
+                val changed = waitForResult { runBlocking { preferences.fontSize.first() != before } }
+                val after = preferences.fontSize.first()
+                Log.i("ReaderInstrumentation", "Pinch diagnostic: href=${currentHref(fragment)}, layout=reflowable EPUB, fontSize=$before->$after; persisted preference change proves the scale-event path received the synthetic multi-pointer sequence, not physical pinch usability.")
+                assertTrue("Valid synthetic two-pointer stream did not change persisted fontSize ($before->$after)", changed)
+            } finally { scenario.close() }
+        } finally { dao.deleteById(id); file.delete() }
+    }
+
+    @Test
+    fun epubNoteLinkBackRestoresExactOriginThenExits() = runBlocking {
+        val id = "epub-note-back-it-${System.currentTimeMillis()}"
+        val file = File(context.filesDir, "$id.epub")
+        createEpub(file)
+        val layout = openFixtureLayout(file)
+        assertEquals("Fixture must be explicitly reflowable", EpubLayout.REFLOWABLE as EpubLayout?, layout)
+        Log.i("ReaderInstrumentation", "Readium fixture layout=$layout (reflowable)")
+        dao.put(Book(id, "EPUB note-link fixture", "", file.absolutePath, "epub"))
+        try {
+            val scenario = ActivityScenario.launch<BookReaderActivity>(Intent(context, BookReaderActivity::class.java).putExtra(BookReaderActivity.EXTRA_BOOK_ID, id))
+            try {
+                val fragment = awaitFragment(scenario)
+                val webView = awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                waitFor {
+                    val initial = viewValue { fragment.currentLocator.value }
+                    initial.locations.position != null && initial.locations.totalProgression != null
+                }
+                val origin = viewValue { fragment.currentLocator.value }
+                InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    webView.evaluateJavascript("document.getElementById('note-link').click()", null)
+                }
+                waitFor { currentHref(fragment).contains("chapter2") }
+                val destination = viewValue { fragment.currentLocator.value }
+                assertNotEquals(origin.toJSON().toString(), destination.toJSON().toString())
+
+                executeBackAndWait()
+                var finishing = true
+                var destroyed = true
+                scenario.onActivity { finishing = it.isFinishing; destroyed = it.isDestroyed }
+                assertTrue("Activity finished after first Back", !finishing && !destroyed)
+                waitFor { currentHref(fragment).contains("chapter1") }
+                val returned = viewValue { fragment.currentLocator.value }
+                assertEquals("Activity stayed alive but locator did not return to exact origin", origin.toJSON().toString(), returned.toJSON().toString())
+
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                executeBackAndWait()
+                waitForResult {
+                    var finishingNow = false
+                    var destroyedNow = false
+                    runCatching { scenario.onActivity { finishingNow = it.isFinishing; destroyedNow = it.isDestroyed } }
+                    scenario.state != androidx.lifecycle.Lifecycle.State.RESUMED || finishingNow || destroyedNow
+                }
+                val exitState = scenario.state
+                var exitFinishing = false
+                var exitDestroyed = false
+                runCatching { scenario.onActivity { exitFinishing = it.isFinishing; exitDestroyed = it.isDestroyed } }
+                Log.i("ReaderInstrumentation", "Second Back lifecycle: state=$exitState finishing=$exitFinishing destroyed=$exitDestroyed")
+                assertTrue("Second Back did not exit reader: state=$exitState finishing=$exitFinishing destroyed=$exitDestroyed",
+                    exitFinishing || exitDestroyed || exitState != androidx.lifecycle.Lifecycle.State.RESUMED)
+            } finally { runCatching { scenario.close() } }
+        } finally { dao.deleteById(id); file.delete() }
+    }
+
+    @Test
+    fun epubContentsJumpBackRestoresExactOrigin() = runBlocking {
+        val id = "epub-toc-back-it-${System.currentTimeMillis()}"
+        val file = File(context.filesDir, "$id.epub")
+        createEpub(file)
+        dao.put(Book(id, "EPUB contents fixture", "", file.absolutePath, "epub"))
+        try {
+            val scenario = ActivityScenario.launch<BookReaderActivity>(Intent(context, BookReaderActivity::class.java).putExtra(BookReaderActivity.EXTRA_BOOK_ID, id))
+            try {
+                val fragment = awaitFragment(scenario)
+                val webView = awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                waitFor {
+                    val locator = viewValue { fragment.currentLocator.value }
+                    locator.locations.position != null && locator.locations.totalProgression != null
+                }
+                val origin = viewValue { fragment.currentLocator.value }
+                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                awaitView<ComposeView>(scenario) { it is ComposeView && it.visibility == View.VISIBLE }
+                val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+                waitFor { device.findObject(By.text(context.getString(com.example.readingapp.R.string.reader_action_index))) != null }
+                device.findObject(By.text(context.getString(com.example.readingapp.R.string.reader_action_index))).click()
+                waitFor { device.findObject(By.text("Chapter Two")) != null }
+                device.findObject(By.text("Chapter Two")).click()
+                waitFor { currentHref(fragment).contains("chapter2") }
+                val destination = viewValue { fragment.currentLocator.value }
+                assertNotEquals(origin.toJSON().toString(), destination.toJSON().toString())
+
+                executeBackAndWait()
+                var finishing = true
+                var destroyed = true
+                scenario.onActivity { finishing = it.isFinishing; destroyed = it.isDestroyed }
+                assertTrue("Activity finished after Back from contents jump", !finishing && !destroyed)
+                waitFor { currentHref(fragment).contains("chapter1") }
+                val returned = viewValue { fragment.currentLocator.value }
+                assertEquals("First Back after contents jump did not restore exact origin", origin.toJSON().toString(), returned.toJSON().toString())
+                scenario.close()
+            } finally { runCatching { scenario.close() } }
+        } finally { dao.deleteById(id); file.delete() }
+    }
+
+    @Test
+    fun epubBookmarkJumpBackRestoresExactOrigin() = runBlocking {
+        val id = "epub-bookmark-back-it-${System.currentTimeMillis()}"
+        val file = File(context.filesDir, "$id.epub")
+        createEpub(file)
+        dao.put(Book(id, "EPUB bookmark fixture", "", file.absolutePath, "epub"))
+        val destination = fixtureLocator(file, "chapter2.xhtml")
+        assertTrue("Fixture TOC locator has unexpected Chapter Two href: ${destination.href}", destination.href.endsWith("OEBPS/chapter2.xhtml"))
+        dao.putBookmark(ReaderBookmark(id, destination.toJSON().toString(), "Chapter Two"))
+        try {
+            assertTrue(
+                "Seeded bookmark was not persisted in Room",
+                dao.observeBookmarks(id).first().any { it.locatorJson == destination.toJSON().toString() },
+            )
+            val scenario = ActivityScenario.launch<BookReaderActivity>(Intent(context, BookReaderActivity::class.java).putExtra(BookReaderActivity.EXTRA_BOOK_ID, id))
+            try {
+                val fragment = awaitFragment(scenario)
+                val webView = awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                waitFor {
+                    val locator = viewValue { fragment.currentLocator.value }
+                    locator.locations.position != null && locator.locations.totalProgression != null
+                }
+                val origin = viewValue { fragment.currentLocator.value }
+                assertTrue("Reader did not settle at Chapter One", origin.href.contains("chapter1"))
+                val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+
+                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                awaitView<ComposeView>(scenario) { it is ComposeView && it.visibility == View.VISIBLE }
+                device.findObject(By.text(context.getString(com.example.readingapp.R.string.reader_action_index))).click()
+                device.findObject(By.text(context.getString(com.example.readingapp.R.string.reader_tab_bookmarks))).click()
+                waitFor { device.findObject(By.text("Chapter Two")) != null }
+                assertNotNull("Seeded Room bookmark is not visible in the bookmarks UI", device.findObject(By.text("Chapter Two")))
+                device.findObject(By.text("Chapter Two")).click()
+                waitFor {
+                    viewValue { fragment.currentLocator.value }.toJSON().toString() != origin.toJSON().toString()
+                }
+                val arrived = viewValue { fragment.currentLocator.value }
+                assertNotEquals("Bookmark selection did not change the current locator", origin.toJSON().toString(), arrived.toJSON().toString())
+                assertTrue("Bookmark selection did not navigate to Chapter Two", arrived.href.contains("chapter2"))
+
+                executeBackAndWait()
+                var finishing = true
+                var destroyed = true
+                scenario.onActivity { finishing = it.isFinishing; destroyed = it.isDestroyed }
+                assertTrue("Activity finished after Back from bookmark jump", !finishing && !destroyed)
+                waitFor { currentHref(fragment).contains("chapter1") }
+                val returned = viewValue { fragment.currentLocator.value }
+                assertEquals("Bookmark jump Back did not restore exact origin", origin.toJSON().toString(), returned.toJSON().toString())
+            } finally { runCatching { scenario.close() } }
+        } finally { dao.deleteById(id); file.delete() }
+    }
+
+    @Test
+    fun locatorHistoryRestoresExactLocatorAndBoundsPinchFontSize() {
+        val locator = Locator(
+            href = "OEBPS/chapter1.xhtml",
+            type = "application/xhtml+xml",
+            title = "Chapter One",
+            locations = Locator.Locations(progression = .4375, totalProgression = .21875),
+        )
+        val history = ReaderLocatorHistory()
+        history.push(locator)
+
+        assertEquals(locator.toJSON().toString(), history.pop()?.toJSON().toString())
+        assertEquals(null, history.pop())
+        assertEquals(36f, scaledReaderFontSize(35f, 1.5f), .001f)
+        assertEquals(12f, scaledReaderFontSize(13f, .5f), .001f)
+    }
 
     @Test
     fun pdfViewRestoresAndPersistsAccurateZeroBasedPage() = runBlocking {
@@ -183,6 +383,33 @@ class BookReaderActivityInstrumentedTest {
     }
 
     @Test
+    fun epubControlOverlayTogglesWithoutRecreatingNavigator() = runBlocking {
+        val id = "epub-remount-it-${System.currentTimeMillis()}"
+        val file = File(context.filesDir, "$id.epub")
+        createEpub(file)
+        dao.put(Book(id, "EPUB remount fixture", "", file.absolutePath, "epub"))
+        try {
+            val scenario = ActivityScenario.launch<BookReaderActivity>(
+                Intent(context, BookReaderActivity::class.java).putExtra(BookReaderActivity.EXTRA_BOOK_ID, id)
+            )
+            try {
+                val fragment = awaitFragment(scenario)
+                val webView = awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                val overlay = awaitView<ComposeView>(scenario) { it is ComposeView }
+                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                waitFor { visibilityOf(overlay) == View.VISIBLE }
+                assertSame(fragment, awaitFragment(scenario))
+                assertSame(webView, awaitView<WebView>(scenario) { it is WebView && it.width > 0 && it.height > 0 })
+            } finally {
+                runCatching { scenario.close() }
+            }
+        } finally {
+            dao.deleteById(id)
+            file.delete()
+        }
+    }
+
+    @Test
     fun singlePagePdfKeepsProgressFiniteAndAtZero() = runBlocking {
         val id = "pdf-single-page-it-${System.currentTimeMillis()}"
         val file = File(context.filesDir, "$id.pdf")
@@ -219,11 +446,30 @@ class BookReaderActivityInstrumentedTest {
         ZipOutputStream(file.outputStream()).use { zip ->
             zip.putText("mimetype", "application/epub+zip", stored = true)
             zip.putText("META-INF/container.xml", """<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""")
-            zip.putText("OEBPS/content.opf", """<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">reader-it</dc:identifier><dc:title>Reader fixture</dc:title><dc:language>es</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="chapter1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="chapter2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>""")
+            zip.putText("OEBPS/content.opf", """<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" prefix="rendition: http://www.idpf.org/vocab/rendition/#" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">reader-it</dc:identifier><dc:title>Reader fixture</dc:title><dc:language>es</dc:language><meta property="rendition:layout">reflowable</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="chapter1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="chapter2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>""")
             zip.putText("OEBPS/nav.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body><nav epub:type="toc"><ol><li><a href="chapter1.xhtml">Chapter One</a></li><li><a href="chapter2.xhtml">Chapter Two</a></li></ol></nav></body></html>""")
-            zip.putText("OEBPS/chapter1.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter One</title></head><body><h1>Chapter One</h1><p>First fixture page content.</p></body></html>""")
-            zip.putText("OEBPS/chapter2.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter Two</title></head><body><h1>Chapter Two</h1><p>Second fixture page content.</p></body></html>""")
+            zip.putText("OEBPS/chapter1.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter One</title></head><body><h1>Chapter One</h1><p>First fixture page content. <a id="note-link" href="chapter2.xhtml#note">Note</a></p></body></html>""")
+            zip.putText("OEBPS/chapter2.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter Two</title></head><body><h1>Chapter Two</h1><aside id="note"><p>Fixture note.</p></aside><p>Second fixture page content.</p></body></html>""")
         }
+    }
+
+    @OptIn(org.readium.r2.shared.ExperimentalReadiumApi::class)
+    private fun openFixtureLayout(file: File): EpubLayout? = runBlocking {
+        val publication = Streamer(context).open(FileAsset(file), allowUserInteraction = false).getOrThrow()
+        publication.metadata.presentation.layout
+    }
+
+    @OptIn(org.readium.r2.shared.ExperimentalReadiumApi::class)
+    private fun fixtureLocator(file: File, chapterHref: String): Locator = runBlocking {
+        val publication = Streamer(context).open(FileAsset(file), allowUserInteraction = false).getOrThrow()
+        val link = publication.readingOrder.first { it.href.endsWith(chapterHref) }
+        publication.locatorFromLink(link) ?: error("No locator generated for fixture chapter $chapterHref")
+    }
+
+    private fun executeBackAndWait() {
+        val descriptor = InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("input keyevent KEYCODE_BACK")
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
     }
 
     private fun ZipOutputStream.putText(path: String, content: String, stored: Boolean = false) {
@@ -287,6 +533,42 @@ class BookReaderActivityInstrumentedTest {
         scenario: ActivityScenario<BookReaderActivity>, view: View, xFraction: Float, yFraction: Float
     ) {
         dispatchGestureThroughWindow(scenario, view, xFraction, yFraction, xFraction, yFraction)
+    }
+
+    private fun dispatchPinchThroughWindow(scenario: ActivityScenario<BookReaderActivity>, target: View) {
+        val center = FloatArray(2)
+        scenario.onActivity {
+            val location = IntArray(2)
+            target.getLocationOnScreen(location)
+            center[0] = location[0] + target.width / 2f
+            center[1] = location[1] + target.height / 2f
+        }
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val downTime = android.os.SystemClock.uptimeMillis()
+        val properties = Array(2) { index -> MotionEvent.PointerProperties().apply { id = index; toolType = MotionEvent.TOOL_TYPE_FINGER } }
+        fun inject(action: Int, spread: Float, pointerCount: Int) {
+            val coordinates = Array(pointerCount) { index -> MotionEvent.PointerCoords().apply {
+                x = center[0] + if (index == 0) -spread else spread
+                y = center[1]
+                pressure = 1f
+                size = 1f
+            } }
+            val motion = MotionEvent.obtain(
+                downTime, android.os.SystemClock.uptimeMillis(), action, pointerCount,
+                properties.take(pointerCount).toTypedArray(), coordinates, 0, 0, 1f, 1f,
+                0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0
+            )
+            try { assertTrue("MotionEvent injection rejected action=$action", automation.injectInputEvent(motion, true)) }
+            finally { motion.recycle() }
+        }
+        inject(MotionEvent.ACTION_DOWN, 24f, 1)
+        inject(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 24f, 2)
+        repeat(8) { index ->
+            Thread.sleep(25)
+            inject(MotionEvent.ACTION_MOVE, 24f + (index + 1) * 8f, 2)
+        }
+        inject(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 88f, 2)
+        inject(MotionEvent.ACTION_UP, 88f, 1)
     }
 
     private fun awaitPdfSwipeToPage(scenario: ActivityScenario<BookReaderActivity>, pdf: PDFView, targetPage: Int) {
@@ -375,12 +657,16 @@ class BookReaderActivityInstrumentedTest {
     }
 
     private fun waitFor(assertion: () -> Boolean) {
+        assertTrue("Timed out waiting for reader state", waitForResult(assertion))
+    }
+
+    private fun waitForResult(assertion: () -> Boolean): Boolean {
         val deadline = System.currentTimeMillis() + 15_000
         while (System.currentTimeMillis() < deadline) {
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-            if (assertion()) return
+            if (assertion()) return true
             Thread.sleep(100)
         }
-        assertTrue("Timed out waiting for reader state", assertion())
+        return assertion()
     }
 }

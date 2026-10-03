@@ -5,25 +5,21 @@ import android.view.View
 import android.content.pm.ActivityInfo
 import android.view.WindowManager
 import android.widget.FrameLayout
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.toArgb
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
 import com.github.barteksc.pdfviewer.PDFView
 import androidx.lifecycle.lifecycleScope
@@ -37,6 +33,7 @@ import com.example.readingapp.ReaderPalette
 import com.example.readingapp.ReaderPreferences
 import com.example.readingapp.ReadingDatabase
 import java.io.File
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -57,9 +54,12 @@ import org.readium.r2.navigator.epub.EpubNavigatorFragment
 import org.readium.r2.navigator.epub.EpubPreferences
 import org.readium.r2.shared.ExperimentalReadiumApi
 import org.readium.r2.shared.Search
+import org.readium.r2.shared.publication.Link
 import org.readium.r2.shared.publication.Locator
 import org.readium.r2.shared.publication.Publication
 import org.readium.r2.shared.publication.asset.FileAsset
+import org.readium.r2.shared.publication.epub.EpubLayout
+import org.readium.r2.shared.publication.presentation.presentation
 import org.readium.r2.streamer.Streamer
 import org.readium.r2.shared.publication.services.search.SearchIterator
 import org.readium.r2.shared.publication.services.search.search
@@ -77,13 +77,20 @@ class BookReaderActivity : FragmentActivity() {
     private var searchJob: Job? = null
     private var controlsVisible by mutableStateOf(false)
     private var status by mutableStateOf(ReaderStatus.Loading)
-    private var contents by mutableStateOf(false)
-    private var searchVisible by mutableStateOf(false)
-    private var appearanceVisible by mutableStateOf(false)
+    private var panel by mutableStateOf(ReaderPanel.None)
+    private var navigationTab by mutableStateOf(ReaderNavTab.Contents)
     private var selectedFontSize by mutableFloatStateOf(18f)
     private var selectedPalette by mutableStateOf(ReaderPalette.LIGHT)
+    private var selectedFontFamily by mutableStateOf("system")
+    private var selectedLineHeight by mutableFloatStateOf(1.55f)
+    private var selectedPageMargin by mutableFloatStateOf(18f)
+    private var selectedJustified by mutableStateOf(false)
+    private var selectedContinuousScroll by mutableStateOf(true)
+    private var highContrast by mutableStateOf(false)
+    private var supportsReflowPrefs by mutableStateOf(true)
     private var searchQuery by mutableStateOf("")
     private var searchResults by mutableStateOf<List<Locator>>(emptyList())
+    private var searchInProgress by mutableStateOf(false)
     private var bookmarkItems by mutableStateOf<List<ReaderBookmark>>(emptyList())
     private var reduceMotion by mutableStateOf(false)
     private var previousOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -94,10 +101,13 @@ class BookReaderActivity : FragmentActivity() {
     private var pdfPageCount by mutableIntStateOf(0)
     private var currentLocator by mutableStateOf<Locator?>(null)
     private var searchGeneration = 0L
+    private var locatorHistorySize by mutableIntStateOf(0)
+    private val locatorHistory = ReaderLocatorHistory { locatorHistorySize = it }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Navigator fragments are recreated only after the Room-backed publication is reopened.
         super.onCreate(null)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         dao = ReadingDatabase.get(applicationContext).books()
         previousOrientation = requestedOrientation
         previousKeepScreenOn = window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
@@ -105,7 +115,7 @@ class BookReaderActivity : FragmentActivity() {
         if (bookId.isNullOrBlank()) { finish(); return }
 
         host = FrameLayout(this)
-        navigatorContainer = FrameLayout(this).apply { id = View.generateViewId() }
+        navigatorContainer = PinchGestureContainer(this).apply { id = View.generateViewId() }
         host.addView(navigatorContainer, FrameLayout.LayoutParams(-1, -1))
         val overlay = ComposeView(this).apply {
             isClickable = false
@@ -114,64 +124,105 @@ class BookReaderActivity : FragmentActivity() {
                 SideEffect {
                     syncOverlayVisibility()
                 }
-                MaterialTheme {
-                    BackHandler(contents || searchVisible || appearanceVisible || controlsVisible) {
+                val chrome = readerChrome(selectedPalette, highContrast)
+                val immersive = status == ReaderStatus.Ready && !controlsVisible && panel == ReaderPanel.None
+                LaunchedEffect(chrome.isLight, immersive) {
+                    applyReaderSystemBars(chrome.isLight, immersive)
+                }
+                MaterialTheme(colorScheme = readerColorScheme(chrome)) {
+                    BackHandler {
                         when {
-                            contents || searchVisible || appearanceVisible -> { contents = false; searchVisible = false; appearanceVisible = false; invalidateSearch() }
-                            else -> controlsVisible = false
+                            panel != ReaderPanel.None -> {
+                                closePanel()
+                            }
+                            else -> {
+                                val previousLocator = locatorHistory.pop()
+                                when {
+                                    previousLocator != null -> {
+                                        goToLocator(previousLocator, addToHistory = false)
+                                    }
+                                    controlsVisible -> {
+                                        controlsVisible = false
+                                    }
+                                    else -> {
+                                        finish()
+                                    }
+                                }
+                            }
                         }
+                    }
+                    val isPdf = book?.format == "pdf"
+                    val chapterLabel = when {
+                        isPdf && pdfPageCount > 0 -> getString(R.string.page_count, pdfPage + 1, pdfPageCount)
+                        else -> chapterLabelFor(currentLocator)
+                    }
+                    val progressPercent = when {
+                        isPdf && pdfPageCount > 0 -> ((pdfPage + 1) * 100 / pdfPageCount).coerceIn(0, 100)
+                        else -> ((currentLocator?.locations?.totalProgression ?: currentLocator?.locations?.progression ?: 0.0) * 100).roundToInt().coerceIn(0, 100)
                     }
                     ReaderOverlay(
                         status = status,
                         title = book?.title.orEmpty(),
+                        chrome = chrome,
+                        reduceMotion = reduceMotion,
+                        isPdf = isPdf,
+                        supportsReflowPrefs = supportsReflowPrefs,
                         controlsVisible = controlsVisible,
-                        tocVisible = contents,
-                        searchVisible = searchVisible,
-                        appearanceVisible = appearanceVisible,
-                         fontSize = selectedFontSize,
-                         isPdf = book?.format == "pdf",
-                         palette = selectedPalette,
-                        searchQuery = searchQuery,
-                        searchResults = searchResults,
+                        panel = panel,
+                        navTab = navigationTab,
+                        chapterLabel = chapterLabel,
+                        progressPercent = progressPercent,
                         toc = publication?.tableOfContents.orEmpty(),
-                        searchAvailable = publication?.isSearchable == true,
+                        currentHref = currentLocator?.href,
                         bookmarks = bookmarkItems,
                         canBookmark = currentLocator != null,
-                         pageLabel = if (book?.format == "pdf" && pdfPageCount > 0) getString(R.string.page_count, pdfPage + 1, pdfPageCount) else getString(R.string.reader_chapter_progress, currentLocator?.title ?: "", ((currentLocator?.locations?.totalProgression ?: currentLocator?.locations?.progression ?: 0.0) * 100).toInt()),
-                        reduceMotion = reduceMotion,
-                        onToggleControls = { controlsVisible = !controlsVisible },
-                         onClosePanel = { contents = false; searchVisible = false; appearanceVisible = false; invalidateSearch() },
+                        searchAvailable = publication?.isSearchable == true,
+                        searchQuery = searchQuery,
+                        searchResults = searchResults,
+                        searchInProgress = searchInProgress,
+                        appearance = ReaderAppearanceState(
+                            fontSize = selectedFontSize,
+                            palette = selectedPalette,
+                            fontFamily = selectedFontFamily,
+                            lineHeight = selectedLineHeight,
+                            pageMarginDp = selectedPageMargin,
+                            justified = selectedJustified,
+                            continuousScroll = selectedContinuousScroll,
+                        ),
+                        onToggleControls = { controlsVisible = !controlsVisible; syncOverlayVisibility() },
+                        onClosePanel = { closePanel() },
                         onBack = { finish() },
-                         onContents = { contents = !contents; searchVisible = false; appearanceVisible = false; invalidateSearch() },
-                         onSearch = { searchVisible = true; contents = false; appearanceVisible = false },
-                         onAppearance = { appearanceVisible = true; contents = false; searchVisible = false; invalidateSearch() },
-                        onFontSize = { delta -> lifecycleScope.launch { ReaderPreferences(applicationContext).setFontSize((selectedFontSize + delta).coerceIn(12f, 36f)) } },
-                        onPalette = { palette -> lifecycleScope.launch { ReaderPreferences(applicationContext).setReaderTheme(palette) } },
-                         onSearchQuery = { query ->
-                             searchQuery = query
-                             invalidateSearch()
-                             searchResults = emptyList()
-                         },
-                        onSearchSubmit = { search(searchQuery) },
-                        onSelectLink = { link ->
-                            val pub = publication ?: return@ReaderOverlay
-                            val loc = pub.locatorFromLink(link) ?: return@ReaderOverlay
-                            goToLocator(loc)
-                            contents = false
-                            searchVisible = false
-                            invalidateSearch()
-                        },
-                        onBookmark = { saveCurrentBookmark() },
-                        onRemoveBookmark = { json -> lifecycleScope.launch(Dispatchers.IO) { dao.removeBookmark(bookId, json) } },
+                        onOpenNavigation = { tab -> navigationTab = tab; panel = ReaderPanel.Navigation; invalidateSearch() },
+                        onOpenAppearance = { panel = ReaderPanel.Appearance; invalidateSearch() },
+                        onNavTab = { tab -> navigationTab = tab; if (tab == ReaderNavTab.Search) invalidateSearch() },
+                        onBookmark = { saveCurrentBookmark(); navigationTab = ReaderNavTab.Bookmarks; panel = ReaderPanel.Navigation; invalidateSearch() },
                         onOpenBookmark = { json ->
                             runCatching { Locator.fromJSON(JSONObject(json)) }.getOrNull()?.let(::goToLocator)
-                            contents = false
+                            closePanel()
+                        },
+                        onRemoveBookmark = { json -> lifecycleScope.launch(Dispatchers.IO) { dao.removeBookmark(bookId, json) } },
+                        onSelectLink = { link ->
+                            publication?.locatorFromLink(link)?.let(::goToLocator)
+                            closePanel()
                         },
                         onOpenSearchResult = { locator ->
                             goToLocator(locator)
-                            searchVisible = false
-                            invalidateSearch()
+                            closePanel()
                         },
+                        onSearchQuery = { query ->
+                            searchQuery = query
+                            invalidateSearch()
+                            searchResults = emptyList()
+                        },
+                        onSearchSubmit = { search(searchQuery) },
+                        onPalette = { palette -> lifecycleScope.launch { ReaderPreferences(applicationContext).setReaderTheme(palette) } },
+                        onFontSizeDelta = { delta -> lifecycleScope.launch { ReaderPreferences(applicationContext).setFontSize((selectedFontSize + delta).coerceIn(12f, 36f)) } },
+                        onFontSizeCommit = { value -> lifecycleScope.launch { ReaderPreferences(applicationContext).setFontSize(value.coerceIn(12f, 36f)) } },
+                        onFontFamily = { family -> lifecycleScope.launch { ReaderPreferences(applicationContext).setFontFamily(family) } },
+                        onLineHeightCommit = { value -> lifecycleScope.launch { ReaderPreferences(applicationContext).setLineHeight(value.coerceIn(1.1f, 2.2f)) } },
+                        onPageMarginCommit = { value -> lifecycleScope.launch { ReaderPreferences(applicationContext).setPageMargin(value.coerceIn(0f, 48f)) } },
+                        onJustified = { justified -> lifecycleScope.launch { ReaderPreferences(applicationContext).setJustified(justified) } },
+                        onContinuousScroll = { scroll -> lifecycleScope.launch { ReaderPreferences(applicationContext).setContinuousScroll(scroll) } },
                     )
                 }
             }
@@ -180,6 +231,18 @@ class BookReaderActivity : FragmentActivity() {
         host.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(host)
         lifecycleScope.launch { loadBook(bookId) }
+    }
+
+    private fun applyReaderSystemBars(isLight: Boolean, immersive: Boolean) {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = isLight
+        controller.isAppearanceLightNavigationBars = isLight
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (immersive) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
     }
 
     private suspend fun loadBook(bookId: String) {
@@ -191,6 +254,12 @@ class BookReaderActivity : FragmentActivity() {
         val preferences = ReaderPreferences(applicationContext)
         lifecycleScope.launch { preferences.fontSize.collectLatest { selectedFontSize = it } }
         lifecycleScope.launch { preferences.readerTheme.collectLatest { colors -> selectedPalette = ReaderPalette.entries.firstOrNull { it.colors == colors } ?: ReaderPalette.LIGHT } }
+        lifecycleScope.launch { preferences.fontFamily.collectLatest { selectedFontFamily = it } }
+        lifecycleScope.launch { preferences.lineHeightMultiplier.collectLatest { selectedLineHeight = it } }
+        lifecycleScope.launch { preferences.pageMarginDp.collectLatest { selectedPageMargin = it } }
+        lifecycleScope.launch { preferences.justifiedText.collectLatest { selectedJustified = it } }
+        lifecycleScope.launch { preferences.continuousScroll.collectLatest { selectedContinuousScroll = it } }
+        lifecycleScope.launch { preferences.highContrast.collectLatest { highContrast = it } }
         lifecycleScope.launch {
             combine(preferences.readerOrientation, preferences.keepScreenAwake, preferences.reduceMotion) { orientation, keepOn, motion ->
                 Triple(orientation, keepOn, motion)
@@ -218,16 +287,27 @@ class BookReaderActivity : FragmentActivity() {
                     .getOrThrow()
             }
             publication = opened
+            val reflowable = opened.metadata.presentation.layout != EpubLayout.FIXED
+            supportsReflowPrefs = reflowable
             val initial = loaded.readiumLocatorJson?.let { runCatching { Locator.fromJSON(JSONObject(it)) }.getOrNull() }
                 ?: legacyLocator(loaded, opened)
             val factory = when {
                 opened.conformsTo(Publication.Profile.EPUB) -> {
                     val preferences = ReaderPreferences(applicationContext)
-                    val prefs = withContext(Dispatchers.IO) { epubPreferences(preferences) }
+                    val prefs = withContext(Dispatchers.IO) { epubPreferences(preferences, reflowable) }
                     EpubNavigatorFragment.createFactory(
                         publication = opened,
                         initialLocator = initial,
                         listener = object : EpubNavigatorFragment.Listener {
+                            override fun shouldJumpToLink(link: Link): Boolean {
+                                val source = currentLocator
+                                val destination = opened.locatorFromLink(link)
+                                val shouldSave = source != null && destination != null &&
+                                    source.toJSON().toString() != destination.toJSON().toString()
+                                if (shouldSave) locatorHistory.push(source!!)
+                                return true
+                            }
+
                             override fun onTap(point: android.graphics.PointF): Boolean {
                                 val width = navigatorContainer.width.toFloat().coerceAtLeast(1f)
                                 if (point.x < width * .2f) navigator?.goBackward(true) {}
@@ -297,13 +377,22 @@ class BookReaderActivity : FragmentActivity() {
             val fragment = factory.instantiate(classLoader, "org.readium.r2.navigator.epub.EpubNavigatorFragment") as VisualNavigator
             supportFragmentManager.beginTransaction().replace(navigatorContainer.id, fragment as androidx.fragment.app.Fragment).commitNow()
             navigator = fragment
+            if (fragment is EpubNavigatorFragment && reflowable) {
+                (navigatorContainer as PinchGestureContainer).enablePinch(
+                    enabled = { status == ReaderStatus.Ready && supportsReflowPrefs },
+                    onScale = ::applyReflowPinchScale
+                )
+            }
             currentLocator = fragment.currentLocator.value
             if (fragment is EpubNavigatorFragment) {
                 val prefs = ReaderPreferences(applicationContext)
                 lifecycleScope.launch {
                     combine(prefs.fontSize, prefs.readerTheme, prefs.fontFamily, prefs.lineHeightMultiplier,
-                        prefs.pageMarginDp, prefs.justifiedText, prefs.continuousScroll) { values -> values }
-                        .collectLatest { fragment.submitPreferences(epubPreferences(prefs)) }
+                        prefs.pageMarginDp, prefs.justifiedText, prefs.continuousScroll, prefs.highContrast) { values -> values }
+                        .collectLatest {
+                            val submitted = epubPreferences(prefs, reflowable)
+                            fragment.submitPreferences(submitted)
+                        }
                 }
             }
             lifecycleScope.launch {
@@ -321,23 +410,56 @@ class BookReaderActivity : FragmentActivity() {
         }
     }
 
-    private suspend fun epubPreferences(prefs: ReaderPreferences): EpubPreferences {
-        val fontSize = prefs.fontSize.first()
+    private suspend fun epubPreferences(prefs: ReaderPreferences, reflowable: Boolean): EpubPreferences {
         val theme = prefs.readerTheme.first()
+        val palette = ReaderPalette.entries.firstOrNull { it.colors == theme } ?: ReaderPalette.LIGHT
+        val paper = readerPaper(palette, prefs.highContrast.first())
+        val base = EpubPreferences(
+            theme = when (ReaderPaletteName.from(theme)) {
+                "SEPIA" -> org.readium.r2.navigator.preferences.Theme.SEPIA
+                "DARK", "AMOLED" -> org.readium.r2.navigator.preferences.Theme.DARK
+                else -> org.readium.r2.navigator.preferences.Theme.LIGHT
+            },
+            backgroundColor = org.readium.r2.navigator.preferences.Color(paper.background.toArgb()),
+            textColor = org.readium.r2.navigator.preferences.Color(paper.foreground.toArgb()),
+        )
+        if (!reflowable) return base.copy(publisherStyles = true)
+        val fontSize = prefs.fontSize.first()
         val family = prefs.fontFamily.first()
-        return EpubPreferences(
-            fontFamily = when (family) { "serif" -> org.readium.r2.navigator.preferences.FontFamily.SERIF; "sans" -> org.readium.r2.navigator.preferences.FontFamily.SANS_SERIF; else -> org.readium.r2.navigator.preferences.FontFamily("system-ui") },
+        return base.copy(
+            fontFamily = when (family) {
+                "serif" -> org.readium.r2.navigator.preferences.FontFamily.SERIF
+                "sans" -> org.readium.r2.navigator.preferences.FontFamily.SANS_SERIF
+                else -> org.readium.r2.navigator.preferences.FontFamily("system-ui")
+            },
             fontSize = (fontSize / 18.0).coerceIn(.5, 2.5),
             lineHeight = prefs.lineHeightMultiplier.first().toDouble(),
             pageMargins = (prefs.pageMarginDp.first() / 18.0).toDouble(),
             textAlign = if (prefs.justifiedText.first()) org.readium.r2.navigator.preferences.TextAlign.JUSTIFY else org.readium.r2.navigator.preferences.TextAlign.START,
-            theme = when (ReaderPaletteName.from(theme)) { "SEPIA" -> org.readium.r2.navigator.preferences.Theme.SEPIA; "DARK", "AMOLED" -> org.readium.r2.navigator.preferences.Theme.DARK; else -> org.readium.r2.navigator.preferences.Theme.LIGHT },
-            backgroundColor = org.readium.r2.navigator.preferences.Color(theme.background.toInt()),
-            textColor = org.readium.r2.navigator.preferences.Color(theme.foreground.toInt()),
             publisherStyles = false,
             scroll = prefs.continuousScroll.first(),
             columnCount = org.readium.r2.navigator.preferences.ColumnCount.ONE
         )
+    }
+
+    private fun chapterLabelFor(locator: Locator?): String {
+        val pub = publication ?: return getString(R.string.reader_untitled_chapter)
+        locator?.title?.takeIf { it.isNotBlank() }?.let { return it }
+        val href = locator?.href
+        if (href != null) {
+            findLinkTitle(pub.tableOfContents, href)?.let { return it }
+        }
+        val index = pub.readingOrder.indexOfFirst { it.href == href }
+        return if (index >= 0) getString(R.string.reader_chapter_number, index + 1) else getString(R.string.reader_untitled_chapter)
+    }
+
+    private fun findLinkTitle(links: List<Link>, href: String): String? {
+        val target = href.substringBefore('#')
+        for (link in links) {
+            if (link.href.substringBefore('#') == target) return link.title?.takeIf { it.isNotBlank() }
+            findLinkTitle(link.children, href)?.let { return it }
+        }
+        return null
     }
 
     private fun legacyLocator(book: Book, publication: Publication): Locator? {
@@ -370,25 +492,36 @@ class BookReaderActivity : FragmentActivity() {
     private fun saveCurrentBookmark() {
         val currentBook = book ?: return
         val locator = currentLocator ?: return
+        val label = locator.title?.takeIf { it.isNotBlank() } ?: chapterLabelFor(locator)
         lifecycleScope.launch(Dispatchers.IO) {
-            dao.putBookmark(ReaderBookmark(currentBook.id, locator.toJSON().toString(), locator.title ?: locator.href))
+            dao.putBookmark(ReaderBookmark(currentBook.id, locator.toJSON().toString(), label))
         }
+    }
+
+    private fun closePanel() {
+        panel = ReaderPanel.None
+        invalidateSearch()
     }
 
     private fun invalidateSearch() {
         searchGeneration++
         searchJob?.cancel()
         searchJob = null
+        searchInProgress = false
     }
 
     private fun syncOverlayVisibility() {
-        val hidden = status == ReaderStatus.Ready && !controlsVisible && !contents && !searchVisible && !appearanceVisible
+        val hidden = status == ReaderStatus.Ready && !controlsVisible && panel == ReaderPanel.None && locatorHistorySize == 0
         overlayView?.visibility = if (hidden) View.GONE else View.VISIBLE
     }
 
-    private fun goToLocator(locator: Locator) {
+    private fun goToLocator(locator: Locator, addToHistory: Boolean = true) {
         val visualNavigator = navigator
         if (visualNavigator != null) {
+            val previous = currentLocator
+            if (addToHistory && previous != null && previous.toJSON().toString() != locator.toJSON().toString()) {
+                locatorHistory.push(previous)
+            }
             visualNavigator.go(locator, true)
             return
         }
@@ -400,6 +533,17 @@ class BookReaderActivity : FragmentActivity() {
         }
     }
 
+    private fun applyReflowPinchScale(scaleFactor: Float) {
+        if (status != ReaderStatus.Ready || !supportsReflowPrefs) return
+        val nextSize = scaledReaderFontSize(selectedFontSize, scaleFactor)
+        if (nextSize != selectedFontSize) {
+            selectedFontSize = nextSize
+            lifecycleScope.launch {
+                ReaderPreferences(applicationContext).setFontSize(nextSize)
+            }
+        }
+    }
+
     @OptIn(Search::class)
     private fun search(query: String) {
         searchJob?.cancel()
@@ -408,7 +552,8 @@ class BookReaderActivity : FragmentActivity() {
             val activePublication = publication ?: return@launch
             if (!isCurrentSearchRequest(token, searchGeneration, query, searchQuery)) return@launch
             searchResults = emptyList()
-            if (query.isBlank()) return@launch
+            if (query.isBlank()) { searchInProgress = false; return@launch }
+            searchInProgress = true
             var iterator: SearchIterator? = null
             try {
                 iterator = activePublication.search(query).getOrThrow()
@@ -425,6 +570,7 @@ class BookReaderActivity : FragmentActivity() {
             } catch (_: Exception) {
                 if (isCurrentSearchRequest(token, searchGeneration, query, searchQuery)) searchResults = emptyList()
             } finally {
+                if (isCurrentSearchRequest(token, searchGeneration, query, searchQuery)) searchInProgress = false
                 iterator?.close()
             }
         }
@@ -458,154 +604,84 @@ class BookReaderActivity : FragmentActivity() {
         requestedOrientation = previousOrientation
         if (previousKeepScreenOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Leave the system bars visible and un-tinted for the next screen instead of keeping the reader's immersive state.
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            show(WindowInsetsCompat.Type.systemBars())
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
         super.onDestroy()
     }
 
     companion object { const val EXTRA_BOOK_ID = "book_id" }
 }
 
-private enum class ReaderStatus { Loading, Ready, Error }
+internal class PinchGestureContainer(context: android.content.Context) : FrameLayout(context) {
+    private var pinchEnabled: (() -> Boolean)? = null
+    private var onScale: ((Float) -> Unit)? = null
+    private var pinchCaptured = false
+    private var previousSpan = 0f
+
+    fun enablePinch(enabled: () -> Boolean, onScale: (Float) -> Unit) {
+        pinchEnabled = enabled
+        this.onScale = onScale
+    }
+
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (pinchEnabled?.invoke() == true && onScale != null) {
+            if (event.actionMasked == android.view.MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
+                pinchCaptured = true
+                previousSpan = pointerSpan(event)
+            } else if (event.actionMasked == android.view.MotionEvent.ACTION_MOVE && event.pointerCount >= 2) {
+                val span = pointerSpan(event)
+                if (!pinchCaptured) pinchCaptured = true
+                if (previousSpan > 0f && span > 0f) {
+                    val scaleFactor = span / previousSpan
+                    if (kotlin.math.abs(scaleFactor - 1f) >= .01f) {
+                        onScale?.invoke(scaleFactor)
+                    }
+                }
+                previousSpan = span
+            } else if (event.actionMasked == android.view.MotionEvent.ACTION_POINTER_UP) {
+                previousSpan = 0f
+            }
+        }
+        val handled = super.dispatchTouchEvent(event)
+        if (pinchCaptured && (event.actionMasked == android.view.MotionEvent.ACTION_UP || event.actionMasked == android.view.MotionEvent.ACTION_CANCEL)) {
+            pinchCaptured = false
+            previousSpan = 0f
+        }
+        return handled
+    }
+
+    private fun pointerSpan(event: android.view.MotionEvent): Float =
+        kotlin.math.hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1))
+
+    override fun onInterceptTouchEvent(event: android.view.MotionEvent): Boolean =
+        pinchCaptured || super.onInterceptTouchEvent(event)
+
+    override fun onTouchEvent(event: android.view.MotionEvent): Boolean =
+        if (pinchCaptured) true else super.onTouchEvent(event)
+}
+
+internal class ReaderLocatorHistory(private val onSizeChanged: (Int) -> Unit = {}) {
+    private val entries = ArrayDeque<Locator>()
+    val isEmpty: Boolean get() = entries.isEmpty()
+
+    fun push(locator: Locator) {
+        entries.addLast(locator)
+        onSizeChanged(entries.size)
+    }
+
+    fun pop(): Locator? {
+        if (entries.isEmpty()) return null
+        val locator = entries.removeLast()
+        onSizeChanged(entries.size)
+        return locator
+    }
+}
+
+internal fun scaledReaderFontSize(current: Float, scaleFactor: Float): Float =
+    (current * scaleFactor).coerceIn(12f, 36f)
+
 private object ReaderPaletteName { fun from(theme: com.example.readingapp.ReaderTheme) = if (theme.background == 0xFF000000) "AMOLED" else if (theme.background == 0xFF252525) "DARK" else if (theme.background == 0xFFF0E2C4) "SEPIA" else "LIGHT" }
-
-@Composable
-private fun ReaderOverlay(
-    status: ReaderStatus, title: String, controlsVisible: Boolean, tocVisible: Boolean,
-    searchVisible: Boolean, appearanceVisible: Boolean, fontSize: Float, isPdf: Boolean, palette: ReaderPalette,
-    searchQuery: String, searchResults: List<Locator>, searchAvailable: Boolean, pageLabel: String,
-    toc: List<org.readium.r2.shared.publication.Link>, bookmarks: List<ReaderBookmark>, canBookmark: Boolean,
-    reduceMotion: Boolean, onToggleControls: () -> Unit, onClosePanel: () -> Unit, onBack: () -> Unit, onContents: () -> Unit,
-    onSearch: () -> Unit, onSearchQuery: (String) -> Unit, onSearchSubmit: () -> Unit,
-    onAppearance: () -> Unit, onFontSize: (Float) -> Unit, onPalette: (ReaderPalette) -> Unit,
-    onSelectLink: (org.readium.r2.shared.publication.Link) -> Unit, onBookmark: () -> Unit,
-    onOpenBookmark: (String) -> Unit, onRemoveBookmark: (String) -> Unit,
-    onOpenSearchResult: (Locator) -> Unit
-) {
-    Box(Modifier.fillMaxSize()) {
-        when (status) {
-            ReaderStatus.Loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-            ReaderStatus.Error -> Text(stringResource(R.string.reader_load_error), Modifier.align(Alignment.Center).padding(24.dp))
-            ReaderStatus.Ready -> Box(Modifier.fillMaxSize())
-        }
-        if (status == ReaderStatus.Ready) {
-            AnimatedVisibility(visible = controlsVisible, enter = if (reduceMotion) EnterTransition.None else fadeIn(), exit = if (reduceMotion) ExitTransition.None else fadeOut()) {
-                Column(Modifier.fillMaxWidth().align(Alignment.TopCenter).background(MaterialTheme.colorScheme.surface.copy(alpha = .92f)).padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = onBack) { Text(stringResource(R.string.back)) }
-                        Text(title, Modifier.weight(1f), maxLines = 1)
-                        TextButton(onClick = onToggleControls) { Text(stringResource(R.string.close_reader_controls)) }
-                    }
-                }
-                Row(Modifier.fillMaxWidth().align(Alignment.BottomCenter).background(MaterialTheme.colorScheme.surface.copy(alpha = .92f)).padding(12.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    Text(pageLabel, Modifier.align(Alignment.CenterVertically))
-                    TextButton(onClick = onContents) { Text(stringResource(R.string.reader_contents)) }
-                    TextButton(onClick = onSearch) { Text(stringResource(R.string.reader_search)) }
-                    TextButton(onClick = onBookmark, enabled = canBookmark) { Text(stringResource(R.string.reader_bookmark)) }
-                    TextButton(onClick = onAppearance) { Text(stringResource(R.string.appearance)) }
-                }
-            }
-        }
-        if (tocVisible) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .32f)).clickable(onClick = onClosePanel))
-            ReaderContents(toc, bookmarks, onSelectLink, onOpenBookmark, onRemoveBookmark, onClosePanel, Modifier.align(Alignment.BottomCenter))
-        }
-        if (searchVisible) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .32f)).clickable(onClick = onClosePanel))
-            ReaderSearch(searchQuery, searchResults, searchAvailable, onSearchQuery, onSearchSubmit, onOpenSearchResult, onClosePanel, Modifier.align(Alignment.BottomCenter))
-        }
-        if (appearanceVisible) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .32f)).clickable(onClick = onClosePanel))
-            ReaderAppearance(fontSize, isPdf, palette, onFontSize, onPalette, onClosePanel, Modifier.align(Alignment.BottomCenter))
-        }
-    }
-}
-
-@Composable
-private fun ReaderContents(toc: List<org.readium.r2.shared.publication.Link>, bookmarks: List<ReaderBookmark>, onSelect: (org.readium.r2.shared.publication.Link) -> Unit, onBookmark: (String) -> Unit, onRemoveBookmark: (String) -> Unit, onClose: () -> Unit, modifier: Modifier = Modifier) {
-    val flatToc = remember(toc) { flattenToc(toc) }
-    Surface(modifier.fillMaxWidth().fillMaxHeight(.55f), tonalElevation = 8.dp) {
-        Column(Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.reader_contents), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                TextButton(onClick = onClose) { Text(stringResource(R.string.close_reader_controls)) }
-            }
-            androidx.compose.foundation.lazy.LazyColumn {
-                items(flatToc.size) { index ->
-                    val (link, depth) = flatToc[index]
-                    TextButton(onClick = { onSelect(link) }, modifier = Modifier.padding(start = (depth * 16).dp).heightIn(min = 48.dp)) { Text(link.title ?: link.href) }
-                }
-                items(bookmarks.size) { index ->
-                    val item = bookmarks[index]
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { onBookmark(item.locatorJson) }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text(item.title) }
-                        TextButton(onClick = { onRemoveBookmark(item.locatorJson) }, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.remove_bookmark)) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ReaderSearch(query: String, results: List<Locator>, available: Boolean, onQuery: (String) -> Unit, onSearch: () -> Unit, onSelect: (Locator) -> Unit, onClose: () -> Unit, modifier: Modifier = Modifier) {
-    Surface(modifier.fillMaxWidth().fillMaxHeight(.55f), tonalElevation = 8.dp) {
-        Column(Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.reader_search), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                TextButton(onClick = onClose) { Text(stringResource(R.string.close_reader_controls)) }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                BasicTextField(query, onQuery, Modifier.weight(1f).heightIn(min = 48.dp), decorationBox = { inner ->
-                    if (query.isEmpty()) Text(stringResource(R.string.reader_search_hint), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    inner()
-                })
-                TextButton(onClick = onSearch, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.reader_search_action)) }
-            }
-            if (!available) Text(stringResource(R.string.reader_search_unavailable))
-            else if (results.isEmpty() && query.isNotBlank()) Text(stringResource(R.string.reader_search_empty))
-            androidx.compose.foundation.lazy.LazyColumn {
-                items(results.size) { index ->
-                    val locator = results[index]
-                    TextButton(onClick = { onSelect(locator) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                        Text(locator.title ?: locator.text.highlight ?: locator.href)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ReaderAppearance(fontSize: Float, isPdf: Boolean, palette: ReaderPalette, onFontSize: (Float) -> Unit, onPalette: (ReaderPalette) -> Unit, onClose: () -> Unit, modifier: Modifier = Modifier) {
-    Surface(modifier.fillMaxWidth().fillMaxHeight(.45f), tonalElevation = 8.dp) {
-        Column(Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.appearance), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                TextButton(onClick = onClose) { Text(stringResource(R.string.close_reader_controls)) }
-            }
-            if (isPdf) {
-                Text(stringResource(R.string.reader_pdf_appearance_note))
-            } else {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(stringResource(R.string.font_size, fontSize.toInt()))
-                    TextButton(onClick = { onFontSize(-1f) }, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.reader_font_decrease)) }
-                    TextButton(onClick = { onFontSize(1f) }, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.reader_font_increase)) }
-                }
-                Row(horizontalArrangement = Arrangement.SpaceEvenly) {
-                    ReaderPalette.entries.forEach { option ->
-                        TextButton(onClick = { onPalette(option) }, modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text(stringResource(when (option) {
-                                ReaderPalette.LIGHT -> R.string.theme_light
-                                ReaderPalette.SEPIA -> R.string.theme_sepia
-                                ReaderPalette.DARK -> R.string.theme_dark
-                                ReaderPalette.AMOLED -> R.string.theme_amoled
-                            }) + if (palette == option) " ✓" else "")
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun flattenToc(links: List<org.readium.r2.shared.publication.Link>): List<Pair<org.readium.r2.shared.publication.Link, Int>> =
-    links.flatMap { link -> listOf(link to 0) + flattenToc(link.children).map { it.first to (it.second + 1) } }
