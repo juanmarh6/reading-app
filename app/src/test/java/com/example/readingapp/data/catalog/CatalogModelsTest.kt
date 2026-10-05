@@ -212,4 +212,31 @@ class CatalogModelsTest {
         assertEquals("2026", query.original)
         assertEquals(CatalogSearchValue.Year(2026), query.value)
     }
+
+    // --- CSS-2: CatalogCapabilities advertises query fields independently of the search operation ---
+
+    @Test fun capabilitiesDefaultToNoQueryFields() {
+        val caps = CatalogCapabilities()
+        assertFalse(caps.searchFields.supports(CatalogSearchField.ALL))
+        assertFalse(caps.searchFields.supports(CatalogSearchField.LANGUAGE))
+        assertFalse(caps.searchFields.supports(CatalogSearchField.TITLE))
+    }
+
+    @Test fun capabilitiesExposeSearchFieldsIndependentlyOfSearchOperation() {
+        val caps = CatalogCapabilities(
+            search = true,
+            searchFields = CatalogSearchCapabilities(setOf(CatalogSearchField.ALL, CatalogSearchField.LANGUAGE)),
+        )
+        assertTrue(caps.search)
+        assertTrue(caps.searchFields.supports(CatalogSearchField.ALL))
+        assertTrue(caps.searchFields.supports(CatalogSearchField.LANGUAGE))
+        assertFalse(caps.searchFields.supports(CatalogSearchField.ISBN))
+        assertFalse(caps.searchFields.supports(CatalogSearchField.YEAR))
+    }
+
+    @Test fun searchEnabledWithoutDeclaredFieldsSupportsNoQueryField() {
+        val caps = CatalogCapabilities(search = true)
+        assertTrue(caps.search)
+        assertFalse(caps.searchFields.supports(CatalogSearchField.ALL))
+    }
 }

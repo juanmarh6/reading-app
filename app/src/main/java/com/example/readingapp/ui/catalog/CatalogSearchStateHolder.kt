@@ -7,6 +7,10 @@ import com.example.readingapp.data.catalog.CatalogPage
 import com.example.readingapp.data.catalog.CatalogPageResult
 import com.example.readingapp.data.catalog.CatalogRepository
 import com.example.readingapp.data.catalog.CatalogResult
+import com.example.readingapp.data.catalog.CatalogSearchField
+import com.example.readingapp.data.catalog.CatalogSearchNormalization
+import com.example.readingapp.data.catalog.CatalogSearchQuery
+import com.example.readingapp.data.catalog.CatalogSearchValue
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.CatalogWork
 import com.example.readingapp.data.catalog.kind
@@ -156,7 +160,15 @@ class CatalogSearchStateHolder(
     private suspend fun runSearch(query: String, page: CatalogPage?, requestId: String) {
         val started = System.nanoTime()
         try {
-            val result = repository.search(sourceId, query, page, requestId)
+            // CSS-2 boundary adaptation: the free-text submit path is the ALL field
+            // for now. The query is built through the normalized model so its value
+            // is canonical; CSS-3 adds field selection and validation.
+            val searchQuery = CatalogSearchQuery(
+                CatalogSearchField.ALL,
+                query,
+                CatalogSearchValue.Text(CatalogSearchNormalization.normalizeText(query)),
+            )
+            val result = repository.search(sourceId, searchQuery, page, requestId)
             if (!isLatest(requestId)) return
             when (result) {
                 is CatalogResult.Success -> {

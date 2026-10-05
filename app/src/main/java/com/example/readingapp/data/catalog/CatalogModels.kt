@@ -50,6 +50,14 @@ data class CatalogCapabilities(
     val resolve: Boolean = false,
     val acquire: Boolean = false,
     val supportedFormats: Set<String> = emptySet(),
+    /**
+     * The search fields this provider actually honors, independent of the
+     * boolean [search] operation support. Defaults to no fields: a provider that
+     * does not explicitly list fields supports none, so a structured search for
+     * any field is reported as an unsupported-field outcome rather than silently
+     * mapped to combined semantics.
+     */
+    val searchFields: CatalogSearchCapabilities = CatalogSearchCapabilities.NONE,
 )
 
 /** Normalized author. Gutendex supplies a name plus optional birth/death years and no author id. */

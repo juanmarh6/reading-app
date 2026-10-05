@@ -45,11 +45,12 @@ class GutendexCatalog(
     private val locations = ConcurrentHashMap<String, ResolvedResource>()
 
     /**
-     * A continuation entry bound to the query that produced it. The token is
-     * derived from `(query, url)`, so a token can never be replayed against a
-     * different query, and this instance's map keeps foreign-source tokens out.
+     * A continuation entry bound to the full query that produced it. The token is
+     * derived from `(sourceId, query identity, url)`, where query identity is the
+     * selected field plus canonical value plus original display input, so a token
+     * can never be replayed against a different field, value, original, or source.
      */
-    private data class PageContinuation(val query: String, val url: String)
+    private data class PageContinuation(val query: CatalogSearchQuery, val url: String)
 
     /** Opaque page token -> query-bound continuation, populated during search and consumed on the next search. */
     private val pageUrls = ConcurrentHashMap<String, PageContinuation>()
@@ -88,10 +89,24 @@ class GutendexCatalog(
         resolve = true,
         acquire = true,
         supportedFormats = setOf(CatalogFormats.EPUB),
+        searchFields = CatalogSearchCapabilities(setOf(CatalogSearchField.ALL, CatalogSearchField.LANGUAGE)),
     )
 
-    override suspend fun search(query: String, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> {
+    override suspend fun search(query: CatalogSearchQuery, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> {
         val started = System.nanoTime()
+        // Defense in depth: reject an unsupported field even when the caller
+        // bypassed the repository-level capability guard. Never rewrite a
+        // selected field into combined search.
+        if (!capabilities.searchFields.supports(query.field)) {
+            val error = CatalogError.UnsupportedField(query.field, source.id)
+            debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
+                "phase" to "provider_search_end", "requestId" to requestId,
+                "field" to query.field.name, "result" to "failure",
+                "error" to CatalogDebug.errorLabel(error),
+                "durationMs" to ((System.nanoTime() - started) / 1_000_000),
+            ))
+            return CatalogResult.Failure(error)
+        }
         val continuation = page?.let { pageUrls[it.token] }
         if (page != null && (continuation == null || continuation.query != query)) {
             val error = CatalogError.UnresolvedPage(page.token)
@@ -103,12 +118,13 @@ class GutendexCatalog(
             return CatalogResult.Failure(error)
         }
         val url = continuation?.url
-            ?: "$baseUrl/books?search=${URLEncoder.encode(query, "UTF-8")}"
+            ?: "$baseUrl/books?${GutendexMapper.searchQueryString(query)}"
         debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
             "phase" to "provider_search_start",
             "requestId" to requestId,
             "provider" to source.id.value,
-            "query" to CatalogDebug.sanitizeQuery(query),
+            "query" to CatalogDebug.sanitizeQuery(query.original),
+            "field" to query.field.name,
             "url" to CatalogDebug.sanitizeUrl(url),
         ))
         val result = when (val jsonResult = fetchJson(url, requestId)) {
@@ -135,11 +151,11 @@ class GutendexCatalog(
      * object missing the required `results` array is reported as a typed parse
      * failure rather than a successful empty page.
      */
-    private fun mapPage(json: JSONObject, query: String, requestId: String): CatalogResult<CatalogPageResult> =
+    private fun mapPage(json: JSONObject, query: CatalogSearchQuery, requestId: String): CatalogResult<CatalogPageResult> =
         try {
             val page = GutendexMapper.pageFromJson(source, json)
             val nextPage = page.nextUrl?.let { raw ->
-                val token = GutendexMapper.pageToken(query, raw)
+                val token = GutendexMapper.pageToken(query, source.id, raw)
                 pageUrls[token] = PageContinuation(query, raw)
                 CatalogPage(token)
             }
@@ -359,6 +375,37 @@ object GutendexMapper {
      * queries. The adapter stores the raw URL privately under this token.
      */
     fun pageToken(query: String, url: String): String = pageToken("$query\u0000$url")
+
+    /**
+     * Encodes the canonical query value into the exact Gutendex query string for
+     * the two supported fields. [CatalogSearchField.ALL] canonical text maps to
+     * the `search` parameter; [CatalogSearchField.LANGUAGE] canonical ISO 639-1
+     * code maps to the native `languages` parameter. Any other field is
+     * unsupported and must be rejected before this point, so reaching here with
+     * one is a bug. Encoding stays adapter-owned.
+     */
+    fun searchQueryString(query: CatalogSearchQuery): String = when (query.field) {
+        CatalogSearchField.ALL -> "search=${URLEncoder.encode((query.value as CatalogSearchValue.Text).normalized, "UTF-8")}"
+        CatalogSearchField.LANGUAGE -> "languages=${URLEncoder.encode((query.value as CatalogSearchValue.Language).code, "UTF-8")}"
+        else -> throw IllegalArgumentException("unsupported Gutendex search field: ${query.field}")
+    }
+
+    /**
+     * Query-bound continuation token keyed by source, selected field, canonical
+     * value, original display input, and raw URL. Two different queries (any of
+     * field, value, or original) or a different source yield different tokens, so
+     * a token can never be replayed against another query or adapter.
+     */
+    fun pageToken(query: CatalogSearchQuery, sourceId: CatalogSourceId, url: String): String =
+        pageToken("${sourceId.value}\u0000${queryIdentity(query)}\u0000$url")
+
+    /** A stable string for the full identity of a [CatalogSearchQuery] (field, canonical value, original). */
+    private fun queryIdentity(query: CatalogSearchQuery): String = when (val value = query.value) {
+        is CatalogSearchValue.Text -> "${query.field.name}\u0000text\u0000${value.normalized}\u0000${query.original}"
+        is CatalogSearchValue.Language -> "${query.field.name}\u0000lang\u0000${value.code}\u0000${query.original}"
+        is CatalogSearchValue.Isbn -> "${query.field.name}\u0000isbn\u0000${value.canonical}\u0000${query.original}"
+        is CatalogSearchValue.Year -> "${query.field.name}\u0000year\u0000${value.year}\u0000${query.original}"
+    }
 
     /**
      * Parses a search envelope into normalized works plus the raw continuation

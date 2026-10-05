@@ -33,6 +33,14 @@ sealed class CatalogError {
     /** The requested operation is not advertised by the source's capabilities. */
     data class Unsupported(val operation: String, val sourceId: CatalogSourceId) : CatalogError()
 
+    /**
+     * The selected search field is not advertised by the source's
+     * [CatalogSearchCapabilities]. The requested field is preserved so the UI can
+     * report exactly which criterion is unsupported; it is never rewritten to
+     * [CatalogSearchField.ALL] or combined semantics.
+     */
+    data class UnsupportedField(val field: CatalogSearchField, val sourceId: CatalogSourceId) : CatalogError()
+
     /** A URL or redirect hop violated the transport URL/redirect policy. */
     data class PolicyViolation(val url: String) : CatalogError()
 
@@ -73,6 +81,7 @@ sealed class CatalogError {
  */
 fun CatalogError.kind(): CatalogErrorKind = when (this) {
     is CatalogError.Unsupported -> CatalogErrorKind.PROVIDER
+    is CatalogError.UnsupportedField -> CatalogErrorKind.PROVIDER
     is CatalogError.PolicyViolation -> CatalogErrorKind.PROVIDER
     is CatalogError.Network -> when (failure) {
         NetworkFailure.CONNECTION -> CatalogErrorKind.NO_CONNECTION

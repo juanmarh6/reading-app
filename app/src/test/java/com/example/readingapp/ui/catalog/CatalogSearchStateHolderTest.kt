@@ -11,6 +11,7 @@ import com.example.readingapp.data.catalog.CatalogPage
 import com.example.readingapp.data.catalog.CatalogPageResult
 import com.example.readingapp.data.catalog.CatalogRepository
 import com.example.readingapp.data.catalog.CatalogResult
+import com.example.readingapp.data.catalog.CatalogSearchQuery
 import com.example.readingapp.data.catalog.CatalogSource
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.CatalogWork
@@ -337,12 +338,12 @@ class CatalogSearchStateHolderTest {
     }
 
     private class FakeRepo : CatalogRepository {
-        var handler: suspend (String, String?) -> CatalogResult<CatalogPageResult> =
+        var handler: suspend (CatalogSearchQuery, String?) -> CatalogResult<CatalogPageResult> =
             { _, _ -> CatalogResult.Success(CatalogPageResult(emptyList(), null)) }
         val requestIds = mutableListOf<String>()
         val pageTokens = mutableListOf<String?>()
 
-        override suspend fun search(sourceId: CatalogSourceId, query: String, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> {
+        override suspend fun search(sourceId: CatalogSourceId, query: CatalogSearchQuery, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> {
             requestIds += requestId
             pageTokens += page?.token
             return handler(query, page?.token)

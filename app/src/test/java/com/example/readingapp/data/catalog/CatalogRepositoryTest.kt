@@ -10,9 +10,12 @@ class CatalogRepositoryTest {
     private val noCapabilities = FakeAdapter("nosearch", CatalogCapabilities())
     private val repo = DefaultCatalogRepository(listOf(noCapabilities))
 
+    private fun allQuery(text: String) = CatalogSearchQuery(CatalogSearchField.ALL, text, CatalogSearchValue.Text(text))
+    private fun languageQuery(code: String) = CatalogSearchQuery(CatalogSearchField.LANGUAGE, code, CatalogSearchValue.Language(code))
+
     @Test fun searchWithoutCapabilityFailsAsTypedUnsupported() {
         runBlocking {
-            val result = repo.search(CatalogSourceId("nosearch"), "x", requestId = "r1")
+            val result = repo.search(CatalogSourceId("nosearch"), allQuery("x"), requestId = "r1")
             assertTrue(result is CatalogResult.Failure)
             assertTrue((result as CatalogResult.Failure).error is CatalogError.Unsupported)
         }
@@ -47,7 +50,7 @@ class CatalogRepositoryTest {
         val adapter = RecordingAdapter()
         val loggingRepo = DefaultCatalogRepository(listOf(adapter), debug = sink)
         runBlocking {
-            loggingRepo.search(CatalogSourceId("rec"), "x", requestId = "req-9")
+            loggingRepo.search(CatalogSourceId("rec"), allQuery("x"), requestId = "req-9")
         }
         assertEquals("req-9", adapter.lastRequestId)
         val joined = sink.events.joinToString("\n")
@@ -56,6 +59,46 @@ class CatalogRepositoryTest {
         assertTrue(joined.contains("requestId=req-9"))
         assertTrue(joined.contains("phase=repo_search_end"))
         assertTrue(joined.contains("result=success"))
+    }
+
+    @Test fun searchWithUnsupportedFieldFailsAsTypedUnsupportedField() {
+        val adapter = FakeAdapter(
+            "allonly",
+            CatalogCapabilities(search = true, searchFields = CatalogSearchCapabilities(setOf(CatalogSearchField.ALL))),
+        )
+        val fieldRepo = DefaultCatalogRepository(listOf(adapter))
+        runBlocking {
+            val result = fieldRepo.search(CatalogSourceId("allonly"), languageQuery("es"), requestId = "r1")
+            assertTrue(result is CatalogResult.Failure)
+            val error = (result as CatalogResult.Failure).error
+            assertTrue(error is CatalogError.UnsupportedField)
+            assertEquals(CatalogSearchField.LANGUAGE, (error as CatalogError.UnsupportedField).field)
+            assertEquals(CatalogSourceId("allonly"), error.sourceId)
+        }
+    }
+
+    @Test fun searchWithSupportedFieldDelegatesAndReturnsSuccess() {
+        val adapter = FakeAdapter(
+            "allonly",
+            CatalogCapabilities(search = true, searchFields = CatalogSearchCapabilities(setOf(CatalogSearchField.ALL))),
+        )
+        val fieldRepo = DefaultCatalogRepository(listOf(adapter))
+        runBlocking {
+            val result = fieldRepo.search(CatalogSourceId("allonly"), allQuery("dracula"), requestId = "r1")
+            assertTrue(result is CatalogResult.Success)
+        }
+    }
+
+    @Test fun searchEnabledWithoutDeclaredFieldsRejectsEveryQueryField() {
+        val adapter = FakeAdapter("nofields", CatalogCapabilities(search = true))
+        val fieldRepo = DefaultCatalogRepository(listOf(adapter))
+        runBlocking {
+            val result = fieldRepo.search(CatalogSourceId("nofields"), allQuery("x"), requestId = "r1")
+            assertTrue(result is CatalogResult.Failure)
+            val error = (result as CatalogResult.Failure).error
+            assertTrue(error is CatalogError.UnsupportedField)
+            assertEquals(CatalogSearchField.ALL, (error as CatalogError.UnsupportedField).field)
+        }
     }
 
     @Test fun resolveWorkDelegatesToAdapterAndLogsEditionCount() {
@@ -110,10 +153,13 @@ class CatalogRepositoryTest {
 
     private class RecordingAdapter : CatalogAdapter {
         override val source = CatalogSource(CatalogSourceId("rec"), "rec")
-        override val capabilities = CatalogCapabilities(search = true)
+        override val capabilities = CatalogCapabilities(
+            search = true,
+            searchFields = CatalogSearchCapabilities(setOf(CatalogSearchField.ALL)),
+        )
         var lastRequestId: String? = null
 
-        override suspend fun search(query: String, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> {
+        override suspend fun search(query: CatalogSearchQuery, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> {
             lastRequestId = requestId
             return CatalogResult.Success(CatalogPageResult(emptyList(), null))
         }
@@ -143,7 +189,7 @@ class CatalogRepositoryTest {
             CopyrightStatus.PUBLIC_DOMAIN, null,
         )
 
-        override suspend fun search(query: String, page: CatalogPage?, requestId: String) =
+        override suspend fun search(query: CatalogSearchQuery, page: CatalogPage?, requestId: String) =
             CatalogResult.Success(CatalogPageResult(listOf(CatalogWork(source.id, "w1", "Work", emptyList())), null))
 
         override suspend fun resolveWork(workId: String, requestId: String) =
@@ -158,7 +204,7 @@ class CatalogRepositoryTest {
     private class FakeAdapter(val id: String, val caps: CatalogCapabilities) : CatalogAdapter {
         override val source = CatalogSource(CatalogSourceId(id), id)
         override val capabilities = caps
-        override suspend fun search(query: String, page: CatalogPage?, requestId: String) =
+        override suspend fun search(query: CatalogSearchQuery, page: CatalogPage?, requestId: String) =
             CatalogResult.Success(CatalogPageResult(emptyList(), null))
 
         override suspend fun resolveWork(workId: String, requestId: String) =

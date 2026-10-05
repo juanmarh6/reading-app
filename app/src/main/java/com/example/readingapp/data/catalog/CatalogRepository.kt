@@ -19,7 +19,7 @@ interface CatalogRepository {
     fun sources(): List<CatalogSource>
     fun capabilities(sourceId: CatalogSourceId): CatalogCapabilities?
 
-    suspend fun search(sourceId: CatalogSourceId, query: String, page: CatalogPage? = null, requestId: String): CatalogResult<CatalogPageResult>
+    suspend fun search(sourceId: CatalogSourceId, query: CatalogSearchQuery, page: CatalogPage? = null, requestId: String): CatalogResult<CatalogPageResult>
     suspend fun resolveWork(sourceId: CatalogSourceId, workId: String, requestId: String): CatalogResult<CatalogWorkDetail>
     suspend fun acquire(sourceId: CatalogSourceId, location: CatalogLocation, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile>
 }
@@ -29,7 +29,7 @@ interface CatalogAdapter {
     val source: CatalogSource
     val capabilities: CatalogCapabilities
 
-    suspend fun search(query: String, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult>
+    suspend fun search(query: CatalogSearchQuery, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult>
     suspend fun resolveWork(workId: String, requestId: String): CatalogResult<CatalogWorkDetail>
     suspend fun acquire(location: CatalogLocation, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile>
 }
@@ -45,7 +45,7 @@ class DefaultCatalogRepository(
 
     override fun capabilities(sourceId: CatalogSourceId): CatalogCapabilities? = byId[sourceId]?.capabilities
 
-    override suspend fun search(sourceId: CatalogSourceId, query: String, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> {
+    override suspend fun search(sourceId: CatalogSourceId, query: CatalogSearchQuery, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> {
         val started = System.nanoTime()
         val adapter = byId[sourceId]
         if (adapter == null || !adapter.capabilities.search) {
@@ -53,6 +53,15 @@ class DefaultCatalogRepository(
             debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
                 "phase" to "repo_search_end", "requestId" to requestId, "provider" to sourceId.value,
                 "result" to "failure", "error" to CatalogDebug.errorLabel(error),
+                "durationMs" to ((System.nanoTime() - started) / 1_000_000),
+            ))
+            return CatalogResult.Failure(error)
+        }
+        if (!adapter.capabilities.searchFields.supports(query.field)) {
+            val error = CatalogError.UnsupportedField(query.field, sourceId)
+            debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
+                "phase" to "repo_search_end", "requestId" to requestId, "provider" to sourceId.value,
+                "field" to query.field.name, "result" to "failure", "error" to CatalogDebug.errorLabel(error),
                 "durationMs" to ((System.nanoTime() - started) / 1_000_000),
             ))
             return CatalogResult.Failure(error)

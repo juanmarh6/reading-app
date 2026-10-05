@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -35,6 +36,13 @@ class CatalogHttpClientTest {
         ),
         debug = sink,
     )
+
+    private fun allQuery(text: String) = CatalogSearchQuery(CatalogSearchField.ALL, text, CatalogSearchValue.Text(text))
+    private fun languageQuery(code: String) = CatalogSearchQuery(CatalogSearchField.LANGUAGE, code, CatalogSearchValue.Language(code))
+    private fun titleQuery(text: String) = CatalogSearchQuery(CatalogSearchField.TITLE, text, CatalogSearchValue.Text(text))
+    private fun authorQuery(text: String) = CatalogSearchQuery(CatalogSearchField.AUTHOR, text, CatalogSearchValue.Text(text))
+    private fun isbnQuery(canonical: String) = CatalogSearchQuery(CatalogSearchField.ISBN, canonical, CatalogSearchValue.Isbn(canonical))
+    private fun yearQuery(year: String) = CatalogSearchQuery(CatalogSearchField.YEAR, year, CatalogSearchValue.Year(year.toInt()))
 
     @Test fun oversizedBodyFailsWithSizeExceeded() {
         withServer { request, respond ->
@@ -76,11 +84,11 @@ class CatalogHttpClientTest {
             }.use { server ->
                 val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
                 runBlocking {
-                    val first = catalog.search("x", null, requestId = "r1")
+                    val first = catalog.search(allQuery("x"), null, requestId = "r1")
                     assertTrue(first is CatalogResult.Success)
                     val page = (first as CatalogResult.Success).value.nextPage
                     assertNotNull(page)
-                    val result = catalog.search("x", page, requestId = "r2")
+                    val result = catalog.search(allQuery("x"), page, requestId = "r2")
                     assertTrue(result is CatalogResult.Failure)
                     assertTrue((result as CatalogResult.Failure).error is CatalogError.PolicyViolation)
                 }
@@ -102,12 +110,12 @@ class CatalogHttpClientTest {
             }.use { server ->
                 val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
                 runBlocking {
-                    val first = catalog.search("x", null, requestId = "r1")
+                    val first = catalog.search(allQuery("x"), null, requestId = "r1")
                     assertTrue(first is CatalogResult.Success)
                     val page = (first as CatalogResult.Success).value.nextPage
                     assertNotNull(page)
                     assertTrue(!page!!.token.startsWith("http"))
-                    val second = catalog.search("x", page, requestId = "r2")
+                    val second = catalog.search(allQuery("x"), page, requestId = "r2")
                     assertTrue(second is CatalogResult.Success)
                     assertEquals(listOf("B"), (second as CatalogResult.Success).value.works.map { it.title })
                 }
@@ -122,7 +130,7 @@ class CatalogHttpClientTest {
         try {
             val catalog = GutendexCatalog(client, dir)
             runBlocking {
-                val result = catalog.search("x", CatalogPage("bogus-token"), requestId = "r1")
+                val result = catalog.search(allQuery("x"), CatalogPage("bogus-token"), requestId = "r1")
                 assertTrue(result is CatalogResult.Failure)
                 assertTrue((result as CatalogResult.Failure).error is CatalogError.UnresolvedPage)
             }
@@ -372,11 +380,11 @@ class CatalogHttpClientTest {
             }.use { server ->
                 val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
                 runBlocking {
-                    val first = catalog.search("alice", null, requestId = "r1")
+                    val first = catalog.search(allQuery("alice"), null, requestId = "r1")
                     assertTrue(first is CatalogResult.Success)
                     val token = (first as CatalogResult.Success).value.nextPage!!.token
                     // Reusing the token under a different query must be rejected before any transport.
-                    val result = catalog.search("dracula", CatalogPage(token), requestId = "r2")
+                    val result = catalog.search(allQuery("dracula"), CatalogPage(token), requestId = "r2")
                     assertTrue(result is CatalogResult.Failure)
                     assertTrue((result as CatalogResult.Failure).error is CatalogError.UnresolvedPage)
                 }
@@ -527,7 +535,7 @@ class CatalogHttpClientTest {
             }.use { server ->
                 val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
                 runBlocking {
-                    val result = catalog.search("x", null, requestId = "r1")
+                    val result = catalog.search(allQuery("x"), null, requestId = "r1")
                     assertTrue(result is CatalogResult.Failure)
                     assertTrue((result as CatalogResult.Failure).error is CatalogError.Parse)
                 }
@@ -662,6 +670,147 @@ class CatalogHttpClientTest {
             assertTrue(joined.contains("status=302"))
             assertTrue(joined.contains("location=https://evil.example.com/x"))
             assertFalse("redirect query must not leak", joined.contains("tok=secret"))
+        }
+    }
+
+    @Test fun allFieldMapsToSearchParameter() {
+        val requestLine = captureRequestLine { catalog -> catalog.search(allQuery("alice in wonderland"), null, requestId = "r1") }
+        assertTrue(requestLine.startsWith("GET /books?"))
+        assertTrue(requestLine.contains("search=alice+in+wonderland"))
+        assertFalse(requestLine.contains("languages="))
+    }
+
+    @Test fun languageFieldMapsToLanguagesParameter() {
+        val requestLine = captureRequestLine { catalog -> catalog.search(languageQuery("es"), null, requestId = "r1") }
+        assertTrue(requestLine.startsWith("GET /books?"))
+        assertTrue(requestLine.contains("languages=es"))
+        assertFalse(requestLine.contains("search="))
+    }
+
+    @Test fun unsupportedFieldsRejectedByDirectProviderGuard() {
+        assertDirectGuardRejects(titleQuery("dracula"))
+        assertDirectGuardRejects(authorQuery("stoker"))
+        assertDirectGuardRejects(isbnQuery("0306406152"))
+        assertDirectGuardRejects(yearQuery("2026"))
+    }
+
+    @Test fun crossFieldContinuationRejectedBeforeConnection() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withConnections(1) { port, index, socket, respond ->
+                respond(200, """{"count":2,"next":"http://127.0.0.1:$port/books?page=2","results":[{"id":1,"title":"A","formats":{}}]}""".toByteArray(), emptyList())
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val first = catalog.search(allQuery("alice"), null, requestId = "r1")
+                    assertTrue(first is CatalogResult.Success)
+                    val token = (first as CatalogResult.Success).value.nextPage!!.token
+                    val result = catalog.search(languageQuery("es"), CatalogPage(token), requestId = "r2")
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.UnresolvedPage)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun crossOriginalContinuationRejectedBeforeConnection() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withConnections(1) { port, index, socket, respond ->
+                respond(200, """{"count":2,"next":"http://127.0.0.1:$port/books?page=2","results":[{"id":1,"title":"A","formats":{}}]}""".toByteArray(), emptyList())
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val spaced = CatalogSearchQuery(CatalogSearchField.ALL, "  alice  ", CatalogSearchValue.Text("alice"))
+                    val first = catalog.search(spaced, null, requestId = "r1")
+                    assertTrue(first is CatalogResult.Success)
+                    val token = (first as CatalogResult.Success).value.nextPage!!.token
+                    // Same canonical value but a different original display identity is a different query.
+                    val result = catalog.search(allQuery("alice"), CatalogPage(token), requestId = "r2")
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.UnresolvedPage)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun mapperSearchQueryStringEncodesOnlyAllAndLanguage() {
+        assertEquals("search=dracula", GutendexMapper.searchQueryString(allQuery("dracula")))
+        assertEquals("search=alice+in+wonderland", GutendexMapper.searchQueryString(allQuery("alice in wonderland")))
+        assertEquals("languages=es", GutendexMapper.searchQueryString(languageQuery("es")))
+        assertThrows(IllegalArgumentException::class.java) {
+            GutendexMapper.searchQueryString(titleQuery("dracula"))
+        }
+    }
+
+    @Test fun mapperPageTokenBindsFullQueryAndSource() {
+        val url = "https://gutendex.com/books?page=2"
+        val src = CatalogSourceId.GUTENDEX
+        val spaced = CatalogSearchQuery(CatalogSearchField.ALL, "  alice  ", CatalogSearchValue.Text("alice"))
+        assertEquals(
+            GutendexMapper.pageToken(allQuery("alice"), src, url),
+            GutendexMapper.pageToken(allQuery("alice"), src, url),
+        )
+        assertTrue(GutendexMapper.pageToken(allQuery("alice"), src, url) != GutendexMapper.pageToken(allQuery("dracula"), src, url))
+        assertTrue(GutendexMapper.pageToken(allQuery("alice"), src, url) != GutendexMapper.pageToken(languageQuery("es"), src, url))
+        assertTrue(GutendexMapper.pageToken(allQuery("alice"), src, url) != GutendexMapper.pageToken(spaced, src, url))
+        assertTrue(GutendexMapper.pageToken(allQuery("alice"), src, url) != GutendexMapper.pageToken(allQuery("alice"), CatalogSourceId("other"), url))
+    }
+
+    private fun assertDirectGuardRejects(query: CatalogSearchQuery) {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            // No server is started: the field guard must reject before any transport.
+            val catalog = GutendexCatalog(client, dir)
+            runBlocking {
+                val result = catalog.search(query, null, requestId = "r1")
+                assertTrue(result is CatalogResult.Failure)
+                val error = (result as CatalogResult.Failure).error
+                assertTrue(error is CatalogError.UnsupportedField)
+                assertEquals(query.field, (error as CatalogError.UnsupportedField).field)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun captureRequestLine(block: suspend (GutendexCatalog) -> Unit): String {
+        val server = ServerSocket(0)
+        val captured = java.util.concurrent.atomic.AtomicReference<String>()
+        val thread = Thread {
+            try {
+                val socket = server.accept()
+                val reader = socket.getInputStream().bufferedReader()
+                captured.set(reader.readLine())
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                }
+                val body = """{"count":0,"results":[]}""".toByteArray()
+                val out = socket.getOutputStream()
+                out.write("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                out.write(body)
+                out.flush()
+                socket.close()
+            } catch (_: Exception) {
+            } finally {
+                try { server.close() } catch (_: Exception) {}
+            }
+        }
+        thread.isDaemon = true
+        thread.start()
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.localPort}")
+            runBlocking { block(catalog) }
+            thread.join(5000)
+            return captured.get().orEmpty()
+        } finally {
+            dir.deleteRecursively()
         }
     }
 
