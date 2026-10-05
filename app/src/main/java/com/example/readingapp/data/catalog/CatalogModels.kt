@@ -10,6 +10,16 @@ import java.io.File
  * advertise what they can do via [CatalogCapabilities]. The UI depends only on
  * [CatalogRepository] and these models, so a second provider can be added
  * without touching screens.
+ *
+ * Stage separation (provider-neutral, no local storage in any contract):
+ *  - Discovery: [search] yields [CatalogWork] summaries — no files, no URLs.
+ *  - Resolution: [CatalogRepository.resolveWork] turns a selected work into one
+ *    or more [CatalogEdition]s, each carrying [CatalogFile]s that expose only
+ *    opaque [CatalogLocation] references.
+ *  - Acquisition: [CatalogRepository.acquire] downloads one provider-owned
+ *    [CatalogLocation] into an [AcquiredFile] temp artifact.
+ *  - Import: the caller-owned library import stage consumes [AcquiredFile];
+ *    the catalog layer never writes to local storage itself.
  */
 
 /** Stable identifier for an external catalog source. */
@@ -27,13 +37,17 @@ object CatalogFormats {
     const val EPUB = "application/epub+zip"
 }
 
-/** Optional behaviors a provider advertises. Unsupported operations fail as typed outcomes. */
+/**
+ * Optional behaviors a provider advertises. Unsupported operations fail as
+ * typed outcomes rather than being assumed or silently skipped.
+ *
+ *  - [search]   discovery: search yields provider-neutral work summaries.
+ *  - [resolve]  resolution: resolve a selected work into editions/files.
+ *  - [acquire]  acquisition: download one provider-owned location to a temp file.
+ */
 data class CatalogCapabilities(
     val search: Boolean = false,
-    val details: Boolean = false,
-    val covers: Boolean = false,
-    val editions: Boolean = false,
-    val files: Boolean = false,
+    val resolve: Boolean = false,
     val acquire: Boolean = false,
     val supportedFormats: Set<String> = emptySet(),
 )
@@ -45,12 +59,31 @@ enum class IdentifierScheme { ISBN, ISBN_10, ISBN_13, GUTENBERG_ID, OTHER }
 
 data class CatalogIdentifier(val scheme: IdentifierScheme, val value: String)
 
-/** A downloadable file the provider reports. [sizeBytes] and [hash] are absent when unreported. */
-data class CatalogFile(
-    val mediaType: String,
-    val url: String,
+/**
+ * An opaque, provider-owned location a file can be acquired from. The [id] is
+ * resolved only by the adapter that produced it; the UI may show [displayLabel]
+ * (or the file's normalized media type) but must never inspect or manufacture a
+ * URL from it. Richer providers can report several locations per file (mirrors,
+ * multiple origins); the UI picks one and hands it back to [CatalogRepository.acquire].
+ */
+data class CatalogLocation(
+    val id: String,
+    val displayLabel: String? = null,
     val sizeBytes: Long? = null,
     val hash: String? = null,
+)
+
+/**
+ * A downloadable file the provider reports. It carries only normalized media
+ * type and opaque [locations]; the final download URL is resolved by the owning
+ * adapter during acquisition, so no UI/domain model ever holds a raw URL.
+ * [sizeBytes] and [hash] are absent when unreported.
+ */
+data class CatalogFile(
+    val mediaType: String,
+    val sizeBytes: Long? = null,
+    val hash: String? = null,
+    val locations: List<CatalogLocation> = emptyList(),
 )
 
 /**
@@ -72,7 +105,14 @@ data class CatalogWork(
     val id: String,
     val title: String,
     val authors: List<CatalogAuthor>,
-)
+) {
+    /**
+     * Stable identity key for dedup and list row keys: `(sourceId, id)`. Title
+     * and author are never part of identity, and the same [id] from two
+     * different sources remains distinct.
+     */
+    val identityKey: String get() = "${sourceId.value}\u0000$id"
+}
 
 /**
  * A provider edition. Missing metadata is preserved as empty/null rather than
@@ -89,7 +129,12 @@ data class CatalogEdition(
     val publisher: String?,
     val year: String?,
     val description: String?,
-    val coverUrl: String?,
+    /**
+     * Opaque, provider-owned cover reference. The owning adapter resolves this
+     * id back to an actual cover resource privately; the UI must never inspect
+     * or manufacture a URL from it. Null when the provider reports no cover.
+     */
+    val coverId: String?,
     val files: List<CatalogFile>,
     val copyright: CopyrightStatus,
     val downloadCount: Int?,
@@ -104,15 +149,27 @@ data class CatalogEdition(
         if (copyright != CopyrightStatus.PUBLIC_DOMAIN) emptyList()
         else files.filter { it.mediaType == CatalogFormats.EPUB }
 
+    /** Opaque locations the app may acquire (public-domain EPUBs only). */
+    fun importableLocations(): List<CatalogLocation> = importableFiles().flatMap { it.locations }
+
     /** True when public-domain evidence is limited to a specific jurisdiction rather than worldwide. */
     val rightsAreJurisdictionLimited: Boolean
         get() = copyright == CopyrightStatus.PUBLIC_DOMAIN && !rightsJurisdiction.isNullOrBlank()
 }
 
-/** Opaque continuation for a page of search results (a provider continuation URL). */
+/** The resolution of a selected work into its editions. Richer providers return many; Gutendex returns one. */
+data class CatalogWorkDetail(val work: CatalogWork, val editions: List<CatalogEdition>)
+
+/**
+ * Opaque continuation for a page of search results. [token] is a provider-owned
+ * reference that the owning adapter resolves back to its next-page URL on the
+ * following search; it is never a URL and the UI must not inspect or manufacture
+ * one.
+ */
 data class CatalogPage(val token: String)
 
-data class CatalogPageResult(val editions: List<CatalogEdition>, val nextPage: CatalogPage?)
+/** A page of discovery results: provider-neutral work summaries plus an optional continuation. */
+data class CatalogPageResult(val works: List<CatalogWork>, val nextPage: CatalogPage?)
 
 /** A file acquired from a provider and ready for the normal import pipeline. */
 data class AcquiredFile(val file: File, val mediaType: String, val bytes: Long, val hash: String?)

@@ -183,6 +183,14 @@
     <string name="catalog_search_hint">Buscar en el catálogo</string>
     <string name="catalog_search_action">Buscar</string>
     <string name="catalog_search_error">No se pudo consultar el catálogo.</string>
+    <string name="catalog_error_no_connection">Sin conexión a internet. Revisa tu conexión e inténtalo de nuevo.</string>
+    <string name="catalog_error_timeout">La búsqueda tardó demasiado. Inténtalo de nuevo.</string>
+    <string name="catalog_error_http">El catálogo respondió con un error. Inténtalo de nuevo.</string>
+    <string name="catalog_error_rate_limit">Demasiadas búsquedas. Espera un momento e inténtalo de nuevo.</string>
+    <string name="catalog_error_parse">No se pudo interpretar la respuesta del catálogo.</string>
+    <string name="catalog_error_provider">El catálogo no está disponible en este momento.</string>
+    <string name="catalog_error_cancelled">Búsqueda cancelada.</string>
+    <string name="catalog_error_unknown">No se pudo consultar el catálogo.</string>
     <string name="catalog_no_results">No se encontraron resultados.</string>
     <string name="catalog_load_more">Cargar más</string>
     <string name="catalog_loading_more">Cargando…</string>

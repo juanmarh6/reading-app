@@ -20,9 +20,15 @@ import com.example.readingapp.data.catalog.*
 import kotlinx.coroutines.launch
 
 /**
- * External catalog discovery flow: source selector (one source initially), query,
- * results, detail/formats, and EPUB import. All provider specifics live in the
- * [CatalogRepository]; this screen renders only normalized models and outcomes.
+ * External catalog flow, separated into discovery and resolution:
+ *  - Discovery: the search UI renders only provider-neutral [CatalogWork]
+ *    summaries (no files, no URLs).
+ *  - Resolution: selecting a work resolves it through [CatalogRepository.resolveWork]
+ *    into editions, each exposing opaque [CatalogLocation] references.
+ *  - Acquisition: the import button hands one opaque location to
+ *    [CatalogRepository.acquire]; the adapter owns URL construction.
+ * All provider specifics live in the [CatalogRepository]; this screen never
+ * inspects or manufactures a download URL.
  */
 @Composable
 fun DiscoverScreen(
@@ -35,37 +41,17 @@ fun DiscoverScreen(
     val source = sources.firstOrNull { it.id == selectedSourceId } ?: sources.firstOrNull()
 
     var query by rememberSaveable { mutableStateOf("") }
-    var submitted by remember { mutableStateOf("") }
-    var editions by remember { mutableStateOf<List<CatalogEdition>>(emptyList()) }
-    var nextPage by remember { mutableStateOf<CatalogPage?>(null) }
-    var searching by remember { mutableStateOf(false) }
-    var loadingMore by remember { mutableStateOf(false) }
-    var searchError by remember { mutableStateOf<String?>(null) }
-    var selected by remember { mutableStateOf<CatalogEdition?>(null) }
     val scope = rememberCoroutineScope()
-    val searchErrorText = stringResource(R.string.catalog_search_error)
-
-    fun runSearch(page: CatalogPage?) {
-        if (source == null || submitted.isBlank()) return
-        scope.launch {
-            if (page == null) searching = true else loadingMore = true
-            searchError = null
-            when (val result = repository.search(source.id, submitted, page)) {
-                is CatalogResult.Success -> {
-                    editions = if (page == null) result.value.editions else editions + result.value.editions
-                    nextPage = result.value.nextPage
-                }
-                is CatalogResult.Failure -> searchError = searchErrorText
-            }
-            searching = false
-            loadingMore = false
-        }
+    val holder = remember(repository, source?.id) {
+        CatalogSearchStateHolder(repository, scope, source?.id ?: CatalogSourceId("none"))
     }
+    val state by holder.state.collectAsState()
+    var selectedWork by remember { mutableStateOf<CatalogWork?>(null) }
 
-    val current = selected
+    val current = selectedWork
     if (current != null) {
-        CatalogDetailScreen(current, repository, onImport,
-            onBack = { selected = null }, modifier = modifier)
+        CatalogWorkDetailScreen(current, repository, onImport,
+            onBack = { selectedWork = null }, modifier = modifier)
         return
     }
 
@@ -76,34 +62,62 @@ fun DiscoverScreen(
         if (sources.size > 1) SourceSelector(sources, selectedSourceId) { selectedSourceId = it }
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(query, { query = it }, Modifier.weight(1f),
+            OutlinedTextField(query, { query = it; holder.onQueryChanged(it) }, Modifier.weight(1f),
                 placeholder = { Text(stringResource(R.string.catalog_search_hint)) }, singleLine = true)
             Spacer(Modifier.width(8.dp))
-            Button(onClick = { submitted = query.trim(); runSearch(null) }, enabled = !searching && query.isNotBlank(),
+            Button(onClick = { holder.submit(query) }, enabled = query.isNotBlank(),
                 modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.catalog_search_action)) }
         }
 
         when {
-            searching -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-            searchError != null -> Column(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(searchError!!, color = MaterialTheme.colorScheme.onBackground)
-                TextButton(onClick = { runSearch(null) }, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.retry)) }
+            state.loading -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            state.works.isEmpty() && state.errorKind != null -> Column(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(catalogErrorMessage(state.errorKind!!), color = MaterialTheme.colorScheme.onBackground)
+                TextButton(onClick = { holder.retry() }, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.retry)) }
             }
-            editions.isEmpty() && submitted.isNotBlank() -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { Text(stringResource(R.string.catalog_no_results), color = MaterialTheme.colorScheme.onBackground) }
+            state.submittedQuery.isNotBlank() && state.works.isEmpty() -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { Text(stringResource(R.string.catalog_no_results), color = MaterialTheme.colorScheme.onBackground) }
             else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(vertical = 8.dp)) {
-                items(editions, key = { it.id }) { edition ->
-                    CatalogResultRow(edition) { selected = edition }
+                items(state.works, key = { it.identityKey }) { work ->
+                    CatalogWorkRow(work) { selectedWork = work }
                 }
-                if (nextPage != null) item {
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        TextButton(onClick = { runSearch(nextPage) }, enabled = !loadingMore, modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text(if (loadingMore) stringResource(R.string.catalog_loading_more) else stringResource(R.string.catalog_load_more))
+                if (state.loadingMore) {
+                    item(key = "loading-more") {
+                        Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                    }
+                } else if (state.errorKind == null && state.nextPage != null) {
+                    item(key = "load-more") {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = { holder.loadMore() }, enabled = !state.loadingMore, modifier = Modifier.heightIn(min = 48.dp)) {
+                                Text(stringResource(R.string.catalog_load_more))
+                            }
+                        }
+                    }
+                }
+                // Inline page error: loaded first-page works stay visible.
+                if (state.errorKind != null) {
+                    item(key = "inline-error") {
+                        Column(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(catalogErrorMessage(state.errorKind!!), color = MaterialTheme.colorScheme.onBackground)
+                            TextButton(onClick = { holder.retry() }, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.retry)) }
                         }
                     }
                 }
             }
         }
     }
+}
+
+/** Localized, simple message per error kind; cancellation is never rendered as an error. */
+@Composable
+private fun catalogErrorMessage(kind: CatalogErrorKind): String = when (kind) {
+    CatalogErrorKind.NO_CONNECTION -> stringResource(R.string.catalog_error_no_connection)
+    CatalogErrorKind.TIMEOUT -> stringResource(R.string.catalog_error_timeout)
+    CatalogErrorKind.HTTP -> stringResource(R.string.catalog_error_http)
+    CatalogErrorKind.RATE_LIMIT -> stringResource(R.string.catalog_error_rate_limit)
+    CatalogErrorKind.PARSE -> stringResource(R.string.catalog_error_parse)
+    CatalogErrorKind.PROVIDER -> stringResource(R.string.catalog_error_provider)
+    CatalogErrorKind.CANCELLED -> stringResource(R.string.catalog_error_cancelled)
+    CatalogErrorKind.UNKNOWN -> stringResource(R.string.catalog_error_unknown)
 }
 
 @Composable
@@ -122,33 +136,60 @@ private fun SourceSelector(sources: List<CatalogSource>, selectedId: CatalogSour
 }
 
 @Composable
-private fun CatalogResultRow(edition: CatalogEdition, onSelect: () -> Unit) {
-    val hasEligible = edition.importableFiles().isNotEmpty()
+private fun CatalogWorkRow(work: CatalogWork, onSelect: () -> Unit) {
     Column(Modifier.fillMaxWidth().clickable(onClick = onSelect).padding(vertical = 10.dp)) {
-        Text(edition.title.ifBlank { stringResource(R.string.untitled_book) },
+        Text(work.title.ifBlank { stringResource(R.string.untitled_book) },
             style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
-        val author = edition.authors.firstOrNull()?.name
+        val author = work.authors.firstOrNull()?.name
         Text(author ?: stringResource(R.string.unknown_author), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .75f),
             style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (edition.languages.isNotEmpty()) {
-            Text(stringResource(R.string.catalog_languages, edition.languages.joinToString(", ")),
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = .6f), style = MaterialTheme.typography.labelSmall)
-        }
-        Text(if (hasEligible) stringResource(R.string.catalog_epub_available) else stringResource(R.string.catalog_no_formats),
-            color = if (hasEligible) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground.copy(alpha = .5f),
-            style = MaterialTheme.typography.labelSmall)
         HorizontalDivider(Modifier.padding(top = 10.dp))
     }
 }
 
+/** Resolves a selected work into editions, then renders each edition's detail. */
 @Composable
-private fun CatalogDetailScreen(
-    edition: CatalogEdition,
+private fun CatalogWorkDetailScreen(
+    work: CatalogWork,
     repository: CatalogRepository,
     onImport: (AcquiredFile, CatalogEdition) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    val holder = remember(repository, work.sourceId) {
+        CatalogResolveStateHolder(repository, scope, work.sourceId)
+    }
+    val state by holder.state.collectAsState()
+    LaunchedEffect(work.id) { holder.resolve(work.id) }
+
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).then(modifier).verticalScroll(rememberScrollState()).padding(22.dp)) {
+        Text(stringResource(R.string.back), Modifier.clickable(onClick = onBack).padding(vertical = 12.dp).heightIn(min = 48.dp), color = MaterialTheme.colorScheme.primary)
+        Text(work.title.ifBlank { stringResource(R.string.untitled_book) }, style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground)
+        work.authors.firstOrNull()?.name?.let {
+            Text(it, color = MaterialTheme.colorScheme.onBackground.copy(alpha = .75f), style = MaterialTheme.typography.titleMedium)
+        }
+
+        when {
+            state.loading -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            state.errorKind != null -> Column(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(catalogErrorMessage(state.errorKind!!), color = MaterialTheme.colorScheme.onBackground)
+                TextButton(onClick = { holder.retry() }, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.retry)) }
+            }
+            state.editions.isEmpty() -> Text(stringResource(R.string.catalog_no_formats), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .7f), modifier = Modifier.padding(top = 16.dp))
+            else -> state.editions.forEach { edition ->
+                CatalogEditionDetail(edition, repository, onImport)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CatalogEditionDetail(
+    edition: CatalogEdition,
+    repository: CatalogRepository,
+    onImport: (AcquiredFile, CatalogEdition) -> Unit,
 ) {
     val importable = edition.importableFiles()
     var importing by remember { mutableStateOf(false) }
@@ -157,6 +198,7 @@ private fun CatalogDetailScreen(
     var rightsConfirmed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val file = importable.firstOrNull()
+    val location = edition.importableLocations().firstOrNull()
     val importErrorText = stringResource(R.string.catalog_import_error)
     val rightsLimited = edition.rightsAreJurisdictionLimited
     val rightsDisclosure = if (rightsLimited) {
@@ -165,12 +207,12 @@ private fun CatalogDetailScreen(
     val canImport = !importing && (!rightsLimited || rightsConfirmed)
 
     fun startImport() {
-        if (file == null || importing || (rightsLimited && !rightsConfirmed)) return
+        if (location == null || importing || (rightsLimited && !rightsConfirmed)) return
         scope.launch {
             importing = true
             error = null
             progress = 0f
-            when (val result = repository.acquire(edition.sourceId, file) { received, total ->
+            when (val result = repository.acquire(edition.sourceId, location) { received, total ->
                 if (total != null && total > 0) progress = (received.toFloat() / total).coerceIn(0f, 1f)
             }) {
                 is CatalogResult.Success -> onImport(result.value, edition)
@@ -180,22 +222,22 @@ private fun CatalogDetailScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).then(modifier).verticalScroll(rememberScrollState()).padding(22.dp)) {
-        Text(stringResource(R.string.back), Modifier.clickable(onClick = onBack).padding(vertical = 12.dp).heightIn(min = 48.dp), color = MaterialTheme.colorScheme.primary)
-        Text(edition.title.ifBlank { stringResource(R.string.untitled_book) }, style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground)
-        edition.authors.firstOrNull()?.name?.let {
-            Text(it, color = MaterialTheme.colorScheme.onBackground.copy(alpha = .75f), style = MaterialTheme.typography.titleMedium)
-        }
+    Column(Modifier.fillMaxWidth()) {
         if (edition.languages.isNotEmpty()) {
-            Text(stringResource(R.string.catalog_languages, edition.languages.joinToString(", ")), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .7f), modifier = Modifier.padding(top = 4.dp))
+            Text(stringResource(R.string.catalog_languages, edition.languages.joinToString(", ")),
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = .7f), modifier = Modifier.padding(top = 4.dp))
         }
-        edition.downloadCount?.let { Text(stringResource(R.string.catalog_downloads, it), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .7f), modifier = Modifier.padding(top = 2.dp)) }
+        edition.downloadCount?.let {
+            Text(stringResource(R.string.catalog_downloads, it),
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = .7f), modifier = Modifier.padding(top = 2.dp))
+        }
+
         edition.description?.let { Text(it, color = MaterialTheme.colorScheme.onBackground.copy(alpha = .9f), modifier = Modifier.padding(top = 14.dp)) }
 
         Spacer(Modifier.height(16.dp))
         Text(stringResource(R.string.catalog_formats), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
         when {
-            file == null -> Text(stringResource(R.string.catalog_no_formats), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .7f), modifier = Modifier.padding(top = 8.dp))
+            location == null -> Text(stringResource(R.string.catalog_no_formats), color = MaterialTheme.colorScheme.onBackground.copy(alpha = .7f), modifier = Modifier.padding(top = 8.dp))
             else -> {
                 Text(stringResource(R.string.catalog_epub_format), color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
                 if (rightsLimited) {

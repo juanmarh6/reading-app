@@ -6,14 +6,22 @@ import java.io.File
  * Boundary between the UI and external book catalogs. Screens depend only on
  * this interface; provider-specific adapters implement [CatalogAdapter] and are
  * wired through [DefaultCatalogRepository].
+ *
+ * The boundary separates four stages:
+ *  - Discovery: [search] yields provider-neutral [CatalogWork] summaries.
+ *  - Resolution: [resolveWork] turns a selected work into editions/files with
+ *    opaque [CatalogLocation] references.
+ *  - Acquisition: [acquire] downloads one provider-owned location to a temp file.
+ *  - Import: owned by the caller (MainActivity/library); never part of these
+ *    contracts, and no local storage is written here.
  */
 interface CatalogRepository {
     fun sources(): List<CatalogSource>
     fun capabilities(sourceId: CatalogSourceId): CatalogCapabilities?
 
-    suspend fun search(sourceId: CatalogSourceId, query: String, page: CatalogPage? = null): CatalogResult<CatalogPageResult>
-    suspend fun details(sourceId: CatalogSourceId, editionId: String): CatalogResult<CatalogEdition>
-    suspend fun acquire(sourceId: CatalogSourceId, file: CatalogFile, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile>
+    suspend fun search(sourceId: CatalogSourceId, query: String, page: CatalogPage? = null, requestId: String): CatalogResult<CatalogPageResult>
+    suspend fun resolveWork(sourceId: CatalogSourceId, workId: String, requestId: String): CatalogResult<CatalogWorkDetail>
+    suspend fun acquire(sourceId: CatalogSourceId, location: CatalogLocation, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile>
 }
 
 /** Provider-specific implementation seam. One adapter per source. */
@@ -21,35 +29,88 @@ interface CatalogAdapter {
     val source: CatalogSource
     val capabilities: CatalogCapabilities
 
-    suspend fun search(query: String, page: CatalogPage?): CatalogResult<CatalogPageResult>
-    suspend fun details(editionId: String): CatalogResult<CatalogEdition>
-    suspend fun acquire(file: CatalogFile, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile>
+    suspend fun search(query: String, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult>
+    suspend fun resolveWork(workId: String, requestId: String): CatalogResult<CatalogWorkDetail>
+    suspend fun acquire(location: CatalogLocation, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile>
 }
 
 /** Routes operations to the adapter owning each source and guards unsupported operations. */
-class DefaultCatalogRepository(private val adapters: List<CatalogAdapter>) : CatalogRepository {
+class DefaultCatalogRepository(
+    private val adapters: List<CatalogAdapter>,
+    private val debug: CatalogDebug.Sink = CatalogDebug.AndroidLogSink,
+) : CatalogRepository {
     private val byId = adapters.associateBy { it.source.id }
 
     override fun sources(): List<CatalogSource> = adapters.map { it.source }
 
     override fun capabilities(sourceId: CatalogSourceId): CatalogCapabilities? = byId[sourceId]?.capabilities
 
-    override suspend fun search(sourceId: CatalogSourceId, query: String, page: CatalogPage?): CatalogResult<CatalogPageResult> {
-        val adapter = byId[sourceId] ?: return CatalogResult.Failure(CatalogError.Unsupported("search", sourceId))
-        if (!adapter.capabilities.search) return CatalogResult.Failure(CatalogError.Unsupported("search", sourceId))
-        return adapter.search(query, page)
+    override suspend fun search(sourceId: CatalogSourceId, query: String, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> {
+        val started = System.nanoTime()
+        val adapter = byId[sourceId]
+        if (adapter == null || !adapter.capabilities.search) {
+            val error = CatalogError.Unsupported("search", sourceId)
+            debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
+                "phase" to "repo_search_end", "requestId" to requestId, "provider" to sourceId.value,
+                "result" to "failure", "error" to CatalogDebug.errorLabel(error),
+                "durationMs" to ((System.nanoTime() - started) / 1_000_000),
+            ))
+            return CatalogResult.Failure(error)
+        }
+        debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
+            "phase" to "repo_search_start", "requestId" to requestId, "provider" to sourceId.value,
+            "page" to (page?.token ?: "none"),
+        ))
+        val result = adapter.search(query, page, requestId)
+        val durationMs = (System.nanoTime() - started) / 1_000_000
+        when (val r = result) {
+            is CatalogResult.Success -> debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
+                "phase" to "repo_search_end", "requestId" to requestId, "provider" to sourceId.value,
+                "result" to "success", "works" to r.value.works.size, "durationMs" to durationMs,
+            ))
+            is CatalogResult.Failure -> debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
+                "phase" to "repo_search_end", "requestId" to requestId, "provider" to sourceId.value,
+                "result" to "failure", "error" to CatalogDebug.errorLabel(r.error), "durationMs" to durationMs,
+            ))
+        }
+        return result
     }
 
-    override suspend fun details(sourceId: CatalogSourceId, editionId: String): CatalogResult<CatalogEdition> {
-        val adapter = byId[sourceId] ?: return CatalogResult.Failure(CatalogError.Unsupported("details", sourceId))
-        if (!adapter.capabilities.details) return CatalogResult.Failure(CatalogError.Unsupported("details", sourceId))
-        return adapter.details(editionId)
+    override suspend fun resolveWork(sourceId: CatalogSourceId, workId: String, requestId: String): CatalogResult<CatalogWorkDetail> {
+        val started = System.nanoTime()
+        val adapter = byId[sourceId]
+        if (adapter == null || !adapter.capabilities.resolve) {
+            val error = CatalogError.Unsupported("resolve", sourceId)
+            debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
+                "phase" to "repo_resolve_end", "requestId" to requestId, "provider" to sourceId.value,
+                "workId" to workId, "result" to "failure", "error" to CatalogDebug.errorLabel(error),
+                "durationMs" to ((System.nanoTime() - started) / 1_000_000),
+            ))
+            return CatalogResult.Failure(error)
+        }
+        debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
+            "phase" to "repo_resolve_start", "requestId" to requestId, "provider" to sourceId.value,
+            "workId" to workId,
+        ))
+        val result = adapter.resolveWork(workId, requestId)
+        val durationMs = (System.nanoTime() - started) / 1_000_000
+        when (val r = result) {
+            is CatalogResult.Success -> debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
+                "phase" to "repo_resolve_end", "requestId" to requestId, "provider" to sourceId.value,
+                "result" to "success", "editions" to r.value.editions.size, "durationMs" to durationMs,
+            ))
+            is CatalogResult.Failure -> debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
+                "phase" to "repo_resolve_end", "requestId" to requestId, "provider" to sourceId.value,
+                "result" to "failure", "error" to CatalogDebug.errorLabel(r.error), "durationMs" to durationMs,
+            ))
+        }
+        return result
     }
 
-    override suspend fun acquire(sourceId: CatalogSourceId, file: CatalogFile, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile> {
+    override suspend fun acquire(sourceId: CatalogSourceId, location: CatalogLocation, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile> {
         val adapter = byId[sourceId] ?: return CatalogResult.Failure(CatalogError.Unsupported("acquire", sourceId))
         if (!adapter.capabilities.acquire) return CatalogResult.Failure(CatalogError.Unsupported("acquire", sourceId))
-        return adapter.acquire(file, onProgress)
+        return adapter.acquire(location, onProgress)
     }
 }
 

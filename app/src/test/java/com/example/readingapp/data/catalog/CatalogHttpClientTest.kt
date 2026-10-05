@@ -1,10 +1,13 @@
 package com.example.readingapp.data.catalog
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -12,14 +15,25 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
 
+private typealias RespondFn = (Int, ByteArray, List<Pair<String, String>>) -> Unit
+
 /**
- * Transport tests driven by a minimal single-connection HTTP server built on
+ * Transport tests driven by a minimal multi-connection HTTP server built on
  * [ServerSocket] (java.base only, so it runs on the Android unit-test JVM where
  * com.sun.net.httpserver is unavailable).
  */
 class CatalogHttpClientTest {
     private val client = CatalogHttpClient(
-        policy = UrlPolicy(allowedSchemes = setOf("http"), allowedHosts = setOf("127.0.0.1")),
+        config = CatalogNetworkConfig(urlPolicy = UrlPolicy(allowedSchemes = setOf("http"), allowedHosts = setOf("127.0.0.1"))),
+    )
+
+    private fun retryClient(sink: CatalogDebug.Sink, readTimeoutMs: Int = 200) = CatalogHttpClient(
+        config = CatalogNetworkConfig(
+            urlPolicy = UrlPolicy(allowedSchemes = setOf("http"), allowedHosts = setOf("127.0.0.1")),
+            readTimeoutMs = readTimeoutMs,
+            retryPolicy = CatalogRetryPolicy(maxAttempts = 2, backoffMs = 0),
+        ),
+        debug = sink,
     )
 
     @Test fun oversizedBodyFailsWithSizeExceeded() {
@@ -27,7 +41,7 @@ class CatalogHttpClientTest {
             respond(200, ByteArray(10_000) { 'a'.code.toByte() }, emptyList())
         }.use { server ->
             runBlocking {
-                val result = client.get("http://127.0.0.1:${server.port}/big", maxBytes = 100)
+                val result = client.get("http://127.0.0.1:${server.port}/big", maxBytes = 100, requestId = "r1")
                 assertTrue(result is CatalogResult.Failure)
                 assertEquals(CatalogError.SizeExceeded(100), (result as CatalogResult.Failure).error)
             }
@@ -39,7 +53,7 @@ class CatalogHttpClientTest {
             respond(302, ByteArray(0), listOf("Location" to "https://evil.example.com/x"))
         }.use { server ->
             runBlocking {
-                val result = client.get("http://127.0.0.1:${server.port}/redirect", maxBytes = 1000)
+                val result = client.get("http://127.0.0.1:${server.port}/redirect", maxBytes = 1000, requestId = "r1")
                 assertTrue(result is CatalogResult.Failure)
                 assertTrue((result as CatalogResult.Failure).error is CatalogError.PolicyViolation)
             }
@@ -48,7 +62,7 @@ class CatalogHttpClientTest {
 
     @Test fun nonRedirectDisallowedUrlFailsWithPolicyViolation() {
         runBlocking {
-            val result = client.get("http://127.0.0.2/x", maxBytes = 1000)
+            val result = client.get("http://127.0.0.2/x", maxBytes = 1000, requestId = "r1")
             assertTrue(result is CatalogResult.Failure)
             assertTrue((result as CatalogResult.Failure).error is CatalogError.PolicyViolation)
         }
@@ -57,50 +71,157 @@ class CatalogHttpClientTest {
     @Test fun paginationContinuationUrlIsValidatedAgainstPolicy() {
         val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
         try {
-            val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:1")
-            runBlocking {
-                val result = catalog.search("x", CatalogPage("http://evil.example.com/books?page=2"))
-                assertTrue(result is CatalogResult.Failure)
-                assertTrue((result as CatalogResult.Failure).error is CatalogError.PolicyViolation)
+            withServer { request, respond ->
+                respond(200, """{"count":1,"next":"http://evil.example.com/books?page=2","results":[{"id":1,"title":"A","formats":{}}]}""".toByteArray(), emptyList())
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val first = catalog.search("x", null, requestId = "r1")
+                    assertTrue(first is CatalogResult.Success)
+                    val page = (first as CatalogResult.Success).value.nextPage
+                    assertNotNull(page)
+                    val result = catalog.search("x", page, requestId = "r2")
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.PolicyViolation)
+                }
             }
         } finally {
             dir.deleteRecursively()
         }
     }
 
-    @Test fun errorBodyReadIsBounded() {
-        // A hostile 8 KiB error body must be read up to the cap and stopped there,
-        // not fully allocated then truncated (the old readText().take(512) path).
+    @Test fun opaquePageTokenFetchesNextPage() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withConnections(2) { port, index, socket, respond ->
+                if (index == 0) {
+                    respond(200, """{"count":2,"next":"http://127.0.0.1:$port/books?page=2","results":[{"id":1,"title":"A","formats":{}}]}""".toByteArray(), emptyList())
+                } else {
+                    respond(200, """{"count":2,"results":[{"id":2,"title":"B","formats":{}}]}""".toByteArray(), emptyList())
+                }
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val first = catalog.search("x", null, requestId = "r1")
+                    assertTrue(first is CatalogResult.Success)
+                    val page = (first as CatalogResult.Success).value.nextPage
+                    assertNotNull(page)
+                    assertTrue(!page!!.token.startsWith("http"))
+                    val second = catalog.search("x", page, requestId = "r2")
+                    assertTrue(second is CatalogResult.Success)
+                    assertEquals(listOf("B"), (second as CatalogResult.Success).value.works.map { it.title })
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun unknownPageTokenFailsAsUnresolvedPage() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            val catalog = GutendexCatalog(client, dir)
+            runBlocking {
+                val result = catalog.search("x", CatalogPage("bogus-token"), requestId = "r1")
+                assertTrue(result is CatalogResult.Failure)
+                assertTrue((result as CatalogResult.Failure).error is CatalogError.UnresolvedPage)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun errorBodyReadIsBoundedAndTextNeverRetained() {
         withServer { request, respond ->
             respond(500, ByteArray(8 * 1024) { 'x'.code.toByte() }, emptyList())
         }.use { server ->
             runBlocking {
-                val result = client.get("http://127.0.0.1:${server.port}/err", maxBytes = 1000)
+                val result = client.get("http://127.0.0.1:${server.port}/err", maxBytes = 1000, requestId = "r1")
                 assertTrue(result is CatalogResult.Failure)
                 val error = (result as CatalogResult.Failure).error
                 assertTrue(error is CatalogError.Http)
                 assertEquals(500, (error as CatalogError.Http).status)
                 assertEquals(
-                    "error body should be read exactly up to the cap, got ${error.message.length}",
+                    "error body should be read exactly up to the cap, got ${error.bodyBytes}",
                     CatalogHttpClient.MAX_ERROR_BODY_BYTES,
-                    error.message.length,
+                    error.bodyBytes,
                 )
             }
         }
     }
 
-    @Test fun hashMismatchAcquireRemovesTemporaryFile() {
-        withServer { request, respond -> respond(200, "hello".toByteArray(), emptyList()) }.use { server ->
+    @Test fun rateLimitStatusClassifiesAsRateLimit() {
+        withServer { request, respond -> respond(429, ByteArray(0), emptyList()) }.use { server ->
+            runBlocking {
+                val result = client.get("http://127.0.0.1:${server.port}/rl", maxBytes = 1000, requestId = "r1")
+                assertTrue(result is CatalogResult.Failure)
+                val error = (result as CatalogResult.Failure).error
+                assertEquals(429, (error as CatalogError.Http).status)
+                assertEquals(CatalogErrorKind.RATE_LIMIT, error.kind())
+            }
+        }
+    }
+
+    @Test fun resolveThenAcquireDownloadsOpaqueLocation() {
+        withConnections(2) { port, index, socket, respond ->
+            if (index == 0) {
+                respond(200, """{"id":345,"title":"T","copyright":false,"formats":{"application/epub+zip":"http://127.0.0.1:$port/345.epub"}}""".toByteArray(), emptyList())
+            } else {
+                respond(200, "hello".toByteArray(), emptyList())
+            }
+        }.use { server ->
             runBlocking {
                 val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
-                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
-                val result = catalog.acquire(
-                    CatalogFile(CatalogFormats.EPUB, "http://127.0.0.1:${server.port}/mismatch", hash = sha256("different")),
-                ) { _, _ -> }
-                assertTrue(result is CatalogResult.Failure)
-                assertEquals(0, dir.listFiles()?.size ?: 0)
-                dir.deleteRecursively()
+                try {
+                    val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                    val resolved = catalog.resolveWork("345", "r1")
+                    assertTrue(resolved is CatalogResult.Success)
+                    val edition = (resolved as CatalogResult.Success).value.editions.single()
+                    val location = edition.importableLocations().single()
+                    val result = catalog.acquire(location) { _, _ -> }
+                    assertTrue(result is CatalogResult.Success)
+                    assertEquals(5L, (result as CatalogResult.Success).value.bytes)
+                } finally {
+                    dir.deleteRecursively()
+                }
             }
+        }
+    }
+
+    @Test fun failedAcquireRemovesTemporaryFile() {
+        withConnections(2) { port, index, socket, respond ->
+            if (index == 0) {
+                respond(200, """{"id":1,"title":"T","copyright":false,"formats":{"application/epub+zip":"http://127.0.0.1:$port/missing.epub"}}""".toByteArray(), emptyList())
+            } else {
+                respond(404, ByteArray(0), emptyList())
+            }
+        }.use { server ->
+            runBlocking {
+                val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+                try {
+                    val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                    val location = (catalog.resolveWork("1", "r1") as CatalogResult.Success).value.editions.single().importableLocations().single()
+                    val result = catalog.acquire(location) { _, _ -> }
+                    assertTrue(result is CatalogResult.Failure)
+                    assertEquals(0, dir.listFiles()?.size ?: 0)
+                } finally {
+                    dir.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    @Test fun acquireUnknownLocationFailsAsUnresolvedLocation() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            val catalog = GutendexCatalog(client, dir)
+            runBlocking {
+                val result = catalog.acquire(CatalogLocation("does-not-exist")) { _, _ -> }
+                assertTrue(result is CatalogResult.Failure)
+                assertTrue((result as CatalogResult.Failure).error is CatalogError.UnresolvedLocation)
+            }
+        } finally {
+            dir.deleteRecursively()
         }
     }
 
@@ -127,48 +248,426 @@ class CatalogHttpClientTest {
         }
     }
 
-    @Test fun failedAcquireRemovesTemporaryFile() {
-        withServer { request, respond -> respond(404, ByteArray(0), emptyList()) }.use { server ->
-            runBlocking {
-                val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
-                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
-                val result = catalog.acquire(CatalogFile(CatalogFormats.EPUB, "http://127.0.0.1:${server.port}/missing.epub")) { _, _ -> }
-                assertTrue(result is CatalogResult.Failure)
-                assertEquals(0, dir.listFiles()?.size ?: 0)
-                dir.deleteRecursively()
-            }
-        }
-    }
-
-    @Test fun cancelledAcquireRemovesTemporaryFile() {
-        withServer { request, respond ->
-            val out = request.getOutputStream()
-            out.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".toByteArray())
-            out.flush()
-            val chunk = ByteArray(1024)
-            try {
-                while (true) {
-                    out.write(chunk)
-                    out.flush()
-                    Thread.sleep(10)
+    @Test fun cancelledDownloadRemovesTemporaryFile() {
+        withConnections(2) { port, index, socket, respond ->
+            if (index == 0) {
+                respond(200, """{"id":345,"title":"T","copyright":false,"formats":{"application/epub+zip":"http://127.0.0.1:$port/slow"}}""".toByteArray(), emptyList())
+            } else {
+                val out = socket.getOutputStream()
+                out.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".toByteArray())
+                out.flush()
+                val chunk = ByteArray(1024)
+                try {
+                    while (true) {
+                        out.write(chunk)
+                        out.flush()
+                        Thread.sleep(10)
+                    }
+                } catch (_: Exception) {
+                    // client disconnected
                 }
-            } catch (_: Exception) {
-                // client disconnected
             }
         }.use { server ->
             runBlocking {
                 val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
-                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
-                val job = launch(Dispatchers.IO) {
-                    catalog.acquire(CatalogFile(CatalogFormats.EPUB, "http://127.0.0.1:${server.port}/slow")) { _, _ -> }
+                try {
+                    val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                    val location = (catalog.resolveWork("345", "r1") as CatalogResult.Success).value.editions.single().importableLocations().single()
+                    val job = launch(Dispatchers.IO) {
+                        catalog.acquire(location) { _, _ -> }
+                    }
+                    delay(300)
+                    job.cancel()
+                    job.join()
+                    assertEquals(0, dir.listFiles()?.size ?: 0)
+                } finally {
+                    dir.deleteRecursively()
                 }
-                delay(300)
-                job.cancel()
-                job.join()
-                assertEquals(0, dir.listFiles()?.size ?: 0)
-                dir.deleteRecursively()
             }
         }
+    }
+
+    @Test fun timeoutRetrySucceedsOnSecondAttempt() {
+        val sink = RecordingSink()
+        val logging = retryClient(sink)
+        withConnections(2) { port, index, socket, respond ->
+            if (index == 0) Thread.sleep(600) else respond(200, """{"ok":true}""".toByteArray(), emptyList())
+        }.use { server ->
+            runBlocking {
+                val result = logging.get("http://127.0.0.1:${server.port}/books", maxBytes = 1000, requestId = "r1")
+                assertTrue(result is CatalogResult.Success)
+            }
+            val joined = sink.events.joinToString("\n")
+            assertTrue(joined.contains("phase=http_retry"))
+            assertTrue(joined.contains("attempt=1"))
+            assertTrue(joined.contains("phase=http_done"))
+            assertTrue(joined.contains("attempt=2"))
+            assertTrue(joined.contains("status=200"))
+        }
+    }
+
+    @Test fun timeoutRetryExhaustedReturnsTimeoutFailure() {
+        val sink = RecordingSink()
+        val logging = retryClient(sink)
+        withConnections(2) { port, index, socket, respond -> Thread.sleep(600) }.use { server ->
+            runBlocking {
+                val result = logging.get("http://127.0.0.1:${server.port}/books", maxBytes = 1000, requestId = "r1")
+                assertTrue(result is CatalogResult.Failure)
+                val error = (result as CatalogResult.Failure).error
+                assertTrue(error is CatalogError.Network)
+                assertEquals(NetworkFailure.TIMEOUT, (error as CatalogError.Network).failure)
+            }
+            val joined = sink.events.joinToString("\n")
+            assertTrue(joined.contains("phase=http_retry"))
+            assertTrue(joined.contains("attempt=2"))
+        }
+    }
+
+    @Test fun httpStatusIsNeverRetried() {
+        val sink = RecordingSink()
+        val logging = retryClient(sink)
+        withServer { request, respond -> respond(500, "boom".toByteArray(), emptyList()) }.use { server ->
+            runBlocking {
+                val result = logging.get("http://127.0.0.1:${server.port}/err", maxBytes = 1000, requestId = "r1")
+                assertTrue(result is CatalogResult.Failure)
+                assertTrue((result as CatalogResult.Failure).error is CatalogError.Http)
+            }
+            val joined = sink.events.joinToString("\n")
+            assertFalse("HTTP status must not be retried", joined.contains("phase=http_retry"))
+        }
+    }
+
+    @Test fun policyViolationIsNeverRetried() {
+        val sink = RecordingSink()
+        val logging = retryClient(sink)
+        runBlocking {
+            val result = logging.get("http://127.0.0.2/x", maxBytes = 1000, requestId = "r1")
+            assertTrue(result is CatalogResult.Failure)
+            assertTrue((result as CatalogResult.Failure).error is CatalogError.PolicyViolation)
+        }
+        assertFalse("policy violation must not be retried", sink.events.joinToString("\n").contains("phase=http_retry"))
+    }
+
+    @Test fun cancelledGetNeverRetriesAndThrowsCancellation() {
+        val sink = RecordingSink()
+        withServer { request, respond -> Thread.sleep(1000) }.use { server ->
+            runBlocking {
+                val job = launch(Dispatchers.IO) {
+                    retryClient(sink).get("http://127.0.0.1:${server.port}/slow", maxBytes = 1000, requestId = "r1")
+                }
+                delay(100)
+                job.cancelAndJoin()
+                assertTrue(job.isCancelled)
+            }
+        }
+        // Cancellation must be rethrown, never retried.
+        assertFalse("cancellation must never emit a retry event", sink.events.joinToString("\n").contains("phase=http_retry"))
+    }
+
+    @Test fun crossQueryContinuationRejectedBeforeConnection() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withConnections(1) { port, index, socket, respond ->
+                respond(200, """{"count":2,"next":"http://127.0.0.1:$port/books?page=2","results":[{"id":1,"title":"A","formats":{}}]}""".toByteArray(), emptyList())
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val first = catalog.search("alice", null, requestId = "r1")
+                    assertTrue(first is CatalogResult.Success)
+                    val token = (first as CatalogResult.Success).value.nextPage!!.token
+                    // Reusing the token under a different query must be rejected before any transport.
+                    val result = catalog.search("dracula", CatalogPage(token), requestId = "r2")
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.UnresolvedPage)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun acquireCopyrightedLocationReturnsNotEligibleWithoutNetworkOrFile() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withConnections(1) { port, index, socket, respond ->
+                respond(200, """{"id":1,"title":"T","copyright":true,"formats":{"application/epub+zip":"http://127.0.0.1:$port/1.epub"}}""".toByteArray(), emptyList())
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val resolved = catalog.resolveWork("1", "r1")
+                    assertTrue(resolved is CatalogResult.Success)
+                    val edition = (resolved as CatalogResult.Success).value.editions.single()
+                    val location = edition.files.first { it.mediaType == CatalogFormats.EPUB }.locations.single()
+                    val result = catalog.acquire(location) { _, _ -> }
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.NotEligible)
+                    assertEquals("no temp file may be created", 0, dir.listFiles()?.size ?: 0)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun acquireUnknownRightsLocationReturnsNotEligibleWithoutNetworkOrFile() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withConnections(1) { port, index, socket, respond ->
+                respond(200, """{"id":2,"title":"T","formats":{"application/epub+zip":"http://127.0.0.1:$port/2.epub"}}""".toByteArray(), emptyList())
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val resolved = catalog.resolveWork("2", "r1")
+                    assertTrue(resolved is CatalogResult.Success)
+                    val edition = (resolved as CatalogResult.Success).value.editions.single()
+                    val location = edition.files.first { it.mediaType == CatalogFormats.EPUB }.locations.single()
+                    val result = catalog.acquire(location) { _, _ -> }
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.NotEligible)
+                    assertEquals("no temp file may be created", 0, dir.listFiles()?.size ?: 0)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun sameUrlPublicDomainEditionCannotUpgradeCopyrightedLocation() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withConnections(2) { port, index, socket, respond ->
+                val shared = "http://127.0.0.1:$port/shared.epub"
+                if (index == 0) {
+                    respond(200, """{"id":1,"title":"A","copyright":true,"formats":{"application/epub+zip":"$shared"}}""".toByteArray(), emptyList())
+                } else {
+                    respond(200, """{"id":2,"title":"B","copyright":false,"formats":{"application/epub+zip":"$shared"}}""".toByteArray(), emptyList())
+                }
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val restricted = catalog.resolveWork("1", "r1") as CatalogResult.Success
+                    val eligible = catalog.resolveWork("2", "r2") as CatalogResult.Success
+                    val restrictedLocation = restricted.value.editions.single().files.first { it.mediaType == CatalogFormats.EPUB }.locations.single()
+                    val eligibleLocation = eligible.value.editions.single().files.first { it.mediaType == CatalogFormats.EPUB }.locations.single()
+                    assertTrue("same URL across editions must not share a location token", restrictedLocation.id != eligibleLocation.id)
+                    val result = catalog.acquire(restrictedLocation) { _, _ -> }
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.NotEligible)
+                    assertEquals("no temp file may be created", 0, dir.listFiles()?.size ?: 0)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun sameUrlPublicDomainEditionCannotUpgradeUnknownRightsLocation() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withConnections(2) { port, index, socket, respond ->
+                val shared = "http://127.0.0.1:$port/shared.epub"
+                if (index == 0) {
+                    respond(200, """{"id":3,"title":"A","formats":{"application/epub+zip":"$shared"}}""".toByteArray(), emptyList())
+                } else {
+                    respond(200, """{"id":4,"title":"B","copyright":false,"formats":{"application/epub+zip":"$shared"}}""".toByteArray(), emptyList())
+                }
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val restricted = catalog.resolveWork("3", "r1") as CatalogResult.Success
+                    val eligible = catalog.resolveWork("4", "r2") as CatalogResult.Success
+                    val restrictedLocation = restricted.value.editions.single().files.first { it.mediaType == CatalogFormats.EPUB }.locations.single()
+                    val eligibleLocation = eligible.value.editions.single().files.first { it.mediaType == CatalogFormats.EPUB }.locations.single()
+                    assertTrue("same URL across editions must not share a location token", restrictedLocation.id != eligibleLocation.id)
+                    val result = catalog.acquire(restrictedLocation) { _, _ -> }
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.NotEligible)
+                    assertEquals("no temp file may be created", 0, dir.listFiles()?.size ?: 0)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun reResolvedEditionCannotRelaxEarlierRestriction() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withConnections(2) { port, index, socket, respond ->
+                val shared = "http://127.0.0.1:$port/shared.epub"
+                if (index == 0) {
+                    respond(200, """{"id":9,"title":"T","copyright":true,"formats":{"application/epub+zip":"$shared"}}""".toByteArray(), emptyList())
+                } else {
+                    respond(200, """{"id":9,"title":"T","copyright":false,"formats":{"application/epub+zip":"$shared"}}""".toByteArray(), emptyList())
+                }
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val first = catalog.resolveWork("9", "r1") as CatalogResult.Success
+                    val second = catalog.resolveWork("9", "r2") as CatalogResult.Success
+                    val firstLocation = first.value.editions.single().files.first { it.mediaType == CatalogFormats.EPUB }.locations.single()
+                    val secondLocation = second.value.editions.single().files.first { it.mediaType == CatalogFormats.EPUB }.locations.single()
+                    assertEquals("same edition+url must keep one opaque token", firstLocation.id, secondLocation.id)
+                    val result = catalog.acquire(secondLocation) { _, _ -> }
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.NotEligible)
+                    assertEquals("no temp file may be created", 0, dir.listFiles()?.size ?: 0)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun malformedWorkIdInSearchFailsAsParse() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withServer { request, respond ->
+                respond(200, """{"count":1,"results":[{"title":"no id here","formats":{}}]}""".toByteArray(), emptyList())
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val result = catalog.search("x", null, requestId = "r1")
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.Parse)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun resolveMalformedBookIdFailsAsParse() {
+        val dir = File.createTempFile("download", "").apply { delete(); mkdirs() }
+        try {
+            withServer { request, respond ->
+                respond(200, """{"title":"no id","formats":{}}""".toByteArray(), emptyList())
+            }.use { server ->
+                val catalog = GutendexCatalog(client, dir, baseUrl = "http://127.0.0.1:${server.port}")
+                runBlocking {
+                    val result = catalog.resolveWork("1", "r1")
+                    assertTrue(result is CatalogResult.Failure)
+                    assertTrue((result as CatalogResult.Failure).error is CatalogError.Parse)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun networkConfigInjectsHeadersAndUserAgent() {
+        val received = mutableListOf<String>()
+        val server = ServerSocket(0)
+        val thread = Thread {
+            try {
+                val socket = server.accept()
+                val reader = socket.getInputStream().bufferedReader()
+                var line = reader.readLine()
+                while (line != null && line.isNotEmpty()) {
+                    received += line
+                    line = reader.readLine()
+                }
+                val out = socket.getOutputStream()
+                out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".toByteArray())
+                out.flush()
+                socket.close()
+            } catch (_: Exception) {
+            } finally {
+                try { server.close() } catch (_: Exception) {}
+            }
+        }
+        thread.isDaemon = true
+        thread.start()
+        try {
+            val port = server.localPort
+            val custom = CatalogHttpClient(
+                config = CatalogNetworkConfig(
+                    urlPolicy = UrlPolicy(allowedSchemes = setOf("http"), allowedHosts = setOf("127.0.0.1")),
+                    userAgent = "TestAgent/2.0",
+                    headers = mapOf("X-Custom" to "custom-value"),
+                ),
+            )
+            runBlocking {
+                custom.get("http://127.0.0.1:$port/x", maxBytes = 1000, requestId = "r1")
+            }
+            thread.join(5000)
+            assertTrue(received.any { it.startsWith("X-Custom:") && it.endsWith("custom-value") })
+            assertTrue(received.any { it.startsWith("User-Agent:") && it.endsWith("TestAgent/2.0") })
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test fun getLogsSanitizedRequestAndResponse() {
+        val sink = RecordingSink()
+        val logging = CatalogHttpClient(
+            config = CatalogNetworkConfig(urlPolicy = UrlPolicy(allowedSchemes = setOf("http"), allowedHosts = setOf("127.0.0.1"))),
+            debug = sink,
+        )
+        withServer { request, respond ->
+            respond(200, """{"ok":true}""".toByteArray(), emptyList())
+        }.use { server ->
+            val port = server.port
+            runBlocking {
+                logging.get("http://127.0.0.1:$port/books?search=dracula", maxBytes = 1000, requestId = "req-1")
+            }
+            val joined = sink.events.joinToString("\n")
+            assertTrue(joined.contains("phase=http_start"))
+            assertTrue(joined.contains("requestId=req-1"))
+            assertTrue(joined.contains("url=http://127.0.0.1:$port/books"))
+            assertTrue(joined.contains("phase=http_done"))
+            assertTrue(joined.contains("status=200"))
+            assertFalse("query must not leak", joined.contains("search=dracula"))
+            assertFalse("headers must not leak", joined.contains("User-Agent"))
+        }
+    }
+
+    @Test fun statusErrorIsLogged() {
+        val sink = RecordingSink()
+        val logging = CatalogHttpClient(
+            config = CatalogNetworkConfig(urlPolicy = UrlPolicy(allowedSchemes = setOf("http"), allowedHosts = setOf("127.0.0.1"))),
+            debug = sink,
+        )
+        withServer { request, respond ->
+            respond(500, "boom".toByteArray(), emptyList())
+        }.use { server ->
+            runBlocking {
+                logging.get("http://127.0.0.1:${server.port}/err", maxBytes = 1000, requestId = "req-1")
+            }
+            val joined = sink.events.joinToString("\n")
+            assertTrue(joined.contains("phase=http_status_error"))
+            assertTrue(joined.contains("status=500"))
+            assertTrue(joined.contains("bodyBytes=4"))
+            assertTrue(joined.contains("phase=http_done"))
+            assertTrue(joined.contains("error=Http:HTTP"))
+            // The provider response body text must never reach logs.
+            assertFalse("response body must not be logged", joined.contains("boom"))
+        }
+    }
+
+    @Test fun redirectIsLoggedWithSanitizedLocation() {
+        val sink = RecordingSink()
+        val logging = CatalogHttpClient(
+            config = CatalogNetworkConfig(urlPolicy = UrlPolicy(allowedSchemes = setOf("http"), allowedHosts = setOf("127.0.0.1"))),
+            debug = sink,
+        )
+        withServer { request, respond ->
+            respond(302, ByteArray(0), listOf("Location" to "https://evil.example.com/x?tok=secret"))
+        }.use { server ->
+            runBlocking {
+                logging.get("http://127.0.0.1:${server.port}/redirect", maxBytes = 1000, requestId = "req-1")
+            }
+            val joined = sink.events.joinToString("\n")
+            assertTrue(joined.contains("phase=http_redirect"))
+            assertTrue(joined.contains("status=302"))
+            assertTrue(joined.contains("location=https://evil.example.com/x"))
+            assertFalse("redirect query must not leak", joined.contains("tok=secret"))
+        }
+    }
+
+    private class RecordingSink : CatalogDebug.Sink {
+        val events = mutableListOf<String>()
+        override fun log(level: CatalogDebug.Level, event: String) { events += event }
     }
 
     private fun sha256(value: String): String {
@@ -176,32 +675,47 @@ class CatalogHttpClientTest {
         return digest.joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 
+    /** Single-connection convenience wrapper over [withConnections]. */
+    private fun withServer(responder: (Socket, RespondFn) -> Unit): CloseablePort =
+        withConnections(1) { _, _, socket, respond -> responder(socket, respond) }
+
     /**
-     * Starts a single-connection HTTP server on an ephemeral port and returns a
-     * handle exposing that port. The responder receives the accepted [Socket]
-     * and a [respond] function that writes a minimal HTTP response.
+     * Starts an HTTP server that accepts [count] connections, handling each on
+     * its own thread. The responder receives the bound port, the zero-based
+     * connection index, the accepted [Socket], and a [respond] function that
+     * writes a minimal HTTP response.
      */
-    private fun withServer(responder: (Socket, (Int, ByteArray, List<Pair<String, String>>) -> Unit) -> Unit): CloseablePort {
+    private fun withConnections(count: Int, responder: (port: Int, index: Int, Socket, RespondFn) -> Unit): CloseablePort {
         val server = ServerSocket(0)
-        val thread = Thread {
+        val port = server.localPort
+        val threads = mutableListOf<Thread>()
+        val acceptThread = Thread {
             try {
-                val socket = server.accept()
-                try {
-                    readRequest(socket)
-                    responder(socket) { status, body, headers ->
-                        respond(socket, status, body, headers)
-                    }
-                } finally {
-                    socket.close()
+                for (i in 0 until count) {
+                    val socket = server.accept()
+                    val index = i
+                    val handler = Thread({
+                        try {
+                            readRequest(socket)
+                            responder(port, index, socket) { status, body, headers -> respond(socket, status, body, headers) }
+                        } catch (_: Exception) {
+                        } finally {
+                            try { socket.close() } catch (_: Exception) {}
+                        }
+                    })
+                    handler.isDaemon = true
+                    handler.start()
+                    threads += handler
                 }
             } catch (_: Exception) {
             } finally {
-                server.close()
+                try { server.close() } catch (_: Exception) {}
             }
         }
-        thread.isDaemon = true
-        thread.start()
-        return CloseablePort(server.localPort, thread)
+        acceptThread.isDaemon = true
+        acceptThread.start()
+        threads += acceptThread
+        return CloseablePort(port, threads)
     }
 
     private fun readRequest(socket: Socket) {
@@ -228,9 +742,9 @@ class CatalogHttpClientTest {
         out.flush()
     }
 
-    private class CloseablePort(val port: Int, private val thread: Thread) : AutoCloseable {
+    private class CloseablePort(val port: Int, private val threads: List<Thread>) : AutoCloseable {
         override fun close() {
-            thread.join(5000)
+            threads.forEach { it.join(5000) }
         }
     }
 }
