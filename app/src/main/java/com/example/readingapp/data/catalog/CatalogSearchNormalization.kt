@@ -78,9 +78,11 @@ object CatalogSearchNormalization {
 
     /**
      * Validates an ISBN-10 (including a trailing `X`/`x` check digit) or ISBN-13
-     * after stripping the permitted space/hyphen separators. The returned
-     * canonical value has no separators and an uppercase `X`; malformed length,
-     * alphabet, or checksum yields `null`.
+     * after stripping the permitted space/hyphen separators. ISBN grammar is
+     * ASCII digits only (plus the trailing `X` check digit for ISBN-10); Unicode
+     * digits such as full-width forms are rejected. The returned canonical value
+     * has no separators and an uppercase `X`; malformed length, alphabet, or
+     * checksum yields `null`.
      */
     fun normalizeIsbn(input: String): String? {
         val cleaned = input.filter { it != ' ' && it != '-' }
@@ -97,7 +99,7 @@ object CatalogSearchNormalization {
         for (i in 0 until 10) {
             val c = cleaned[i]
             val digit = when {
-                c.isDigit() -> c - '0'
+                c in '0'..'9' -> c - '0'
                 i == 9 && (c == 'X' || c == 'x') -> 10
                 else -> return false
             }
@@ -111,7 +113,7 @@ object CatalogSearchNormalization {
         var sum = 0
         for (i in 0 until 13) {
             val c = cleaned[i]
-            if (!c.isDigit()) return false
+            if (c !in '0'..'9') return false
             sum += if (i % 2 == 0) c - '0' else (c - '0') * 3
         }
         return sum % 10 == 0
@@ -145,18 +147,20 @@ object CatalogSearchNormalization {
 
     /**
      * Validates a single positive publication year within
-     * [[MIN_PUBLICATION_YEAR], next calendar year]. Rejects non-numeric input,
+     * [[MIN_PUBLICATION_YEAR], [currentYear] + 1]. Rejects non-numeric input,
      * ranges (single-year only this iteration), and out-of-range or far-future
      * values. The upper bound includes next year so announced-but-unreleased
      * books remain searchable; it is a generic plausibility bound, not a
-     * provider-specific catalog window.
+     * provider-specific catalog window. [currentYear] defaults to the current
+     * calendar year and is injectable so boundary tests are deterministic and
+     * independent of the wall clock.
      */
-    fun normalizeYear(input: String): Int? {
+    fun normalizeYear(input: String, currentYear: Int = Year.now().value): Int? {
         val year = input.trim().toIntOrNull() ?: return null
-        return year.takeIf { isValidPublicationYear(it) }
+        return year.takeIf { isValidPublicationYear(it, currentYear) }
     }
 
     /** True when [year] is a defensible publication year (not an author lifetime year). */
-    fun isValidPublicationYear(year: Int): Boolean =
-        year >= MIN_PUBLICATION_YEAR && year <= Year.now().value + 1
+    fun isValidPublicationYear(year: Int, currentYear: Int = Year.now().value): Boolean =
+        year >= MIN_PUBLICATION_YEAR && year <= currentYear + 1
 }

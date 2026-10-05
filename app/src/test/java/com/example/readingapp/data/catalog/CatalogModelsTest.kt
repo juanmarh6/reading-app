@@ -2,6 +2,7 @@ package com.example.readingapp.data.catalog
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -121,5 +122,94 @@ class CatalogModelsTest {
         val none = CatalogSearchCapabilities(emptySet())
         assertFalse(none.supports(CatalogSearchField.ALL))
         assertFalse(none.supports(CatalogSearchField.TITLE))
+    }
+
+    // --- CSS-1c: constructor invariant (field/value must match and equal the normalized original) ---
+
+    @Test fun queryConstructorRejectsFieldValueMismatch() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CatalogSearchQuery(CatalogSearchField.ISBN, "0-306-40615-2", CatalogSearchValue.Text("0306406152"))
+        }
+    }
+
+    @Test fun queryConstructorRejectsCanonicalInconsistency() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CatalogSearchQuery(CatalogSearchField.ISBN, "0-306-40615-2", CatalogSearchValue.Isbn("030640615X"))
+        }
+    }
+
+    @Test fun queryConstructorRejectsInvalidOriginal() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CatalogSearchQuery(CatalogSearchField.ISBN, "not-an-isbn", CatalogSearchValue.Isbn("whatever"))
+        }
+    }
+
+    @Test fun queryConstructorRejectsWrongTextNormalization() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CatalogSearchQuery(CatalogSearchField.TITLE, "  hello  ", CatalogSearchValue.Text("hello world"))
+        }
+    }
+
+    @Test fun queryCopyRevalidates() {
+        val query = CatalogSearchQuery(CatalogSearchField.ALL, "  hello  ", CatalogSearchValue.Text("hello"))
+        val copied = query.copy(field = CatalogSearchField.TITLE)
+        assertEquals(CatalogSearchField.TITLE, copied.field)
+        assertThrows(IllegalArgumentException::class.java) {
+            query.copy(value = CatalogSearchValue.Year(2000))
+        }
+    }
+
+    // --- CSS-1c: constructor invariant coverage for LANGUAGE and YEAR ---
+
+    @Test fun queryConstructorRejectsLanguageValueMismatch() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CatalogSearchQuery(CatalogSearchField.LANGUAGE, "es", CatalogSearchValue.Year(2026))
+        }
+    }
+
+    @Test fun queryConstructorRejectsInvalidLanguageOriginal() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CatalogSearchQuery(CatalogSearchField.LANGUAGE, "zz", CatalogSearchValue.Language("zz"))
+        }
+    }
+
+    @Test fun queryConstructorRejectsYearValueMismatch() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CatalogSearchQuery(CatalogSearchField.YEAR, "2026", CatalogSearchValue.Language("es"))
+        }
+    }
+
+    @Test fun queryConstructorRejectsInvalidYearOriginal() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CatalogSearchQuery(CatalogSearchField.YEAR, "9999", CatalogSearchValue.Year(9999))
+        }
+    }
+
+    @Test fun queryConstructorRejectsYearCanonicalMismatch() {
+        // Original normalizes to 2026; a different canonical year must fail fast.
+        assertThrows(IllegalArgumentException::class.java) {
+            CatalogSearchQuery(CatalogSearchField.YEAR, "2026", CatalogSearchValue.Year(2027))
+        }
+    }
+
+    @Test fun queryCopyWithInvalidOriginalRevalidates() {
+        val query = CatalogSearchQuery(CatalogSearchField.LANGUAGE, "es", CatalogSearchValue.Language("es"))
+        assertThrows(IllegalArgumentException::class.java) {
+            query.copy(original = "zz")
+        }
+    }
+
+    @Test fun languageConstructorAcceptsNormalizedEsEs() {
+        val query = CatalogSearchQuery(CatalogSearchField.LANGUAGE, "es-ES", CatalogSearchValue.Language("es"))
+        assertEquals(CatalogSearchField.LANGUAGE, query.field)
+        assertEquals("es-ES", query.original)
+        assertEquals(CatalogSearchValue.Language("es"), query.value)
+    }
+
+    @Test fun yearConstructorAcceptsNormalized2026() {
+        val query = CatalogSearchQuery(CatalogSearchField.YEAR, "2026", CatalogSearchValue.Year(2026))
+        assertEquals(CatalogSearchField.YEAR, query.field)
+        assertEquals("2026", query.original)
+        assertEquals(CatalogSearchValue.Year(2026), query.value)
     }
 }

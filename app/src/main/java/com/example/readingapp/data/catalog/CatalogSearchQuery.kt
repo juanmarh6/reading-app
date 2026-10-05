@@ -24,12 +24,43 @@ enum class CatalogSearchField { ALL, TITLE, AUTHOR, ISBN, LANGUAGE, YEAR }
  * is the display input verbatim as the user typed it; [value] is the normalized
  * canonical form the provider searches on. The two are intentionally distinct so
  * the UI can echo what was entered while the adapter uses the canonical value.
+ *
+ * Construction is guarded: [value] must be the field-appropriate type and must
+ * exactly equal the normalized form of [original], re-derived via the pure
+ * field-specific normalizers (not the top-level [CatalogSearchNormalization.normalize],
+ * to avoid recursion). A caller cannot bypass validation by building a mismatched
+ * or invalid query directly, and [copy] re-runs the same check.
  */
 data class CatalogSearchQuery(
     val field: CatalogSearchField,
     val original: String,
     val value: CatalogSearchValue,
-)
+) {
+    init {
+        val expected = when (field) {
+            CatalogSearchField.ALL,
+            CatalogSearchField.TITLE,
+            CatalogSearchField.AUTHOR -> CatalogSearchValue.Text(
+                CatalogSearchNormalization.normalizeText(original),
+            )
+            CatalogSearchField.ISBN -> CatalogSearchValue.Isbn(
+                CatalogSearchNormalization.normalizeIsbn(original)
+                    ?: throw IllegalArgumentException("original is not a valid ISBN: $original"),
+            )
+            CatalogSearchField.LANGUAGE -> CatalogSearchValue.Language(
+                CatalogSearchNormalization.normalizeLanguage(original)
+                    ?: throw IllegalArgumentException("original is not a valid language tag: $original"),
+            )
+            CatalogSearchField.YEAR -> CatalogSearchValue.Year(
+                CatalogSearchNormalization.normalizeYear(original)
+                    ?: throw IllegalArgumentException("original is not a valid publication year: $original"),
+            )
+        }
+        require(value == expected) {
+            "value $value does not match the normalized form of original '$original' for field $field"
+        }
+    }
+}
 
 /**
  * Field-appropriate normalized value. Sealed so future criteria — publisher,

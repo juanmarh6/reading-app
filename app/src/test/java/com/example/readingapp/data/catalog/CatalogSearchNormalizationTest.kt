@@ -94,6 +94,21 @@ class CatalogSearchNormalizationTest {
         assertNull(CatalogSearchNormalization.normalizeIsbn("978030640615X"))
     }
 
+    @Test fun isbn13RejectsFullWidthDigits() {
+        // Full-width digits are not valid ISBN-13 grammar (ASCII digits only).
+        val fullWidth = "9780306406157".map { (it - '0' + 0xFF10).toChar() }.joinToString("")
+        assertNull(CatalogSearchNormalization.normalizeIsbn(fullWidth))
+        val result = CatalogSearchNormalization.normalize(CatalogSearchField.ISBN, fullWidth)
+        assertTrue(result is CatalogSearchValidation.Invalid)
+        assertTrue((result as CatalogSearchValidation.Invalid).error is CatalogSearchFieldError.InvalidIsbn)
+    }
+
+    @Test fun isbn10RejectsFullWidthDigits() {
+        // Full-width digits are not valid ISBN-10 grammar (ASCII digits + trailing X).
+        val fullWidth = "0306406152".map { (it - '0' + 0xFF10).toChar() }.joinToString("")
+        assertNull(CatalogSearchNormalization.normalizeIsbn(fullWidth))
+    }
+
     @Test fun isbnQueryPreservesOriginalInputSeparateFromCanonical() {
         val result = CatalogSearchNormalization.normalize(CatalogSearchField.ISBN, "0-306-40615-2")
         assertTrue(result is CatalogSearchValidation.Valid)
@@ -175,6 +190,30 @@ class CatalogSearchNormalizationTest {
         assertNull(CatalogSearchNormalization.normalizeYear("19th century"))
     }
 
+    // --- Year: deterministic reference-year normalization (clock-independent) ---
+
+    @Test fun yearWithFixedReferenceAcceptsLowerBound() {
+        assertEquals(1, CatalogSearchNormalization.normalizeYear("1", currentYear = REFERENCE_YEAR))
+    }
+
+    @Test fun yearWithFixedReferenceAcceptsReferenceAndNextYear() {
+        assertEquals(
+            REFERENCE_YEAR,
+            CatalogSearchNormalization.normalizeYear(REFERENCE_YEAR.toString(), currentYear = REFERENCE_YEAR),
+        )
+        assertEquals(
+            REFERENCE_YEAR + 1,
+            CatalogSearchNormalization.normalizeYear((REFERENCE_YEAR + 1).toString(), currentYear = REFERENCE_YEAR),
+        )
+    }
+
+    @Test fun yearWithFixedReferenceRejectsZeroNegativeNonNumericAndBeyondNextYear() {
+        assertNull(CatalogSearchNormalization.normalizeYear("0", currentYear = REFERENCE_YEAR))
+        assertNull(CatalogSearchNormalization.normalizeYear("-500", currentYear = REFERENCE_YEAR))
+        assertNull(CatalogSearchNormalization.normalizeYear("abc", currentYear = REFERENCE_YEAR))
+        assertNull(CatalogSearchNormalization.normalizeYear((REFERENCE_YEAR + 2).toString(), currentYear = REFERENCE_YEAR))
+    }
+
     // --- Invalid input never falls back to ALL ---
 
     @Test fun invalidIsbnDoesNotFallBackToAll() {
@@ -200,5 +239,10 @@ class CatalogSearchNormalizationTest {
         val invalid = result as CatalogSearchValidation.Invalid
         assertEquals(CatalogSearchField.YEAR, invalid.error.field)
         assertTrue(invalid.error is CatalogSearchFieldError.InvalidYear)
+    }
+
+    private companion object {
+        /** Fixed reference year so boundary tests never depend on the wall clock. */
+        const val REFERENCE_YEAR = 2000
     }
 }
