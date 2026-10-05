@@ -68,4 +68,58 @@ class CatalogModelsTest {
         assertEquals("abc123", location.hash)
         assertEquals(42L, location.sizeBytes)
     }
+
+    // --- CSS-1: structured search query domain ---
+
+    @Test fun searchFieldExposesSixProviderNeutralFields() {
+        assertEquals(
+            listOf(
+                CatalogSearchField.ALL,
+                CatalogSearchField.TITLE,
+                CatalogSearchField.AUTHOR,
+                CatalogSearchField.ISBN,
+                CatalogSearchField.LANGUAGE,
+                CatalogSearchField.YEAR,
+            ),
+            CatalogSearchField.values().toList(),
+        )
+    }
+
+    @Test fun searchQuerySeparatesOriginalFromNormalizedValue() {
+        val query = CatalogSearchQuery(CatalogSearchField.ALL, "  hello  ", CatalogSearchValue.Text("hello"))
+        assertEquals(CatalogSearchField.ALL, query.field)
+        assertEquals("  hello  ", query.original)
+        assertEquals(CatalogSearchValue.Text("hello"), query.value)
+    }
+
+    @Test fun searchValueCarriesFieldAppropriatePayloads() {
+        assertEquals("0306406152", CatalogSearchValue.Isbn("0306406152").canonical)
+        assertEquals("es", CatalogSearchValue.Language("es").code)
+        assertEquals(2000, CatalogSearchValue.Year(2000).year)
+        assertEquals("hello", CatalogSearchValue.Text("hello").normalized)
+    }
+
+    @Test fun searchValidationCarriesTypedError() {
+        val invalid = CatalogSearchValidation.Invalid(
+            CatalogSearchFieldError.InvalidYear(CatalogSearchField.YEAR, "9999", "invalid publication year"),
+        )
+        assertTrue(invalid.error is CatalogSearchFieldError.InvalidYear)
+        assertEquals(CatalogSearchField.YEAR, invalid.error.field)
+        assertEquals("9999", invalid.error.input)
+    }
+
+    @Test fun capabilitiesCanDifferPerProvider() {
+        val allOnly = CatalogSearchCapabilities(setOf(CatalogSearchField.ALL))
+        val allAndLanguage = CatalogSearchCapabilities(setOf(CatalogSearchField.ALL, CatalogSearchField.LANGUAGE))
+        assertTrue(allOnly.supports(CatalogSearchField.ALL))
+        assertFalse(allOnly.supports(CatalogSearchField.LANGUAGE))
+        assertTrue(allAndLanguage.supports(CatalogSearchField.LANGUAGE))
+        assertFalse(allAndLanguage.supports(CatalogSearchField.ISBN))
+    }
+
+    @Test fun emptyCapabilitiesSupportNothing() {
+        val none = CatalogSearchCapabilities(emptySet())
+        assertFalse(none.supports(CatalogSearchField.ALL))
+        assertFalse(none.supports(CatalogSearchField.TITLE))
+    }
 }
