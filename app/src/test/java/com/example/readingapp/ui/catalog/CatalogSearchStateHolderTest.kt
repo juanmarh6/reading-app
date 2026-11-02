@@ -11,6 +11,8 @@ import com.example.readingapp.data.catalog.CatalogPage
 import com.example.readingapp.data.catalog.CatalogPageResult
 import com.example.readingapp.data.catalog.CatalogRepository
 import com.example.readingapp.data.catalog.CatalogResult
+import com.example.readingapp.data.catalog.CatalogSearchCapabilities
+import com.example.readingapp.data.catalog.CatalogSearchField
 import com.example.readingapp.data.catalog.CatalogSearchQuery
 import com.example.readingapp.data.catalog.CatalogSource
 import com.example.readingapp.data.catalog.CatalogSourceId
@@ -350,7 +352,8 @@ class CatalogSearchStateHolderTest {
         }
 
         override fun sources(): List<CatalogSource> = listOf(CatalogSource(CatalogSourceId("test"), "test"))
-        override fun capabilities(sourceId: CatalogSourceId): CatalogCapabilities? = CatalogCapabilities(search = true)
+        override fun capabilities(sourceId: CatalogSourceId): CatalogCapabilities =
+            CatalogCapabilities(search = true, searchFields = CatalogSearchCapabilities(setOf(CatalogSearchField.ALL)))
         override suspend fun resolveWork(sourceId: CatalogSourceId, workId: String, requestId: String) =
             CatalogResult.Success(CatalogWorkDetail(CatalogWork(sourceId, workId, workId, emptyList()), emptyList()))
         override suspend fun acquire(sourceId: CatalogSourceId, location: CatalogLocation, onProgress: (Long, Long?) -> Unit) =
