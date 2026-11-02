@@ -139,3 +139,17 @@ Official Gutendex documentation: <https://gutendex.com/> (consulted 2026-10-05);
 Repository locator: `odd/tasks/catalog-structured-search.md`
 Project: `reading-app`
 Topic: `odd/catalog-structured-search/tasks`
+
+## CSS-3 implementation evidence (2026-11-02)
+
+Scope: compact criteria selector driven by provider capabilities, display input preserved vs canonical value, validation before submit, criteria change cancels in-flight work and clears results/errors/tokens, full structured query retained for pagination/retry, Spanish strings, unsupported fields disabled and reported typed (never fallback to ALL). No provider/dependency/reader changes. CSS-4 remains pending as a separate final-gates task.
+
+TDD: `CatalogSearchCriteriaStateTest` (18 tests) and `CatalogSearchFieldOptions` contract were written first and observed RED against the pre-CSS-3 holder (`Unresolved reference: selectedField/supportedFields/activeQuery/validationError/unsupportedField/catalogSearchFieldOptions`, `compileDebugUnitTestKotlin FAILED`, exit 1).
+
+Verification (actual runs in this worktree):
+- `./gradlew testDebugUnitTest` -> BUILD SUCCESSFUL, exit 0 (18/18 CSS-3 tests, 0 failures; whole unit suite green).
+- `./gradlew assembleDebug` -> BUILD SUCCESSFUL, exit 0.
+- `git diff --check` -> clean (reported in commit handoff).
+- No emulator or device run performed; APK is for the user to test physically.
+
+Review status: Kanban technical review requested from @architect. Kanban approval is NOT RDD approval. Native RDD approval remains PENDING; `gentle-ai review mode status` retained unchanged (`receipt-driven development: on (decided by default)`, `global: unset`, `clone-local: unset`). No RDD mode toggle, no fabricated consent/receipt/identity/continuation.
