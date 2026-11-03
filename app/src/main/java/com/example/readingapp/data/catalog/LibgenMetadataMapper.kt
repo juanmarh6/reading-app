@@ -2,6 +2,8 @@ package com.example.readingapp.data.catalog
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigDecimal
+import java.math.BigInteger
 
 /**
  * Pure, fixture-backed metadata mapper for Library Genesis (LibGen) book records.
@@ -23,8 +25,12 @@ import org.json.JSONObject
  *    no jurisdiction, so nothing is importable.
  *  - Files carry declared format/hash metadata but **no** [CatalogLocation];
  *    link resolution and acquisition are out of scope.
- *  - `mirror`, `mirrors`, `coverurl`, and filename fields are ignored; no
- *    normalized value may contain a URL.
+ *  - The provider link/filename fields (`mirror`, `mirrors`, `coverurl`,
+ *    `filename`) are never read, so no normalized model carries a location or
+ *    an acquisition reference from them.
+ *  - Descriptive strings (`title`, `author`, `publisher`, `size`) are
+ *    **untrusted provider text** passed through as reported. They are not
+ *    sanitized, and a URL appearing inside one is never treated as a location.
  *  - Missing or malformed optional fields stay null/empty rather than being
  *    fabricated. A malformed required identity fails the parse.
  */
@@ -176,11 +182,36 @@ object LibgenMetadataMapper {
         if (raw === JSONObject.NULL) throw MalformedIdException()
         val id = when (raw) {
             is String -> raw.trim().takeIf(DIGITS::matches)?.toLongOrNull()
-            is Number -> raw.toDouble().takeIf { it >= 1.0 && it % 1.0 == 0.0 && it <= Long.MAX_VALUE.toDouble() }?.toLong()
+            is Number -> exactPositiveLong(raw)
             else -> null
         } ?: throw MalformedIdException()
         if (id <= 0L) throw MalformedIdException()
         return id.toString()
+    }
+
+    /**
+     * The exact value of [number] when it is a positive integer within `Long`
+     * range, otherwise null.
+     *
+     * org.json may hand back `Integer`, `Long`, `BigInteger`, `Double`, `Float`,
+     * or `BigDecimal`. Converting through `Double` would silently round
+     * identities above 2^53 (merging distinct records) and saturate values
+     * above `Long.MAX_VALUE`, so the value is converted exactly and rejected
+     * unless it is integral and in range.
+     */
+    private fun exactPositiveLong(number: Number): Long? {
+        val exact: BigDecimal = runCatching {
+            when (number) {
+                is BigDecimal -> number
+                is BigInteger -> BigDecimal(number)
+                is Byte, is Short, is Int, is Long -> BigDecimal.valueOf(number.toLong())
+                is Double, is Float -> BigDecimal.valueOf(number.toDouble())
+                else -> BigDecimal(number.toString())
+            }
+        }.getOrNull() ?: return null
+        if (exact.signum() <= 0) return null
+        val integral = runCatching { exact.toBigIntegerExact() }.getOrNull() ?: return null
+        return integral.takeIf { it.bitLength() < Long.SIZE_BITS }?.toLong()
     }
 
     /**
@@ -202,9 +233,10 @@ object LibgenMetadataMapper {
 }
 
 /**
- * Provider-declared availability for one LibGen record. It deliberately has no
- * URL, filename, or location: acquisition remains disabled until per-item
- * rights evidence and a verified resolver exist.
+ * Provider-declared availability for one LibGen record. It has no URL,
+ * filename, or location **field**: acquisition remains disabled until per-item
+ * rights evidence and a verified resolver exist. `declaredSize` is untrusted
+ * provider text and is never interpreted as a location.
  */
 data class LibgenAvailability(
     /** Declared extension as reported (lowercased), or null when absent. */

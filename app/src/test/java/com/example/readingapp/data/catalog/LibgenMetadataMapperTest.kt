@@ -13,8 +13,10 @@ import org.junit.Test
  * Tests for the pure, fixture-backed LibGen metadata mapper.
  *
  * Fixtures under `app/src/test/resources/catalog/libgen/` are **representative**
- * of a documented community JSON shape (flat book objects), not observed live
- * responses. No endpoint, mirror, resolver, or live contract is exercised here.
+ * of an *assumed* flat community record shape, not observed live responses.
+ * Their external provenance is **unverified**: no community project, document,
+ * version, or commit is pinned (see the ODD's "Fixture provenance" section).
+ * No endpoint, mirror, resolver, or live contract is exercised here.
  */
 class LibgenMetadataMapperTest {
 
@@ -79,16 +81,45 @@ class LibgenMetadataMapperTest {
     }
 
     @Test
-    fun providerLinkFieldsNeverLeakIntoNormalizedModels() {
-        val record = bookRecords().getJSONObject(0)
+    fun providerLinkAndFilenameFieldsNeverBecomeLocations() {
+        val record = JSONObject(
+            """
+            {
+              "id": "9",
+              "title": "Link fields",
+              "mirror": "https://mirror.example.invalid/get.php?md5=abc",
+              "mirrors": ["https://other.example.invalid/get.php?md5=abc"],
+              "coverurl": "https://covers.example.invalid/9.jpg",
+              "filename": "book.epub",
+              "extension": "epub"
+            }
+            """.trimIndent(),
+        )
         val edition = LibgenMetadataMapper.editionFromJson(record)
 
+        // Link, cover, and filename fields are not read by the mapper at all.
         assertNull(edition.coverId)
         assertTrue(edition.files.flatMap { it.locations }.isEmpty())
-        val rendered = edition.toString()
-        assertFalse("mirror/cover URLs must never reach normalized models", rendered.contains("://"))
-        assertFalse(rendered.contains("mirror.example.invalid"))
-        assertFalse(rendered.contains("covers.example.invalid"))
+        assertTrue(edition.importableFiles().isEmpty())
+        assertTrue(edition.importableLocations().isEmpty())
+        assertFalse(edition.toString().contains("example.invalid"))
+    }
+
+    @Test
+    fun descriptiveTextIsUntrustedProviderContentAndIsNeverALocation() {
+        // The narrowed contract: descriptive strings are untrusted display text
+        // passed through as reported. They are not sanitized, and a URL inside
+        // one is never interpreted as a location or acquisition reference.
+        val record = JSONObject(
+            """{"id":"10","title":"See https://notes.example.invalid/x","author":"A. Author","extension":"epub"}""",
+        )
+        val edition = LibgenMetadataMapper.editionFromJson(record)
+
+        assertEquals("See https://notes.example.invalid/x", edition.title)
+        assertEquals(listOf("A. Author"), edition.authors.map { it.name })
+        assertTrue(edition.files.all { it.locations.isEmpty() })
+        assertTrue(edition.importableLocations().isEmpty())
+        assertEquals(CopyrightStatus.UNKNOWN, edition.copyright)
     }
 
     @Test
@@ -125,6 +156,65 @@ class LibgenMetadataMapperTest {
         assertEquals("345", numeric.id)
         assertEquals("345", padded.id)
         assertEquals(numeric.identityKey, padded.identityKey)
+    }
+
+    @Test
+    fun numericIdentitiesArePreservedExactlyBeyondDoublePrecision() {
+        // 2^53 + 1 is not representable as a double; a lossy intermediate would
+        // silently return 9007199254740992 and could merge distinct records.
+        val beyondDoublePrecision =
+            LibgenMetadataMapper.workFromJson(JSONObject("""{"id":9007199254740993,"title":"exact"}"""))
+
+        assertEquals("9007199254740993", beyondDoublePrecision.id)
+
+        // Long.MAX_VALUE is the largest identity this source may declare.
+        val largest =
+            LibgenMetadataMapper.workFromJson(JSONObject("""{"id":9223372036854775807,"title":"largest"}"""))
+
+        assertEquals("9223372036854775807", largest.id)
+    }
+
+    @Test
+    fun overflowingAndNonIntegralNumericIdentitiesFailClosed() {
+        val invalidRecords = listOf(
+            // Above Long.MAX_VALUE: must be rejected, never saturated to the maximum.
+            """{"id":9223372036854775808,"title":"above long max"}""",
+            """{"id":-9223372036854775809,"title":"below long min"}""",
+            // Fractional beyond double precision: must be rejected, never truncated.
+            """{"id":1.0000000000000000001,"title":"fractional beyond double"}""",
+            // Exponent form that only resolves to an out-of-range integer.
+            """{"id":1e19,"title":"exponent overflow"}""",
+        )
+
+        invalidRecords.forEach { body ->
+            assertThrows(
+                "record should fail closed: $body",
+                LibgenMetadataMapper.MalformedIdException::class.java,
+            ) {
+                LibgenMetadataMapper.workFromJson(JSONObject(body))
+            }
+        }
+    }
+
+    @Test
+    fun editionIdentityUsesTheSameExactNumericParsing() {
+        val edition =
+            LibgenMetadataMapper.editionFromJson(JSONObject("""{"id":9007199254740993,"title":"exact"}"""))
+
+        assertEquals("9007199254740993", edition.id)
+        assertEquals("9007199254740993", edition.workId)
+        assertEquals("9007199254740993", edition.identifiers.single().value)
+
+        assertThrows(LibgenMetadataMapper.MalformedIdException::class.java) {
+            LibgenMetadataMapper.editionFromJson(
+                JSONObject("""{"id":9223372036854775808,"title":"overflow"}"""),
+            )
+        }
+        assertThrows(LibgenMetadataMapper.MalformedIdException::class.java) {
+            LibgenMetadataMapper.editionFromJson(
+                JSONObject("""{"id":1.0000000000000000001,"title":"fractional"}"""),
+            )
+        }
     }
 
     @Test
