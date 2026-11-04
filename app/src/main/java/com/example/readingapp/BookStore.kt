@@ -6,6 +6,9 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.readingapp.data.catalog.CatalogProviderPreferences
+import com.example.readingapp.data.catalog.CatalogProviderRegistry
+import com.example.readingapp.data.catalog.CatalogSourceId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -117,6 +120,7 @@ class ReaderPreferences(private val context: Context) {
     private val sortRecentKey = booleanPreferencesKey("library_sort_recent")
     private val continuousKey = booleanPreferencesKey("continuous_scroll")
     private val orientationKey = stringPreferencesKey("reader_orientation")
+    private val catalogProvidersKey = stringPreferencesKey("catalog_providers")
     val appTheme = context.preferences.data.map { it[appThemeKey] ?: "system" }
     val highContrast = context.preferences.data.map { it[highContrastKey] ?: false }
     val reduceMotion = context.preferences.data.map { it[reduceMotionKey] ?: false }
@@ -125,6 +129,7 @@ class ReaderPreferences(private val context: Context) {
     val sortRecent = context.preferences.data.map { it[sortRecentKey] ?: true }
     val continuousScroll = context.preferences.data.map { it[continuousKey] ?: true }
     val readerOrientation = context.preferences.data.map { it[orientationKey] ?: "auto" }
+    val catalogProviders = context.preferences.data.map { CatalogProviderRegistry.decode(it[catalogProvidersKey]) }
     val fontSize = context.preferences.data.map { it[size] ?: 18f }
     val readerTheme = context.preferences.data.map { ReaderPalette.fromName(it[theme]) }
     val fontFamily = context.preferences.data.map { it[family] ?: "system" }
@@ -147,6 +152,22 @@ class ReaderPreferences(private val context: Context) {
     suspend fun setSortRecent(value: Boolean) { context.preferences.updateData { it.toMutablePreferences().apply { this[sortRecentKey] = value } } }
     suspend fun setContinuousScroll(value: Boolean) { context.preferences.updateData { it.toMutablePreferences().apply { this[continuousKey] = value } } }
     suspend fun setReaderOrientation(value: String) { context.preferences.updateData { it.toMutablePreferences().apply { this[orientationKey] = value } } }
+    /**
+     * Persists one user-desired provider toggle. The stored value is the registry-encoded
+     * desired set, so a pending provider is remembered as intent only: nothing here
+     * routes a search, and [CatalogProviderRegistry.decode] keeps operational
+     * capability derived from the registry rather than from storage.
+     */
+    suspend fun setCatalogProviderEnabled(id: CatalogSourceId, enabled: Boolean) {
+        context.preferences.updateData { stored ->
+            val desired = CatalogProviderPreferences.toggle(
+                CatalogProviderRegistry.decode(stored[catalogProvidersKey]).desired,
+                id,
+                enabled,
+            )
+            stored.toMutablePreferences().apply { this[catalogProvidersKey] = CatalogProviderRegistry.encode(desired) }
+        }
+    }
 }
 
 data class ReaderTheme(val background: Long, val foreground: Long)
