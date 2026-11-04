@@ -26,6 +26,9 @@ import java.io.File
 data class CatalogSourceId(val value: String) {
     companion object {
         val GUTENDEX = CatalogSourceId("gutendex")
+
+        /** Declared catalog source whose runtime adapter/repository routing is not integrated yet. */
+        val LIBGEN = CatalogSourceId("libgen")
     }
 }
 
