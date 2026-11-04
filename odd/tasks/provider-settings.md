@@ -32,6 +32,32 @@ repository routing, so a saved toggle must stay inert.
   and `odd/tasks/gutendex-resilience-and-provider-resolution.md`. It must not be read as
   a second catalog architecture.
 
+## Relationship to the catalog ODDs
+
+The authoritative catalog contract for this slice is the completed parent deliverable
+`odd/tasks/libgen-catalog-search-metadata.md`, together with the reconciled
+`external-book-catalogs.md` and `gutendex-resilience-and-provider-resolution.md`, at
+commit `acc3926358a57af8e7ae324a7e832c5aa5513e47` (branch
+`reading-app/t_ea8226ff-libgen-catalog-contract-gate-and-odd`). That commit is **not** an
+ancestor of this worktree's base `27c12f270a531a6e4f9c01a448676774effe8d4d`; it was read
+with `git show` and not cherry-picked, so nothing here restates or amends it.
+
+Division of ownership, to prevent duplication or contradiction:
+
+- Catalog stages (search, metadata/declared availability, external-candidate extraction,
+  selected-candidate resolution, acquisition), per-provider host/port/TLS/redirect/SSRF
+  policy, request/response bounds, untrusted-metadata handling, logging redaction and
+  rights evidence are owned by those documents. This contract references them and adds
+  no second policy.
+- This document owns only three things: the finite provider descriptor set shown in
+  Settings, the persisted per-provider user preference, and the separation between
+  registry-derived operational capability and stored user intent.
+- Consistent with the catalog clarification: no general prohibition on scraping, mirror
+  discovery, provider-link extraction or resolution is expressed or implied here. Those
+  remain source-specific mechanisms of a reviewed adapter, gated by that adapter's own
+  bounds and by acquisition rights evidence plus the existing confirmation/security
+  policy. The Settings surface never becomes the place where those bounds are configured.
+
 ## Architecture boundaries (explicit)
 
 - Source capabilities are configured per provider with explicit host/TLS/redirect/
@@ -69,6 +95,11 @@ repository routing, so a saved toggle must stay inert.
 - [x] PS-5 Add the Spanish "Proveedores" section in Ajustes: one switch per registry
       provider, operational/pending status text, and a note that pending sources do not
       perform network calls.
+- [ ] PS-6 Add a narrow injectable DataStore seam to `ReaderPreferences` (an `internal`
+  constructor taking `DataStore<Preferences>`; the existing `Context` constructor keeps
+  the single `reader` store) and prove the persistence path itself with file-backed JVM
+  tests through the production flow and setter. Pending: required correction after
+  independent review rejected the in-memory-only coverage.
 
 ## Acceptance criteria
 
@@ -80,6 +111,13 @@ repository routing, so a saved toggle must stay inert.
   operational set; no adapter, repository routing or network call exists for it.
 - Unknown stored ids never resurrect as configured providers.
 - Existing Gutendex search behavior is untouched.
+- The preference contract is proven through the production storage path, not only through
+  in-memory helpers: with an isolated file-backed `DataStore`, a missing key resolves to
+  registry defaults, disabling a provider persists an explicitly empty selection that is
+  still empty after the store is reopened, one provider's toggle preserves the other
+  provider and unrelated reader keys, a LibGen-only selection survives reopen while
+  `operational` stays empty, and unknown/stale stored ids normalize away. Reopening the
+  same file requires cancelling and joining the previous store scope first.
 
 ## Applicable checks
 
@@ -124,14 +162,26 @@ Verification for this run:
   before and after; never staged.
 - No live LibGen/mirror request, no file-byte access, no new dependency.
 
+Evidence attribution: the Gradle/README results above were observed in the reviewed
+candidate `522fbe46b261d7802273c5d517f26ba36853e405` (and independently re-run by the
+architect reviewer, 236 tests, 0 failures, `assembleDebug` exit 0). This contract-only
+revision ran no Gradle task, made no request and touched no production file; it changes
+PS-6, one acceptance criterion and the DataStore caveat, which the review rejected as a
+false tooling limitation.
+
 ## Design caveats
 
-- The DataStore read/write path in `ReaderPreferences` is not covered by a JVM unit test:
-  `preferencesDataStore` needs an Android `Context` that plain `testDebugUnitTest` does
-  not provide, and no Robolectric/test-double dependency was added for it. The decision
-  logic it delegates to is fully unit tested, and the wiring is verified by
-  `assembleDebug` plus inspection, consistent with the existing `ReaderPreferences`
-  setters.
+- The DataStore read/write path in `ReaderPreferences` is **not** exempt from testing.
+  The earlier claim that `preferencesDataStore` needs an Android `Context` that plain
+  `testDebugUnitTest` cannot provide was wrong and is superseded: the cached
+  `androidx.datastore:datastore-preferences-core-jvm:1.1.1` artifact is on the unit-test
+  runtime classpath and exposes
+  `PreferenceDataStoreFactory.create(scope, produceFile: () -> File)` and
+  `createWithPath` (verified locally with `javap`), so an isolated file-backed JVM store
+  needs no new dependency, no Robolectric and no device. The contract is therefore the
+  injectable seam plus file-backed tests in the acceptance criteria (PS-6); until those
+  exist, persistence is covered only by `assembleDebug` and inspection, which is a known
+  gap, not an accepted design limit.
 - `DiscoverScreen` still queries Gutendex directly through the repository it is given;
   the saved preference is not yet consulted for routing. That is deliberate: routing a
   pending source would create the network call this slice forbids, and wiring Gutendex
