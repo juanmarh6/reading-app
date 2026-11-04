@@ -197,15 +197,25 @@ object LibgenMetadataMapper {
      * or `BigDecimal`. Converting through `Double` would silently round
      * identities above 2^53 (merging distinct records) and saturate values
      * above `Long.MAX_VALUE`, so the value is converted exactly and rejected
-     * unless it is integral and in range.
+     * unless it is integral and in range. A `Double`/`Float` is also rejected
+     * once it exceeds its own exact-integral bound (2^53 - 1 / 2^24 - 1):
+     * beyond that its canonical decimal form is a renamed identity, not an
+     * approximation to accept.
      */
     private fun exactPositiveLong(number: Number): Long? {
+        if (number is Double || number is Float) {
+            val value = number.toDouble()
+            val largestExact = if (number is Float) LARGEST_EXACT_FLOAT else LARGEST_EXACT_DOUBLE
+            if (!value.isFinite() || value <= 0.0 || value % 1.0 != 0.0 || value > largestExact) {
+                return null
+            }
+            return value.toLong()
+        }
         val exact: BigDecimal = runCatching {
             when (number) {
                 is BigDecimal -> number
                 is BigInteger -> BigDecimal(number)
                 is Byte, is Short, is Int, is Long -> BigDecimal.valueOf(number.toLong())
-                is Double, is Float -> BigDecimal.valueOf(number.toDouble())
                 else -> BigDecimal(number.toString())
             }
         }.getOrNull() ?: return null
@@ -213,6 +223,12 @@ object LibgenMetadataMapper {
         val integral = runCatching { exact.toBigIntegerExact() }.getOrNull() ?: return null
         return integral.takeIf { it.bitLength() < Long.SIZE_BITS }?.toLong()
     }
+
+    /** Largest exactly representable integral magnitude of a `Double` (2^53 - 1). */
+    private const val LARGEST_EXACT_DOUBLE: Double = 9007199254740991.0
+
+    /** Largest exactly representable integral magnitude of a `Float` (2^24 - 1). */
+    private const val LARGEST_EXACT_FLOAT: Double = 16777215.0
 
     /**
      * A trimmed string for [key], or null when the value is absent, JSON null,

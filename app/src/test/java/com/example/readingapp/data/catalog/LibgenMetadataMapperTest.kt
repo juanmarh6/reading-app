@@ -218,6 +218,97 @@ class LibgenMetadataMapperTest {
     }
 
     @Test
+    fun directDoubleIdentitiesAreExactOnlyUpToDoublePrecision() {
+        // The largest integer a Double represents exactly is 2^53 - 1.
+        assertEquals(
+            "9007199254740991",
+            LibgenMetadataMapper.workFromJson(
+                JSONObject().put("id", 9007199254740991.0).put("title", "safe boundary"),
+            ).id,
+        )
+        assertEquals(
+            "345",
+            LibgenMetadataMapper.workFromJson(
+                JSONObject().put("id", 345.0).put("title", "integral"),
+            ).id,
+        )
+
+        // 2^53 is integral but no longer exact. The reviewed identity below is
+        // stored exactly as a Double, yet its canonical decimal form is
+        // 1000000000000000100, so accepting either would rename a record.
+        listOf(9007199254740992.0, 1000000000000000128.0).forEach { id ->
+            assertThrows(
+                "direct Double identity must fail closed: $id",
+                LibgenMetadataMapper.MalformedIdException::class.java,
+            ) {
+                LibgenMetadataMapper.workFromJson(
+                    JSONObject().put("id", id).put("title", "unsafe"),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun directFloatIdentitiesAreExactOnlyUpToFloatPrecision() {
+        // The largest integer a Float represents exactly is 2^24 - 1.
+        assertEquals(
+            "16777215",
+            LibgenMetadataMapper.workFromJson(
+                JSONObject().put("id", 16777215f).put("title", "safe boundary"),
+            ).id,
+        )
+        assertThrows(
+            "direct Float identity must fail closed: 16777216",
+            LibgenMetadataMapper.MalformedIdException::class.java,
+        ) {
+            LibgenMetadataMapper.workFromJson(
+                JSONObject().put("id", 16777216f).put("title", "unsafe"),
+            )
+        }
+    }
+
+    @Test
+    fun editionIdentityPathRejectsUnsafeDirectDoublesToo() {
+        assertEquals(
+            "345",
+            LibgenMetadataMapper.editionFromJson(
+                JSONObject().put("id", 345.0).put("title", "integral"),
+            ).id,
+        )
+        assertThrows(LibgenMetadataMapper.MalformedIdException::class.java) {
+            LibgenMetadataMapper.editionFromJson(
+                JSONObject().put("id", 1000000000000000128.0).put("title", "unsafe"),
+            )
+        }
+    }
+
+    @Test
+    fun nonFiniteAndOutOfRangeDirectFloatingNumbersAreRejected() {
+        // org.json refuses to store a non-finite number, so this contract is
+        // asserted against the converter the required-id path delegates to.
+        val exactPositiveLong = LibgenMetadataMapper::class.java
+            .getDeclaredMethod("exactPositiveLong", Number::class.java)
+            .apply { isAccessible = true }
+
+        listOf(
+            Double.NaN,
+            Double.POSITIVE_INFINITY,
+            Double.NEGATIVE_INFINITY,
+            Float.NaN,
+            Float.POSITIVE_INFINITY,
+            -3.0,
+            0.0,
+            1.5,
+            1e19,
+        ).forEach { value ->
+            assertNull(
+                "floating value must not yield an identity: $value",
+                exactPositiveLong.invoke(LibgenMetadataMapper, value),
+            )
+        }
+    }
+
+    @Test
     fun unsupportedPageElementFailsClosedWithItsIndex() {
         val page = JSONArray("""[{"id":"1","title":"ok"},42,{"id":"3","title":"other"}]""")
 
