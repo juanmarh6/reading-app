@@ -95,11 +95,10 @@ Division of ownership, to prevent duplication or contradiction:
 - [x] PS-5 Add the Spanish "Proveedores" section in Ajustes: one switch per registry
       provider, operational/pending status text, and a note that pending sources do not
       perform network calls.
-- [ ] PS-6 Add a narrow injectable DataStore seam to `ReaderPreferences` (an `internal`
+- [x] PS-6 Add a narrow injectable DataStore seam to `ReaderPreferences` (an `internal`
   constructor taking `DataStore<Preferences>`; the existing `Context` constructor keeps
   the single `reader` store) and prove the persistence path itself with file-backed JVM
-  tests through the production flow and setter. Pending: required correction after
-  independent review rejected the in-memory-only coverage.
+  tests through the production flow and setter.
 
 ## Acceptance criteria
 
@@ -146,8 +145,39 @@ Division of ownership, to prevent duplication or contradiction:
 - `ProviderRegistryTest` (12 tests, prior slice) and `CatalogProviderPreferencesTest`
   (5 tests, this run) cover descriptor/status, defaults, normalization round trip,
   unknown ids, and pending-not-operational behavior.
+- `BookStore.kt` (PS-6 correction) — `ReaderPreferences` is constructed from the
+  `DataStore<Preferences>` it uses (`internal constructor(dataStore: DataStore<Preferences>)`),
+  while the existing `constructor(context: Context) : this(context.preferences)` keeps the
+  single `reader` store for production. No key, default or behavior changed; the seam only
+  makes the real persistence path reachable from a file-backed JVM test.
+- `CatalogProviderPersistenceTest` (6 tests) drives that production flow and setter on an
+  isolated `PreferenceDataStoreFactory` file, cancelling and joining the store scope before
+  reopening: missing key resolves to registry defaults (Gutendex OPERATIONAL and preferred),
+  an explicitly empty selection is still empty after reopen, toggling LibGen preserves
+  Gutendex and the unrelated `font_size` key, a LibGen-only selection survives reopen with
+  an empty `operational` set and an adapter counter that stays at 0, unknown stored ids are
+  dropped, and toggling a non-registry id leaves the persisted selection untouched.
 
-Verification for this run:
+## Results (PS-6 correction, verified)
+
+Observed on branch `feat/provider-settings`, where the persistence test arrives from commit
+`45ab9f5` and the seam from `a65bc87`:
+
+- RED before the seam: `./gradlew --offline testDebugUnitTest --tests '*CatalogProviderPersistenceTest*'`
+  -> `:app:compileDebugUnitTestKotlin FAILED`, exit 1,
+  `CatalogProviderPersistenceTest.kt:62:44 Argument type mismatch: actual type is
+  'DataStore<Preferences>', but 'Context' was expected`.
+- GREEN with the seam: same focused command -> `BUILD SUCCESSFUL`, exit 0,
+  `CatalogProviderPersistenceTest` 6/6.
+- `./gradlew --offline testDebugUnitTest` -> `BUILD SUCCESSFUL`, exit 0; 242 tests across
+  16 result suites, 0 failures, 0 errors, 0 skipped (236 previous + 6 persistence tests).
+- `./gradlew --offline assembleDebug` -> `BUILD SUCCESSFUL`, exit 0.
+- `git diff --check` -> exit 0; root `README.md` sha256 unchanged
+  (`803d144a4faf1dfc0552919072d8d1efff7614ec907375d45374d5fd95c187a0`), never staged.
+- No live LibGen/mirror request, no file-byte access, no new dependency, no emulator,
+  no routing change: `DiscoverScreen` and `DefaultCatalogRepository` are untouched.
+
+Verification of the earlier candidate (`522fbe46b261d7802273c5d517f26ba36853e405`):
 
 - Strict TDD: `CatalogProviderPreferencesTest` first observed RED — Gradle
   `:app:compileDebugUnitTestKotlin FAILED` with `Unresolved reference 'CatalogProviderPreferences'`
@@ -162,12 +192,10 @@ Verification for this run:
   before and after; never staged.
 - No live LibGen/mirror request, no file-byte access, no new dependency.
 
-Evidence attribution: the Gradle/README results above were observed in the reviewed
-candidate `522fbe46b261d7802273c5d517f26ba36853e405` (and independently re-run by the
-architect reviewer, 236 tests, 0 failures, `assembleDebug` exit 0). This contract-only
-revision ran no Gradle task, made no request and touched no production file; it changes
-PS-6, one acceptance criterion and the DataStore caveat, which the review rejected as a
-false tooling limitation.
+Evidence attribution: the Gradle/README results in the `522fbe4` block above were observed
+in that candidate (and independently re-run by the architect reviewer, 236 tests, 0
+failures, `assembleDebug` exit 0); the PS-6 block was observed on `feat/provider-settings` and is
+attributed to commits `45ab9f5` (tests) and `a65bc87` (seam).
 
 ## Design caveats
 
@@ -178,10 +206,11 @@ false tooling limitation.
   runtime classpath and exposes
   `PreferenceDataStoreFactory.create(scope, produceFile: () -> File)` and
   `createWithPath` (verified locally with `javap`), so an isolated file-backed JVM store
-  needs no new dependency, no Robolectric and no device. The contract is therefore the
-  injectable seam plus file-backed tests in the acceptance criteria (PS-6); until those
-  exist, persistence is covered only by `assembleDebug` and inspection, which is a known
-  gap, not an accepted design limit.
+  needs no new dependency, no Robolectric and no device. PS-6 closed that gap: the seam is
+  in `ReaderPreferences` and `CatalogProviderPersistenceTest` proves defaults, explicit
+  empty, per-provider isolation, pending-not-operational and stale-id handling through the
+  real flow and setter on a file-backed store, so persistence is no longer covered only by
+  `assembleDebug` and inspection.
 - `DiscoverScreen` still queries Gutendex directly through the repository it is given;
   the saved preference is not yet consulted for routing. That is deliberate: routing a
   pending source would create the network call this slice forbids, and wiring Gutendex
