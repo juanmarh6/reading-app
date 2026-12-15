@@ -117,6 +117,14 @@ Official Gutendex documentation: <https://gutendex.com/> (consulted 2026-10-05);
 - RDD status: after CSS-2 commit, assessment was high/unassessable and exact STATUS again returned `immutable_review_transport_unsupported`, `mutation_outcome: not_started`; no native receipt/approval was created and RDD was not toggled. CSS-2 has independent technical verification but no native receipt; do not claim native approval.
 - Current blocker: selector/Discover work (CSS-3) is paused because selectorless native STATUS refuses before START in this runtime; no target binding, START consent envelope, decline invocation, or consumer continuation exists. Preserve user-owned RDD mode and do not synthesize a continuation. Resume only through a supported/native recovery path or an explicit user decision consistent with the RDD contract.
 
+### CSS-3 authorization, scope confirmation, and RDD status (2026-11-02)
+- User authorization via Kanban task `t_14eca9f5`: authorized **local CSS-3 implementation, deterministic tests, and local Conventional Commit(s)** in the pre-provisioned worktree `/home/juanma/Escritorio/proyectos_ia/reading-app/.worktrees/css3-structured-search-ux` on branch `css3/structured-search-ux` (base `27c12f2` from `feat/readium-reader-engines`). No push, PR creation, merge, deploy, emulator, or physical-device run.
+- Scope boundaries: authorized source surfaces remain those declared in Scope — catalog `data/catalog/*.kt`, `DiscoverScreen.kt`, `CatalogSearchStateHolder.kt`, `values/strings.xml` — plus new files in those same catalog source/test directories. `README.md` (root and this worktree) stays byte-for-byte unchanged, unstaged, and uncommitted. No Engram memory/relationship writes. Relation `rel-d05c10feab166fcc` is out of scope and left untouched; no evidence of direct CSS-3 impact.
+- **Kanban technical review is not RDD approval.** The architect's Kanban review/close is a technical gate only and does not constitute native receipt-driven approval.
+- Contract verification from @architect: implementation and local commits are allowed before native approval; CSS-3 may be implemented and submitted for Kanban technical review.
+- **Native RDD approval: pending.** `gentle-ai review mode status` (read-only, mode not changed) returned exactly: `receipt-driven development: on (decided by default)` / `global: unset` / `clone-local: unset`. RDD stays enabled as-is; no consent envelope, receipt, identity, continuation, or approval was created, synthesized, or claimed.
+- Engram context read (read-only) with `mem_current_project` (resolved `reading-app`, source `git_root`), `mem_context`, and `mem_search` for `odd/catalog-structured-search/tasks`. No memory or relationship writes performed.
+
 ### Slicing and budget
 - `stacked-to-main`; the measured ~491-line CSS-1 change was split once: CSS-1a = 149 authored lines (95 query model + 54 model tests), CSS-1b = 366 authored lines (162 normalizer + 204 normalization tests). A post-commit hardening review added CSS-1c = ~193 authored lines (ISBN ASCII-digit guard + query constructor invariant + injectable year bound with LANGUAGE/YEAR invariant coverage). CSS-1b depends on CSS-1a and CSS-1c depends on both; all slices ≤400 and no behavior/tests were removed. The feature tracker is maintained as its own ODD evidence commit.
 - Next task: CSS-3 Discover criteria UX and request state (compact selector and inputs driven by capabilities, preserve display input, validate before submit, cancel/clear stale query state on field change, keep query stable through page loads; UI/state tests and localized strings).
@@ -131,3 +139,17 @@ Official Gutendex documentation: <https://gutendex.com/> (consulted 2026-10-05);
 Repository locator: `odd/tasks/catalog-structured-search.md`
 Project: `reading-app`
 Topic: `odd/catalog-structured-search/tasks`
+
+## CSS-3 implementation evidence (2026-11-02)
+
+Scope: compact criteria selector driven by provider capabilities, display input preserved vs canonical value, validation before submit, criteria change cancels in-flight work and clears results/errors/tokens, full structured query retained for pagination/retry, Spanish strings, unsupported fields disabled and reported typed (never fallback to ALL). No provider/dependency/reader changes. CSS-4 remains pending as a separate final-gates task.
+
+TDD: `CatalogSearchCriteriaStateTest` (18 tests) and `CatalogSearchFieldOptions` contract were written first and observed RED against the pre-CSS-3 holder (`Unresolved reference: selectedField/supportedFields/activeQuery/validationError/unsupportedField/catalogSearchFieldOptions`, `compileDebugUnitTestKotlin FAILED`, exit 1).
+
+Verification (actual runs in this worktree):
+- `./gradlew testDebugUnitTest` -> BUILD SUCCESSFUL, exit 0 (18/18 CSS-3 tests, 0 failures; whole unit suite green).
+- `./gradlew assembleDebug` -> BUILD SUCCESSFUL, exit 0.
+- `git diff --check` -> clean (reported in commit handoff).
+- No emulator or device run performed; APK is for the user to test physically.
+
+Review status: Kanban technical review requested from @architect. Kanban approval is NOT RDD approval. Native RDD approval remains PENDING; `gentle-ai review mode status` retained unchanged (`receipt-driven development: on (decided by default)`, `global: unset`, `clone-local: unset`). No RDD mode toggle, no fabricated consent/receipt/identity/continuation.

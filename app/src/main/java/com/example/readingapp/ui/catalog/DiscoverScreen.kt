@@ -62,11 +62,30 @@ fun DiscoverScreen(
         if (sources.size > 1) SourceSelector(sources, selectedSourceId) { selectedSourceId = it }
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            SearchFieldSelector(
+                selected = state.selectedField,
+                supportedFields = state.supportedFields,
+                onSelect = { holder.selectField(it); query = "" },
+            )
+            Spacer(Modifier.width(8.dp))
             OutlinedTextField(query, { query = it; holder.onQueryChanged(it) }, Modifier.weight(1f),
-                placeholder = { Text(stringResource(R.string.catalog_search_hint)) }, singleLine = true)
+                placeholder = { Text(stringResource(searchHint(state.selectedField))) }, singleLine = true)
             Spacer(Modifier.width(8.dp))
             Button(onClick = { holder.submit(query) }, enabled = query.isNotBlank(),
                 modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.catalog_search_action)) }
+        }
+
+        // Validation and unsupported-criterion feedback stay next to the input:
+        // the request is never issued for either case, and neither silently
+        // changes the selected field.
+        state.validationError?.let { error ->
+            Text(validationErrorMessage(error), color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 8.dp))
+        }
+        state.unsupportedField?.let { field ->
+            Text(stringResource(R.string.catalog_unsupported_field, fieldLabel(field)),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 8.dp))
         }
 
         when {
@@ -268,4 +287,62 @@ private fun CatalogEditionDetail(
 private fun jurisdictionLabel(jurisdiction: String?): String = when (jurisdiction) {
     "US" -> stringResource(R.string.catalog_jurisdiction_us)
     else -> jurisdiction.orEmpty()
+}
+
+/** Compact criteria selector; options come from provider capabilities and unsupported ones are disabled. */
+@Composable
+private fun SearchFieldSelector(
+    selected: CatalogSearchField,
+    supportedFields: Set<CatalogSearchField>,
+    onSelect: (CatalogSearchField) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { expanded = true }, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(fieldLabel(selected), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            catalogSearchFieldOptions(supportedFields).forEach { option ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            if (option.enabled) fieldLabel(option.field)
+                            else "${fieldLabel(option.field)} · ${stringResource(R.string.catalog_field_unsupported)}",
+                        )
+                    },
+                    enabled = option.enabled,
+                    onClick = { onSelect(option.field); expanded = false },
+                )
+            }
+        }
+    }
+}
+
+/** Localized criterion label; every domain field has one so nothing renders as a raw enum name. */
+@Composable
+private fun fieldLabel(field: CatalogSearchField): String = when (field) {
+    CatalogSearchField.ALL -> stringResource(R.string.catalog_field_all)
+    CatalogSearchField.TITLE -> stringResource(R.string.catalog_field_title)
+    CatalogSearchField.AUTHOR -> stringResource(R.string.catalog_field_author)
+    CatalogSearchField.ISBN -> stringResource(R.string.catalog_field_isbn)
+    CatalogSearchField.LANGUAGE -> stringResource(R.string.catalog_field_language)
+    CatalogSearchField.YEAR -> stringResource(R.string.catalog_field_year)
+}
+
+/** Field-specific placeholder so the accepted input shape is obvious before submitting. */
+private fun searchHint(field: CatalogSearchField): Int = when (field) {
+    CatalogSearchField.ALL -> R.string.catalog_search_hint_all
+    CatalogSearchField.TITLE -> R.string.catalog_search_hint_title
+    CatalogSearchField.AUTHOR -> R.string.catalog_search_hint_author
+    CatalogSearchField.ISBN -> R.string.catalog_search_hint_isbn
+    CatalogSearchField.LANGUAGE -> R.string.catalog_search_hint_language
+    CatalogSearchField.YEAR -> R.string.catalog_search_hint_year
+}
+
+/** Localized typed validation message; the selected criterion itself is never changed. */
+@Composable
+private fun validationErrorMessage(error: CatalogSearchFieldError): String = when (error) {
+    is CatalogSearchFieldError.InvalidIsbn -> stringResource(R.string.catalog_field_error_isbn)
+    is CatalogSearchFieldError.InvalidLanguage -> stringResource(R.string.catalog_field_error_language)
+    is CatalogSearchFieldError.InvalidYear -> stringResource(R.string.catalog_field_error_year)
 }
