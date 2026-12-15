@@ -1,26 +1,37 @@
 package com.example.readingapp
 
 import android.content.Context
-import android.net.Uri
 import android.graphics.BitmapFactory
+import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.File
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
+import java.util.Locale
 
-class OpenLibraryMetadata(private val context: Context) {
+class OpenLibraryMetadata internal constructor(
+    private val context: Context?,
+    private val transport: OpenLibraryHttpTransport,
+) {
+    constructor(context: Context) : this(context, OpenLibraryHttpTransport())
+
     suspend fun enrich(book: Book): BookMetadata? = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val edition = book.isbn?.let { fetchJson("https://openlibrary.org/isbn/${Uri.encode(it)}.json") }
             val title = book.title.takeUnless { it == "Untitled book" }.orEmpty()
             val queryAuthor = book.author.takeUnless { it == "Unknown author" }.orEmpty()
             val candidates = search(title, queryAuthor)
             val selection = selectCandidate(book.id, title, queryAuthor, book.isbn, edition, candidates)
-                ?: return@runCatching null
-            val doc = selection.edition ?: selection.candidate ?: return@runCatching null
+                ?: return@withContext null
+            val doc = selection.edition ?: selection.candidate ?: return@withContext null
             val searchDoc = selection.candidate
             val authorRef = doc.optJSONArray("authors")?.optJSONObject(0)
             val authorKey = authorRef?.optString("key")?.takeIf { it.startsWith("/authors/") }
@@ -35,44 +46,60 @@ class OpenLibraryMetadata(private val context: Context) {
             val coverUrl = coverId?.let { "https://covers.openlibrary.org/b/id/$it-L.jpg" }
             android.util.Log.i("ReadingMetadata", "bookId=${book.id} result=${if (selection.exactIsbn) "isbn_exact" else "title_author_confident"}")
             BookMetadata(
-                title = doc.optString("title").takeIf(String::isNotBlank) ?: searchDoc?.optString("title")?.takeIf(String::isNotBlank), author = remoteAuthor,
+                title = doc.optString("title").takeIf(String::isNotBlank) ?: searchDoc?.optString("title")?.takeIf(String::isNotBlank),
+                author = remoteAuthor,
                 isbn = doc.optJSONArray("isbn_13")?.optString(0)?.takeIf(String::isNotBlank)
                     ?: doc.optJSONArray("isbn_10")?.optString(0)?.takeIf(String::isNotBlank)
                     ?: searchDoc?.optJSONArray("isbn")?.optString(0)?.takeIf(String::isNotBlank),
-                coverUrl = coverUrl, publisher = doc.optJSONArray("publishers")?.optString(0)?.takeIf(String::isNotBlank)
+                coverUrl = coverUrl,
+                publisher = doc.optJSONArray("publishers")?.optString(0)?.takeIf(String::isNotBlank)
                     ?: searchDoc?.optJSONArray("publisher")?.optString(0)?.takeIf(String::isNotBlank),
                 description = doc.opt("description")?.let { if (it is JSONObject) it.optString("value") else it.toString() }?.takeIf(String::isNotBlank),
                 year = doc.optString("publish_date").takeIf(String::isNotBlank)
                     ?: searchDoc?.optInt("first_publish_year", 0)?.takeIf { it > 0 }?.toString()
             )
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     suspend fun cacheCover(url: String?, id: String): String? = withContext(Dispatchers.IO) {
         if (url.isNullOrBlank()) return@withContext null
-        runCatching {
-            val response = getResponse(url, MAX_COVER_BYTES) ?: return@runCatching null
-            if (!response.contentType.startsWith("image/")) return@runCatching null
+        try {
+            val response = getResponse(url, MAX_COVER_BYTES) ?: return@withContext null
+            if (!response.contentType.startsWith("image/")) return@withContext null
             val bytes = response.bytes
-            if (bytes.isEmpty()) return@runCatching null
+            if (bytes.isEmpty()) return@withContext null
+            val ctx = context ?: return@withContext null
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             val pixels = bounds.outWidth.toLong() * bounds.outHeight
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || pixels > MAX_COVER_PIXELS) return@runCatching null
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || pixels > MAX_COVER_PIXELS) return@withContext null
             val sample = calculateInSampleSize(bounds.outWidth, bounds.outHeight, 1024, 1400)
-            File(context.filesDir, "covers").mkdirs()
-            val target = File(context.filesDir, "covers/$id.jpg")
+            File(ctx.filesDir, "covers").mkdirs()
+            val target = File(ctx.filesDir, "covers/$id.jpg")
             val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
-            }) ?: return@runCatching null
-            try { target.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) } }
-            finally { bitmap.recycle() }
+            }) ?: return@withContext null
+            try {
+                target.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
+            } finally {
+                bitmap.recycle()
+            }
             target.absolutePath
-        }.onFailure { File(context.filesDir, "covers/$id.jpg").delete() }.getOrNull()
+        } catch (e: CancellationException) {
+            context?.let { File(it.filesDir, "covers/$id.jpg").delete() }
+            throw e
+        } catch (_: Exception) {
+            context?.let { File(it.filesDir, "covers/$id.jpg").delete() }
+            null
+        }
     }
 
-    private fun search(title: String, author: String): List<JSONObject> {
+    private suspend fun search(title: String, author: String): List<JSONObject> {
         val query = "title:${title.take(100)}${if (author.isNotBlank()) " author:${author.take(80)}" else ""}"
         val response = fetchJson("https://openlibrary.org/search.json?q=${Uri.encode(query)}&limit=8") ?: return emptyList()
         val docs = response.optJSONArray("docs") ?: return emptyList()
@@ -98,43 +125,14 @@ class OpenLibraryMetadata(private val context: Context) {
         return CatalogMatch(doc.optString("title"), author, isbnArray?.optString(0)?.takeIf(String::isNotBlank), doc.optInt("cover_i", 0).takeIf { it > 0 }, doc.optString("key").takeIf(String::isNotBlank))
     }
 
-    private fun fetchJson(address: String): JSONObject? = getBytes(address, MAX_JSON_BYTES)?.toString(Charsets.UTF_8)?.let(::JSONObject)
+    private suspend fun fetchJson(address: String): JSONObject? =
+        getBytes(address, MAX_JSON_BYTES)?.toString(Charsets.UTF_8)?.let(::JSONObject)
 
-    private data class HttpPayload(val bytes: ByteArray, val contentType: String)
+    internal suspend fun getResponse(address: String, maxBytes: Int): OpenLibraryHttpPayload? =
+        transport.getResponse(address, maxBytes)
 
-    private fun getResponse(address: String, maxBytes: Int): HttpPayload? {
-        val connection = URL(address).openConnection() as HttpURLConnection
-        return try {
-            connection.connectTimeout = 3500; connection.readTimeout = 4500; connection.setRequestProperty("User-Agent", "ReadingApp/1.0")
-            if (connection.responseCode !in 200..299 || connection.contentLengthLong > maxBytes) return null
-            val type = connection.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
-            val bytes = connection.inputStream.use { input ->
-                val output = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024)); val buffer = ByteArray(8 * 1024)
-                while (true) { val count = input.read(buffer); if (count < 0) break; if (output.size() + count > maxBytes) return null; output.write(buffer, 0, count) }
-                output.toByteArray()
-            }
-            HttpPayload(bytes, type)
-        } finally { connection.disconnect() }
-    }
-
-    private fun getBytes(address: String, maxBytes: Int): ByteArray? {
-        val connection = URL(address).openConnection() as HttpURLConnection
-        return try {
-            connection.connectTimeout = 3500; connection.readTimeout = 4500; connection.setRequestProperty("User-Agent", "ReadingApp/1.0")
-            if (connection.responseCode !in 200..299 || connection.contentLengthLong > maxBytes) return null
-            connection.inputStream.use { input ->
-                val output = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
-                val buffer = ByteArray(8 * 1024)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    if (output.size() + count > maxBytes) return null
-                    output.write(buffer, 0, count)
-                }
-                output.toByteArray()
-            }
-        } finally { connection.disconnect() }
-    }
+    internal suspend fun getBytes(address: String, maxBytes: Int): ByteArray? =
+        transport.getBytes(address, maxBytes)
 
     private fun calculateInSampleSize(width: Int, height: Int, reqWidth: Int, reqHeight: Int): Int {
         var sample = 1
@@ -146,5 +144,136 @@ class OpenLibraryMetadata(private val context: Context) {
         const val MAX_JSON_BYTES = 1_000_000
         const val MAX_COVER_BYTES = 8_000_000
         const val MAX_COVER_PIXELS = 40_000_000L
+    }
+}
+
+internal data class OpenLibraryHttpPayload(val bytes: ByteArray, val contentType: String)
+
+internal class OpenLibraryUrlPolicy(
+    allowedSchemes: Set<String> = setOf("https"),
+    allowedHosts: Set<String> = emptySet(),
+    allowedDomains: Set<String> = DEFAULT_ALLOWED_DOMAINS,
+    private val allowedPorts: Set<Int>? = setOf(443),
+    val maxRedirects: Int = MAX_REDIRECTS,
+) {
+    private val normalizedSchemes = allowedSchemes.mapTo(mutableSetOf()) { it.lowercase(Locale.ROOT) }
+    private val normalizedHosts = allowedHosts.mapTo(mutableSetOf()) { it.lowercase(Locale.ROOT) }
+    private val normalizedDomains = allowedDomains.mapTo(mutableSetOf()) { it.lowercase(Locale.ROOT) }
+
+    init {
+        require(maxRedirects >= 0) { "maxRedirects must be non-negative" }
+    }
+
+    /** Returns a rejection reason, or null when the URL is allowed. */
+    fun reject(url: String): String? {
+        val parsed = runCatching { URI(url) }.getOrNull() ?: return "malformed URL"
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return "missing scheme"
+        if (scheme !in normalizedSchemes) return "disallowed scheme: $scheme"
+        if (parsed.rawUserInfo != null || parsed.rawAuthority?.contains('@') == true) {
+            return "credentials in URL"
+        }
+        val host = parsed.host?.lowercase(Locale.ROOT) ?: return "missing host"
+        if (!isHostAllowed(host)) return "disallowed host: $host"
+        val port = when {
+            parsed.port != -1 -> parsed.port
+            scheme == "https" -> 443
+            scheme == "http" -> 80
+            else -> return "unsupported default port for scheme: $scheme"
+        }
+        if (allowedPorts != null && port !in allowedPorts) return "disallowed port: $port"
+        return null
+    }
+
+    private fun isHostAllowed(host: String): Boolean {
+        if (host.isEmpty() || host.startsWith('.') || host.endsWith('.') || ".." in host) return false
+        if (host in normalizedHosts) return true
+        return normalizedDomains.any { domain ->
+            host == domain || host.endsWith(".$domain")
+        }
+    }
+
+    companion object {
+        const val MAX_REDIRECTS = 5
+        val DEFAULT_ALLOWED_DOMAINS: Set<String> = setOf("openlibrary.org", "archive.org")
+        val PRODUCTION: OpenLibraryUrlPolicy = OpenLibraryUrlPolicy()
+    }
+}
+
+internal class OpenLibraryHttpTransport(
+    private val urlPolicy: OpenLibraryUrlPolicy = OpenLibraryUrlPolicy.PRODUCTION,
+    private val connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+    private val readTimeoutMs: Int = READ_TIMEOUT_MS,
+) {
+    suspend fun getResponse(address: String, maxBytes: Int): OpenLibraryHttpPayload? {
+        if (maxBytes < 0) return null
+        var current = address
+        for (hop in 0..urlPolicy.maxRedirects) {
+            currentCoroutineContext().ensureActive()
+            if (urlPolicy.reject(current) != null) return null
+
+            val connection = try {
+                URI(current).toURL().openConnection() as? HttpURLConnection ?: return null
+            } catch (_: Exception) {
+                return null
+            }
+
+            var nextLocation: String? = null
+            try {
+                connection.instanceFollowRedirects = false
+                connection.connectTimeout = connectTimeoutMs
+                connection.readTimeout = readTimeoutMs
+                connection.setRequestProperty("User-Agent", USER_AGENT)
+
+                val status = connection.responseCode
+                when {
+                    status in 300..399 -> {
+                        val location = connection.getHeaderField("Location")?.trim()
+                        if (location.isNullOrEmpty() || hop == urlPolicy.maxRedirects) return null
+                        nextLocation = URL(URL(current), location).toString()
+                    }
+                    status !in 200..299 -> return null
+                    connection.contentLengthLong > maxBytes -> return null
+                    else -> {
+                        val type = connection.contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                        val bytes = readBoundedBytes(connection, maxBytes) ?: return null
+                        return OpenLibraryHttpPayload(bytes, type)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IOException) {
+                return null
+            } finally {
+                connection.disconnect()
+            }
+
+            current = nextLocation ?: return null
+        }
+        return null
+    }
+
+    suspend fun getBytes(address: String, maxBytes: Int): ByteArray? = getResponse(address, maxBytes)?.bytes
+
+    private suspend fun readBoundedBytes(connection: HttpURLConnection, maxBytes: Int): ByteArray? {
+        return connection.inputStream.use { input ->
+            val output = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
+            val buffer = ByteArray(8 * 1024)
+            var total = 0L
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > maxBytes) return null
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        }
+    }
+
+    companion object {
+        const val CONNECT_TIMEOUT_MS = 3500
+        const val READ_TIMEOUT_MS = 4500
+        const val USER_AGENT = "ReadingApp/1.0"
     }
 }
