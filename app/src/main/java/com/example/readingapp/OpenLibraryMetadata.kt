@@ -67,6 +67,8 @@ class OpenLibraryMetadata internal constructor(
 
     suspend fun cacheCover(url: String?, id: String): String? = withContext(Dispatchers.IO) {
         if (url.isNullOrBlank()) return@withContext null
+        var target: File? = null
+        var startedWrite = false
         try {
             val response = getResponse(url, MAX_COVER_BYTES) ?: return@withContext null
             if (!response.contentType.startsWith("image/")) return@withContext null
@@ -79,22 +81,24 @@ class OpenLibraryMetadata internal constructor(
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || pixels > MAX_COVER_PIXELS) return@withContext null
             val sample = calculateInSampleSize(bounds.outWidth, bounds.outHeight, 1024, 1400)
             File(ctx.filesDir, "covers").mkdirs()
-            val target = File(ctx.filesDir, "covers/$id.jpg")
+            val coverFile = File(ctx.filesDir, "covers/$id.jpg")
+            target = coverFile
             val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
             }) ?: return@withContext null
             try {
-                target.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
+                startedWrite = true
+                coverFile.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
             } finally {
                 bitmap.recycle()
             }
-            target.absolutePath
+            coverFile.absolutePath
         } catch (e: CancellationException) {
-            context?.let { File(it.filesDir, "covers/$id.jpg").delete() }
+            if (startedWrite) target?.delete()
             throw e
         } catch (_: Exception) {
-            context?.let { File(it.filesDir, "covers/$id.jpg").delete() }
+            if (startedWrite) target?.delete()
             null
         }
     }

@@ -11,6 +11,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -62,8 +63,8 @@ object LocalBookImporter {
     }
 
     internal fun resolveFormat(displayName: String, mimeType: String?): String {
-        val extension = displayName.substringAfterLast('.', "").lowercase()
-        val mime = mimeType?.substringBefore(';')?.trim()?.lowercase()
+        val extension = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val mime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
         return when {
             extension == "pdf" || mime == "application/pdf" -> "pdf"
             extension == "epub" || mime == "application/epub+zip" || mime == "application/zip" -> "epub"
@@ -96,7 +97,7 @@ object LocalBookImporter {
             }
             else -> throw IllegalArgumentException("Unsupported book format: $format")
         }
-        val fallbackTitle = displayName.substringBeforeLast('.', displayName)
+        val fallbackTitle = displayName.substringBeforeLast('.', displayName).trim()
         val title = metadata?.title?.takeIf { it.isNotBlank() && it != file.nameWithoutExtension }
             ?: fallbackTitle
         val author = metadata?.author?.takeIf(String::isNotBlank).orEmpty()
