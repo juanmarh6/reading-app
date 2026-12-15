@@ -1,0 +1,35 @@
+[
+  {
+    "id": "1588523",
+    "title": "Clean Code: A Handbook of Agile Software Craftsmanship",
+    "author": "Robert C. Martin",
+    "publisher": "Prentice Hall",
+    "year": "2008",
+    "language": "en",
+    "pages": "464",
+    "size": "4 Mb",
+    "extension": "epub",
+    "md5": "0f2c6e3b8a1d4f5c9b7a6d3e2f1a0b9c",
+    "mirror": "https://mirror.example.invalid/get.php?md5=0f2c6e3b8a1d4f5c9b7a6d3e2f1a0b9c",
+    "coverurl": "https://covers.example.invalid/1588523.jpg"
+  },
+  {
+    "id": "2048311",
+    "title": "Structure and Interpretation of Computer Programs",
+    "author": "Abelson, Harold; Sussman, Gerald Jay",
+    "publisher": "MIT Press",
+    "year": 1985,
+    "language": "English",
+    "size": "12 Mb",
+    "extension": "pdf",
+    "md5": "BADHASH",
+    "mirror": "https://mirror.example.invalid/get.php?md5=deadbeef"
+  },
+  {
+    "id": "77",
+    "title": "Untitled Draft",
+    "extension": "",
+    "size": "",
+    "md5": ""
+  }
+]
