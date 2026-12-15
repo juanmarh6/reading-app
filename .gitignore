@@ -22,3 +22,7 @@ local.properties
 # Local OS and test artifacts
 .DS_Store
 /captures/
+
+# Local agent worktrees and skill registry cache
+.worktrees/
+.atl/
