@@ -224,4 +224,9 @@
     <string name="catalog_jurisdiction_us">Estados Unidos</string>
     <string name="catalog_rights_disclosure">El estado de dominio público informado corresponde solo a %1$s. No es una autorización universal: confirmá que descargar este libro es legal en tu ubicación.</string>
     <string name="catalog_rights_confirm">Confirmo que adquirir este libro es legal en mi ubicación.</string>
+    <string name="providers">Proveedores</string>
+    <string name="providers_description">Elegí qué fuentes de catálogo querés usar. Tu preferencia se guarda aunque la fuente todavía no esté integrada.</string>
+    <string name="provider_status_operational">Operativo · disponible en Descubrir</string>
+    <string name="provider_status_pending">Pendiente de integración · todavía no realiza búsquedas</string>
+    <string name="providers_pending_note">Las fuentes pendientes solo recuerdan tu preferencia: no hacen solicitudes de red hasta que su adaptador esté integrado y revisado. La adquisición de archivos sigue requiriendo evidencia de derechos y tu confirmación.</string>
 </resources>

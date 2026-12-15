@@ -21,6 +21,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.readingapp.*
 import com.example.readingapp.R
+import com.example.readingapp.data.catalog.CatalogProviderRegistry
+import com.example.readingapp.data.catalog.ProviderAvailability
 import kotlinx.coroutines.launch
 
 @Composable
@@ -43,6 +45,7 @@ fun SettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     val sortRecent by prefs.sortRecent.collectAsState(initial = true)
     val continuous by prefs.continuousScroll.collectAsState(initial = true)
     val orientation by prefs.readerOrientation.collectAsState(initial = "auto")
+    val providers by prefs.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
     var section by rememberSaveable { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     BackHandler(section != null) { section = null }
@@ -51,8 +54,8 @@ fun SettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
         if (section == null) {
             Text(stringResource(R.string.nav_settings), style = MaterialTheme.typography.headlineMedium)
             Text(stringResource(R.string.settings_description), modifier = Modifier.padding(top = 8.dp, bottom = 16.dp))
-            listOf(R.string.appearance to R.string.appearance_description, R.string.reading to R.string.reading_description, R.string.accessibility to R.string.accessibility_description, R.string.library to R.string.library_description, R.string.about to R.string.about_description).forEach { (title, description) ->
-                ListItem(headlineContent = { Text(stringResource(title)) }, supportingContent = { Text(stringResource(description)) }, modifier = Modifier.clickable { section = when (title) { R.string.appearance -> "appearance"; R.string.reading -> "reading"; R.string.accessibility -> "accessibility"; R.string.library -> "library"; else -> "about" } }, colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.background))
+            listOf(R.string.appearance to R.string.appearance_description, R.string.reading to R.string.reading_description, R.string.accessibility to R.string.accessibility_description, R.string.library to R.string.library_description, R.string.providers to R.string.providers_description, R.string.about to R.string.about_description).forEach { (title, description) ->
+                ListItem(headlineContent = { Text(stringResource(title)) }, supportingContent = { Text(stringResource(description)) }, modifier = Modifier.clickable { section = when (title) { R.string.appearance -> "appearance"; R.string.reading -> "reading"; R.string.accessibility -> "accessibility"; R.string.library -> "library"; R.string.providers -> "providers"; else -> "about" } }, colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.background))
             }
         } else when (section) {
             "appearance" -> {
@@ -72,6 +75,23 @@ fun SettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 listOf("grid" to R.string.layout_grid, "list" to R.string.layout_list).forEach { (value, label) -> Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) { RadioButton(layout == value, { scope.launch { prefs.setLibraryLayout(value) } }); Text(stringResource(label)) } }
                 SettingSwitch(stringResource(R.string.hide_finished), "", hideFinished) { scope.launch { prefs.setHideFinished(it) } }
                 SettingSwitch(stringResource(R.string.default_sort), "", sortRecent) { scope.launch { prefs.setSortRecent(it) } }
+            }
+            "providers" -> {
+                SettingHeading(R.string.providers)
+                Text(stringResource(R.string.providers_description), modifier = Modifier.padding(top = 8.dp, bottom = 8.dp))
+                CatalogProviderRegistry.providers.forEach { provider ->
+                    SettingSwitch(
+                        title = provider.displayName,
+                        summary = stringResource(
+                            when (provider.availability) {
+                                ProviderAvailability.OPERATIONAL -> R.string.provider_status_operational
+                                ProviderAvailability.PENDING_INTEGRATION -> R.string.provider_status_pending
+                            },
+                        ),
+                        checked = provider.id in providers.desired,
+                    ) { enabled -> scope.launch { prefs.setCatalogProviderEnabled(provider.id, enabled) } }
+                }
+                Text(stringResource(R.string.providers_pending_note), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 12.dp))
             }
             "about" -> { SettingHeading(R.string.about); Text(stringResource(R.string.app_name), modifier = Modifier.padding(top = 16.dp)); Text(stringResource(R.string.empty_description)) }
             else -> {

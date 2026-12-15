@@ -1,11 +1,15 @@
 package com.example.readingapp
 
 import android.content.Context
+import androidx.datastore.core.DataStore
 import androidx.room.*
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.readingapp.data.catalog.CatalogProviderPreferences
+import com.example.readingapp.data.catalog.CatalogProviderRegistry
+import com.example.readingapp.data.catalog.CatalogSourceId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -101,7 +105,15 @@ fun isCurrentSearchRequest(requestToken: Long, latestToken: Long, requestQuery: 
     requestToken == latestToken && requestQuery == latestQuery
 
 private val Context.preferences by preferencesDataStore("reader")
-class ReaderPreferences(private val context: Context) {
+/**
+ * Reader and app preferences backed by the single `reader` DataStore.
+ *
+ * The [Context] constructor keeps every production caller on that one store; the
+ * internal [DataStore] constructor exists so persistence tests can drive the real
+ * flow and setter against an isolated file-backed store instead of a fake.
+ */
+class ReaderPreferences internal constructor(private val dataStore: DataStore<Preferences>) {
+    constructor(context: Context) : this(context.preferences)
     private val size = floatPreferencesKey("font_size")
     private val theme = stringPreferencesKey("reader_theme")
     private val family = stringPreferencesKey("font_family")
@@ -117,36 +129,54 @@ class ReaderPreferences(private val context: Context) {
     private val sortRecentKey = booleanPreferencesKey("library_sort_recent")
     private val continuousKey = booleanPreferencesKey("continuous_scroll")
     private val orientationKey = stringPreferencesKey("reader_orientation")
-    val appTheme = context.preferences.data.map { it[appThemeKey] ?: "system" }
-    val highContrast = context.preferences.data.map { it[highContrastKey] ?: false }
-    val reduceMotion = context.preferences.data.map { it[reduceMotionKey] ?: false }
-    val libraryLayout = context.preferences.data.map { it[layoutKey] ?: "grid" }
-    val hideFinished = context.preferences.data.map { it[hideFinishedKey] ?: false }
-    val sortRecent = context.preferences.data.map { it[sortRecentKey] ?: true }
-    val continuousScroll = context.preferences.data.map { it[continuousKey] ?: true }
-    val readerOrientation = context.preferences.data.map { it[orientationKey] ?: "auto" }
-    val fontSize = context.preferences.data.map { it[size] ?: 18f }
-    val readerTheme = context.preferences.data.map { ReaderPalette.fromName(it[theme]) }
-    val fontFamily = context.preferences.data.map { it[family] ?: "system" }
-    val lineHeightMultiplier = context.preferences.data.map { it[lineHeight] ?: 1.55f }
-    val pageMarginDp = context.preferences.data.map { it[pageMargin] ?: 18f }
-    val justifiedText = context.preferences.data.map { it[justified] ?: false }
-    val keepScreenAwake = context.preferences.data.map { it[keepScreenOn] ?: false }
-    suspend fun setFontSize(value: Float) { context.preferences.updateData { it.toMutablePreferences().apply { this[size] = value } } }
-    suspend fun setReaderTheme(value: ReaderPalette) { context.preferences.updateData { it.toMutablePreferences().apply { this[theme] = value.name } } }
-    suspend fun setFontFamily(value: String) { context.preferences.updateData { it.toMutablePreferences().apply { this[family] = value } } }
-    suspend fun setLineHeight(value: Float) { context.preferences.updateData { it.toMutablePreferences().apply { this[lineHeight] = value } } }
-    suspend fun setPageMargin(value: Float) { context.preferences.updateData { it.toMutablePreferences().apply { this[pageMargin] = value } } }
-    suspend fun setJustified(value: Boolean) { context.preferences.updateData { it.toMutablePreferences().apply { this[justified] = value } } }
-    suspend fun setKeepScreenOn(value: Boolean) { context.preferences.updateData { it.toMutablePreferences().apply { this[keepScreenOn] = value } } }
-    suspend fun setAppTheme(value: String) { context.preferences.updateData { it.toMutablePreferences().apply { this[appThemeKey] = value } } }
-    suspend fun setHighContrast(value: Boolean) { context.preferences.updateData { it.toMutablePreferences().apply { this[highContrastKey] = value } } }
-    suspend fun setReduceMotion(value: Boolean) { context.preferences.updateData { it.toMutablePreferences().apply { this[reduceMotionKey] = value } } }
-    suspend fun setLibraryLayout(value: String) { context.preferences.updateData { it.toMutablePreferences().apply { this[layoutKey] = value } } }
-    suspend fun setHideFinished(value: Boolean) { context.preferences.updateData { it.toMutablePreferences().apply { this[hideFinishedKey] = value } } }
-    suspend fun setSortRecent(value: Boolean) { context.preferences.updateData { it.toMutablePreferences().apply { this[sortRecentKey] = value } } }
-    suspend fun setContinuousScroll(value: Boolean) { context.preferences.updateData { it.toMutablePreferences().apply { this[continuousKey] = value } } }
-    suspend fun setReaderOrientation(value: String) { context.preferences.updateData { it.toMutablePreferences().apply { this[orientationKey] = value } } }
+    private val catalogProvidersKey = stringPreferencesKey("catalog_providers")
+    val appTheme = dataStore.data.map { it[appThemeKey] ?: "system" }
+    val highContrast = dataStore.data.map { it[highContrastKey] ?: false }
+    val reduceMotion = dataStore.data.map { it[reduceMotionKey] ?: false }
+    val libraryLayout = dataStore.data.map { it[layoutKey] ?: "grid" }
+    val hideFinished = dataStore.data.map { it[hideFinishedKey] ?: false }
+    val sortRecent = dataStore.data.map { it[sortRecentKey] ?: true }
+    val continuousScroll = dataStore.data.map { it[continuousKey] ?: true }
+    val readerOrientation = dataStore.data.map { it[orientationKey] ?: "auto" }
+    val catalogProviders = dataStore.data.map { CatalogProviderRegistry.decode(it[catalogProvidersKey]) }
+    val fontSize = dataStore.data.map { it[size] ?: 18f }
+    val readerTheme = dataStore.data.map { ReaderPalette.fromName(it[theme]) }
+    val fontFamily = dataStore.data.map { it[family] ?: "system" }
+    val lineHeightMultiplier = dataStore.data.map { it[lineHeight] ?: 1.55f }
+    val pageMarginDp = dataStore.data.map { it[pageMargin] ?: 18f }
+    val justifiedText = dataStore.data.map { it[justified] ?: false }
+    val keepScreenAwake = dataStore.data.map { it[keepScreenOn] ?: false }
+    suspend fun setFontSize(value: Float) { dataStore.updateData { it.toMutablePreferences().apply { this[size] = value } } }
+    suspend fun setReaderTheme(value: ReaderPalette) { dataStore.updateData { it.toMutablePreferences().apply { this[theme] = value.name } } }
+    suspend fun setFontFamily(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[family] = value } } }
+    suspend fun setLineHeight(value: Float) { dataStore.updateData { it.toMutablePreferences().apply { this[lineHeight] = value } } }
+    suspend fun setPageMargin(value: Float) { dataStore.updateData { it.toMutablePreferences().apply { this[pageMargin] = value } } }
+    suspend fun setJustified(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[justified] = value } } }
+    suspend fun setKeepScreenOn(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[keepScreenOn] = value } } }
+    suspend fun setAppTheme(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[appThemeKey] = value } } }
+    suspend fun setHighContrast(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[highContrastKey] = value } } }
+    suspend fun setReduceMotion(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[reduceMotionKey] = value } } }
+    suspend fun setLibraryLayout(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[layoutKey] = value } } }
+    suspend fun setHideFinished(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[hideFinishedKey] = value } } }
+    suspend fun setSortRecent(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[sortRecentKey] = value } } }
+    suspend fun setContinuousScroll(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[continuousKey] = value } } }
+    suspend fun setReaderOrientation(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[orientationKey] = value } } }
+    /**
+     * Persists one user-desired provider toggle. The stored value is the registry-encoded
+     * desired set, so a pending provider is remembered as intent only: nothing here
+     * routes a search, and [CatalogProviderRegistry.decode] keeps operational
+     * capability derived from the registry rather than from storage.
+     */
+    suspend fun setCatalogProviderEnabled(id: CatalogSourceId, enabled: Boolean) {
+        dataStore.updateData { stored ->
+            val desired = CatalogProviderPreferences.toggle(
+                CatalogProviderRegistry.decode(stored[catalogProvidersKey]).desired,
+                id,
+                enabled,
+            )
+            stored.toMutablePreferences().apply { this[catalogProvidersKey] = CatalogProviderRegistry.encode(desired) }
+        }
+    }
 }
 
 data class ReaderTheme(val background: Long, val foreground: Long)
