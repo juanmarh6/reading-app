@@ -29,3 +29,6 @@ See [docs/reading-engine-decision.md](docs/reading-engine-decision.md) for versi
 - Readium LCP DRM is not enabled because the required licensed `liblcp` is not included.
 - PDF typography controls do not apply; the PDF's embedded page appearance is preserved.
 - PDF search/annotations are not enabled by the PDFium view; EPUB publication search and TOC navigation are supported by Readium.
+- EPUB embedded images do not open in a full-screen zoom viewer: Readium Kotlin Toolkit 2.4.3 does not expose the tapped-image target through the navigator tap callback.
+- Fixed-layout EPUB does not offer zoom or pan because the 2.4 navigator provides no such API; those publications only receive a page theme and a localized note.
+- The OpenDyslexic typeface bundled inside the Readium dependency is not exposed because the dependency distribution does not ship its license text; the reader offers system, serif, and sans-serif families instead.
