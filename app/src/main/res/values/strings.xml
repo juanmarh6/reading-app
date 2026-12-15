@@ -6,7 +6,7 @@
     <string name="nav_discover">Descubrir</string>
     <string name="nav_settings">Ajustes</string>
     <string name="empty_title">Tu biblioteca, a tu manera</string>
-    <string name="empty_description">Añadí libros EPUB o PDF. Tu catálogo permanece en este dispositivo.</string>
+    <string name="empty_description">Añade libros EPUB o PDF. Tu catálogo permanece en este dispositivo.</string>
     <string name="add_books">Añadir libros</string>
     <string name="search_books">Buscar libros</string>
     <string name="all_books">Todos</string>
@@ -70,7 +70,7 @@
     <string name="remove_saved">Quitar de guardados</string>
     <string name="mark_finished">Marcar como terminado</string>
     <string name="mark_unfinished">Marcar como en lectura</string>
-    <string name="settings_description">Personalizá la aplicación y tu experiencia de lectura.</string>
+    <string name="settings_description">Personaliza la aplicación y tu experiencia de lectura.</string>
     <string name="appearance_description">Tema de la aplicación y contraste.</string>
     <string name="reading_description">Tipografía, ritmo y apariencia del lector.</string>
     <string name="accessibility_description">Opciones para facilitar la lectura y navegación.</string>
@@ -94,7 +94,7 @@
     <string name="font_family_system">Sistema</string>
     <string name="font_family_serif">Serif</string>
     <string name="font_family_sans">Sans serif</string>
-    <string name="choose_setting">Elegí una sección</string>
+    <string name="choose_setting">Elige una sección</string>
     <string name="description_label">Descripción</string>
     <string name="publisher_label">Editorial</string>
     <string name="year_label">Año</string>
@@ -102,7 +102,7 @@
     <string name="reading_status">Estado de lectura</string>
     <string name="saved_state">En tu lista</string>
     <string name="not_saved_state">No guardado</string>
-    <string name="add_book_error">No se pudo importar el libro. Revisá que el archivo sea un EPUB o PDF válido.</string>
+    <string name="add_book_error">No se pudo importar el libro. Revisa que el archivo sea un EPUB o PDF válido.</string>
     <string name="metadata_pending">Buscando datos de edición…</string>
     <string name="metadata_unavailable">No hay datos adicionales disponibles.</string>
     <string name="reader_settings_epub_only">Estos ajustes tipográficos se aplican únicamente a EPUB.</string>
@@ -120,7 +120,7 @@
     <string name="section_saved">Tu lista</string>
     <string name="section_recent">Añadidos recientemente</string>
     <string name="section_finished">Terminados</string>
-    <string name="section_discover">Descubrí en tu biblioteca</string>
+    <string name="section_discover">Descubre en tu biblioteca</string>
     <string name="show_more">Ver biblioteca</string>
     <string name="reader_theme_light_label">Tema de lectura claro</string>
     <string name="reader_theme_sepia_label">Tema de lectura sepia</string>
@@ -222,10 +222,10 @@
     <string name="catalog_importing">Descargando…</string>
     <string name="catalog_import_error">No se pudo descargar el libro.</string>
     <string name="catalog_jurisdiction_us">Estados Unidos</string>
-    <string name="catalog_rights_disclosure">El estado de dominio público informado corresponde solo a %1$s. No es una autorización universal: confirmá que descargar este libro es legal en tu ubicación.</string>
+    <string name="catalog_rights_disclosure">El estado de dominio público informado corresponde solo a %1$s. No es una autorización universal: confirma que descargar este libro es legal en tu ubicación.</string>
     <string name="catalog_rights_confirm">Confirmo que adquirir este libro es legal en mi ubicación.</string>
     <string name="providers">Proveedores</string>
-    <string name="providers_description">Elegí qué fuentes de catálogo querés usar. Tu preferencia se guarda aunque la fuente todavía no esté integrada.</string>
+    <string name="providers_description">Elige qué fuentes de catálogo quieres usar. Tu preferencia se guarda aunque la fuente todavía no esté integrada.</string>
     <string name="provider_status_operational">Operativo · disponible en Descubrir</string>
     <string name="provider_status_pending">Pendiente de integración · todavía no realiza búsquedas</string>
     <string name="providers_pending_note">Las fuentes pendientes solo recuerdan tu preferencia: no hacen solicitudes de red hasta que su adaptador esté integrado y revisado. La adquisición de archivos sigue requiriendo evidencia de derechos y tu confirmación.</string>

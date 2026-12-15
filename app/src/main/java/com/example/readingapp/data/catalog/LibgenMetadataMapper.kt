@@ -37,7 +37,7 @@ import java.math.BigInteger
 object LibgenMetadataMapper {
 
     /** Stable source identity for the additional LibGen provider. */
-    val SOURCE_ID: CatalogSourceId = CatalogSourceId("libgen")
+    val SOURCE_ID: CatalogSourceId = CatalogSourceId.LIBGEN
 
     /** User-facing source identity; display only, never parsed. */
     val SOURCE: CatalogSource = CatalogSource(SOURCE_ID, "Library Genesis")
