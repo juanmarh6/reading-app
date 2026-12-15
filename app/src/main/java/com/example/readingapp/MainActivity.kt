@@ -30,6 +30,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.example.readingapp.data.EpubBookParser
+import com.example.readingapp.data.LocalBookImporter
+import com.example.readingapp.data.cleanupFinalCopy
+import com.example.readingapp.data.cleanupImportedBook
 import com.example.readingapp.data.catalog.AcquiredFile
 import com.example.readingapp.data.catalog.CatalogEdition
 import com.example.readingapp.data.catalog.DefaultCatalogRepository
@@ -86,9 +89,14 @@ private fun AppRoot() {
     var destination by rememberSaveable { mutableStateOf(Destination.HOME) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
-            val imported = runCatching { withContext(Dispatchers.IO) { importBook(context, uri) } }
-                .getOrElse { snackbar.showSnackbar(context.getString(R.string.add_book_error)); return@launch }
-            dao.put(imported)
+            val imported = try {
+                importLocalBook(context, dao, uri)
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                snackbar.showSnackbar(context.getString(R.string.add_book_error))
+                return@launch
+            }
             snackbar.showSnackbar(context.getString(R.string.import_started))
             enrichMetadata(imported, service, dao, metadataStates, metadataJobs, scope)
         }
@@ -176,24 +184,25 @@ private fun enrichMetadata(book: Book, service: OpenLibraryMetadata, dao: BookDa
     }
 }
 
-private fun importBook(context: Context, uri: Uri): Book {
-    val name = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-        val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-        if (cursor.moveToFirst() && index >= 0) cursor.getString(index) else null
-    }.orEmpty()
-    val extension = name.substringAfterLast('.', "").lowercase()
-    val mime = context.contentResolver.getType(uri)?.lowercase()
-    val format = when {
-        extension == "pdf" || mime == "application/pdf" -> "pdf"
-        extension == "epub" || mime == "application/epub+zip" || mime == "application/zip" -> "epub"
-        else -> throw IllegalArgumentException(context.getString(R.string.add_book_error))
+private suspend fun importLocalBook(context: Context, dao: BookDao, uri: Uri): Book {
+    val (displayName, mimeType) = withContext(Dispatchers.IO) {
+        val name = context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (cursor.moveToFirst() && index >= 0) cursor.getString(index) else null
+        }.orEmpty()
+        name to context.contentResolver.getType(uri)
     }
-    val file = File(context.filesDir, "${UUID.randomUUID()}.$format")
-    context.contentResolver.openInputStream(uri).use { input -> requireNotNull(input).use { source -> file.outputStream().use(source::copyTo) } }
-    val fallbackTitle = name.substringBeforeLast('.', name)
-    val metadata = if (format == "epub") runCatching { EpubBookParser.metadata(file) }.getOrNull() else null
-    return Book(file.nameWithoutExtension, metadata?.title?.takeIf(String::isNotBlank) ?: fallbackTitle,
-        metadata?.author?.takeIf(String::isNotBlank).orEmpty(), file.absolutePath, format, metadata?.coverPath, isbn = metadata?.isbn)
+    return LocalBookImporter.import(
+        targetDir = context.filesDir,
+        displayName = displayName,
+        mimeType = mimeType,
+        openStream = {
+            requireNotNull(context.contentResolver.openInputStream(uri)) {
+                "Unable to open book input stream"
+            }
+        },
+        persist = dao::put,
+    )
 }
 
 /**
@@ -240,18 +249,4 @@ private fun prepareDownloadedEpub(context: Context, source: File, edition: Catal
         cleanupFinalCopy(file)
         throw e
     }
-}
-
-/** Deletes the permanent EPUB and its extracted cover after a failed import. */
-private fun cleanupImportedBook(book: Book) {
-    File(book.filePath).delete()
-    book.coverPath?.let { File(it).delete() }
-}
-
-/** Deletes a partial final copy plus any cover extracted next to it before the Book was built. */
-private fun cleanupFinalCopy(file: File) {
-    file.delete()
-    file.parentFile?.listFiles()
-        ?.filter { it.name.startsWith("${file.nameWithoutExtension}-cover.") }
-        ?.forEach { it.delete() }
 }
