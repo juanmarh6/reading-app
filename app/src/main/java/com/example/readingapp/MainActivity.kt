@@ -45,6 +45,7 @@ import com.example.readingapp.data.catalog.LibgenDisclaimer
 import com.example.readingapp.ui.catalog.DiscoverScreen
 import com.example.readingapp.R
 import com.example.readingapp.CatalogScreen
+import com.example.readingapp.ui.components.CoverBitmapCache
 import com.example.readingapp.ui.detail.BookDetailScreen
 import com.example.readingapp.ui.detail.MetadataUiState
 import com.example.readingapp.ui.home.HomeScreen
@@ -72,17 +73,16 @@ private fun ReadingApp() {
     val preferences = remember { ReaderPreferences(context) }
     val theme by preferences.appTheme.collectAsState(initial = "system")
     val highContrast by preferences.highContrast.collectAsState(initial = false)
-    AppTheme(theme, highContrast) { AppRoot() }
+    AppTheme(theme, highContrast) { AppRoot(preferences) }
 }
 
 private enum class Destination { HOME, LIBRARY, DISCOVER, SETTINGS }
 
 @Composable
-private fun AppRoot() {
+private fun AppRoot(preferences: ReaderPreferences) {
     val context = LocalContext.current
     val dao = remember { ReadingDatabase.get(context).books() }
     val books by dao.observeAll().collectAsState(initial = emptyList())
-    val preferences = remember { ReaderPreferences(context) }
     val hideFinished by preferences.hideFinished.collectAsState(initial = false)
     val reduceMotion by preferences.reduceMotion.collectAsState(initial = false)
     val providerSelection by preferences.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
@@ -120,6 +120,28 @@ private fun AppRoot() {
             enrichMetadata(imported, service, dao, metadataStates, metadataJobs, scope)
         }
     }
+    fun openReader(book: Book) {
+        scope.launch { dao.markOpened(book.id, System.currentTimeMillis()) }
+        context.startActivity(
+            android.content.Intent(context, com.example.readingapp.ui.reader.BookReaderActivity::class.java)
+                .putExtra(com.example.readingapp.ui.reader.BookReaderActivity.EXTRA_BOOK_ID, book.id),
+        )
+    }
+
+    fun deleteBook(book: Book) {
+        metadataJobs.remove(book.id)?.cancel()
+        metadataStates.remove(book.id)
+        if (selected?.id == book.id) selected = null
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                dao.deleteById(book.id)
+                cleanupImportedBook(book)
+            }
+            CoverBitmapCache.evictLocal(book.coverPath)
+            snackbar.showSnackbar(context.getString(R.string.detail_deleted_snackbar))
+        }
+    }
+
     val current = selected?.let { saved -> books.firstOrNull { it.id == saved.id } ?: saved }
     BackHandler(selected != null || destination != Destination.HOME) {
         when { selected != null -> selected = null; else -> destination = Destination.HOME }
@@ -131,17 +153,19 @@ private fun AppRoot() {
             !current.isbn.isNullOrBlank()
         val detailMetadataState = metadataStates[current.id]
             ?: if (hasSavedMetadata) MetadataUiState.AVAILABLE else MetadataUiState.IDLE
-        BookDetailScreen(current, detailMetadataState,
-            onBack = { selected = null }, onOpen = {
-                scope.launch { dao.markOpened(current.id, System.currentTimeMillis()) }
-                context.startActivity(android.content.Intent(context, com.example.readingapp.ui.reader.BookReaderActivity::class.java)
-                    .putExtra(com.example.readingapp.ui.reader.BookReaderActivity.EXTRA_BOOK_ID, current.id))
-            },
+        BookDetailScreen(
+            book = current,
+            metadataState = detailMetadataState,
+            onBack = { selected = null },
+            onOpen = { openReader(current) },
             onSaved = { scope.launch { dao.setSaved(current.id, it) } },
             onFinished = { scope.launch { dao.updateProgress(current.id, if (it) 1f else 0f) } },
-            onRetryMetadata = { enrichMetadata(current, service, dao, metadataStates, metadataJobs, scope) })
+            onDelete = { deleteBook(current) },
+            onRetryMetadata = { enrichMetadata(current, service, dao, metadataStates, metadataJobs, scope) },
+        )
         return
     }
+    val openPicker = { picker.launch(arrayOf("application/epub+zip", "application/pdf")) }
     Scaffold(snackbarHost = { SnackbarHost(snackbar) }, bottomBar = {
         NavigationBar {
             listOf(Destination.HOME to Icons.Filled.Home, Destination.LIBRARY to null,
@@ -155,18 +179,40 @@ private fun AppRoot() {
             }
         }
     }, floatingActionButton = {
-        FloatingActionButton(onClick = { picker.launch(arrayOf("application/epub+zip", "application/pdf")) }) {
-            Icon(Icons.Filled.Add, stringResource(R.string.add_books))
+        if (destination == Destination.HOME || destination == Destination.LIBRARY) {
+            FloatingActionButton(onClick = openPicker) {
+                Icon(Icons.Filled.Add, stringResource(R.string.add_books))
+            }
         }
     }) { padding ->
         AnimatedContent(destination, transitionSpec = {
             if (reduceMotion) EnterTransition.None togetherWith ExitTransition.None else fadeIn() togetherWith fadeOut()
         }, label = stringResource(R.string.navigation_transition)) { route ->
             when (route) {
-                Destination.HOME -> HomeScreen(books.filterNot { hideFinished && readingStatus(it) == ReadingStatus.FINISHED },
-                    onSelect = { selected = it }, onImport = { picker.launch(arrayOf("application/epub+zip", "application/pdf")) },
-                    onSettings = { destination = Destination.SETTINGS }, reduceMotion = reduceMotion, modifier = Modifier.padding(padding))
-                Destination.LIBRARY -> CatalogScreen(books, { selected = it }, false, Modifier.padding(padding))
+                Destination.HOME -> {
+                    val visibleBooks = remember(books, hideFinished) {
+                        books.filterNot { hideFinished && readingStatus(it) == ReadingStatus.FINISHED }
+                    }
+                    HomeScreen(
+                        books = visibleBooks,
+                        onSelect = { selected = it },
+                        onContinueReading = { openReader(it) },
+                        onImport = openPicker,
+                        onOpenDiscover = { destination = Destination.DISCOVER },
+                        onOpenLibrary = { destination = Destination.LIBRARY },
+                        reduceMotion = reduceMotion,
+                        modifier = Modifier.padding(padding),
+                    )
+                }
+                Destination.LIBRARY -> CatalogScreen(
+                    books = books,
+                    onSelect = { selected = it },
+                    discover = false,
+                    modifier = Modifier.padding(padding),
+                    preferences = preferences,
+                    onImport = openPicker,
+                    onOpenDiscover = { destination = Destination.DISCOVER },
+                )
                 Destination.DISCOVER -> DiscoverScreen(
                     repository = catalogRepository,
                     enabledProviders = providerSelection.desired,
@@ -225,7 +271,11 @@ private fun AppRoot() {
                     },
                     modifier = Modifier.padding(padding),
                 )
-                Destination.SETTINGS -> SettingsScreen(onBack = { destination = Destination.HOME }, modifier = Modifier.padding(padding))
+                Destination.SETTINGS -> SettingsScreen(
+                    onBack = { destination = Destination.HOME },
+                    modifier = Modifier.padding(padding),
+                    preferences = preferences,
+                )
             }
         }
     }
