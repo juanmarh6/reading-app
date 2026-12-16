@@ -1,7 +1,6 @@
 package com.example.readingapp
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -17,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -29,9 +29,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
+import com.example.readingapp.ui.components.CoverBitmapCache
+import com.example.readingapp.ui.components.CoverBucket
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @Composable fun CatalogScreen(books: List<Book>, onSelect: (Book) -> Unit, discover: Boolean, modifier: Modifier = Modifier) {
     var query by rememberSaveable { mutableStateOf("") }
@@ -83,24 +83,42 @@ import kotlinx.coroutines.withContext
     }
 }
 
-@Composable fun Cover(book: Book, modifier: Modifier = Modifier) {
-    val bitmap by produceState<Bitmap?>(null, book.id, book.coverPath) { value = withContext(Dispatchers.IO) {
-        book.coverPath?.let { path ->
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }; BitmapFactory.decodeFile(path, bounds)
-            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
-                var sample = 1; while (bounds.outWidth / (sample * 2) >= 512 && bounds.outHeight / (sample * 2) >= 700) sample *= 2
-                BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.RGB_565 })
-            } else null
+@Composable fun Cover(
+    book: Book,
+    modifier: Modifier = Modifier,
+    bucket: CoverBucket = CoverBucket.CARD,
+) {
+    val path = book.coverPath?.takeIf(String::isNotBlank)
+    val initialBitmap = remember(path, bucket) {
+        path?.let { CoverBitmapCache.getCached(CoverBitmapCache.localKey(it, bucket)) }
+    }
+    val bitmap by produceState<Bitmap?>(initialBitmap, path, bucket) {
+        if (path == null) {
+            value = null
+            return@produceState
         }
-    } }
+        val cached = CoverBitmapCache.getCached(CoverBitmapCache.localKey(path, bucket))
+        if (cached != null) {
+            value = cached
+            return@produceState
+        }
+        value = CoverBitmapCache.loadLocal(path, bucket)
+    }
+    val shape = RoundedCornerShape(8.dp)
     val title = displayTitle(book)
     val author = displayAuthor(book)
-    if (bitmap != null) Image(bitmap!!.asImageBitmap(), stringResource(R.string.book_cover_description, title), modifier, contentScale = ContentScale.Crop)
-    else {
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap!!.asImageBitmap(),
+            contentDescription = stringResource(R.string.book_cover_description, title),
+            modifier = modifier.clip(shape),
+            contentScale = ContentScale.Crop,
+        )
+    } else {
         val backgrounds = listOf(Color(0xFF334550), Color(0xFF59434A), Color(0xFF425344), Color(0xFF544A36))
         val background = backgrounds[kotlin.math.abs((book.title + book.author).hashCode()) % backgrounds.size]
         val coverDescription = stringResource(R.string.book_accessibility_label, title, author)
-        Box(modifier.background(background, RoundedCornerShape(8.dp)).padding(10.dp).semantics { contentDescription = coverDescription }, contentAlignment = Alignment.Center) {
+        Box(modifier.background(background, shape).padding(10.dp).semantics { contentDescription = coverDescription }, contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) { Text(title.take(2).uppercase(), color = Color(0xFFFFD994), fontSize = 20.sp, fontWeight = FontWeight.Medium); Spacer(Modifier.height(8.dp)); Text(title, color = Color.White, maxLines = 4, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center); Spacer(Modifier.height(4.dp)); Text(author, color = Color.White.copy(alpha = .8f), maxLines = 2, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center) }
         }
     }

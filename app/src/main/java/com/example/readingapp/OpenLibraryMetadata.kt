@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -37,23 +39,30 @@ class OpenLibraryMetadata internal constructor(
             val doc = selection.edition ?: selection.candidate ?: return@withContext null
             val searchDoc = selection.candidate
 
-            // Fetch the work record when description is missing (OpenLibrary search docs omit description).
+            // Fetch the work record (for description) and author record in parallel when missing.
             val workKey = doc.optJSONArray("works")?.optJSONObject(0)?.optString("key")?.takeIf { it.startsWith("/works/") }
                 ?: doc.optString("key").takeIf { it.startsWith("/works/") }
                 ?: searchDoc?.optString("key")?.takeIf { it.startsWith("/works/") }
             var description = extractDescription(doc)
-            var workJson: JSONObject? = null
-            if (description == null && workKey != null) {
-                workJson = fetchJson("${baseUrl.trimEnd('/')}$workKey.json")
-                description = workJson?.let(::extractDescription)
-            }
-
             val authorRef = doc.optJSONArray("authors")?.optJSONObject(0)
             val authorKey = authorRef?.optString("key")?.takeIf { it.startsWith("/authors/") }
                 ?: authorRef?.optJSONObject("author")?.optString("key")?.takeIf { it.startsWith("/authors/") }
-            val remoteAuthor = authorRef?.optString("name")?.takeIf(String::isNotBlank)
+            val existingAuthor = authorRef?.optString("name")?.takeIf(String::isNotBlank)
                 ?: searchDoc?.optJSONArray("author_name")?.optString(0)?.takeIf(String::isNotBlank)
-                ?: authorKey?.let { fetchJson("${baseUrl.trimEnd('/')}$it.json")?.optString("name")?.takeIf(String::isNotBlank) }
+
+            val (workJson, fetchedAuthor) = coroutineScope {
+                val workDeferred = if (description == null && workKey != null) {
+                    async { fetchJson("${baseUrl.trimEnd('/')}$workKey.json") }
+                } else null
+                val authorDeferred = if (existingAuthor == null && authorKey != null) {
+                    async { fetchJson("${baseUrl.trimEnd('/')}$authorKey.json")?.optString("name")?.takeIf(String::isNotBlank) }
+                } else null
+                workDeferred?.await() to authorDeferred?.await()
+            }
+            if (description == null) {
+                description = workJson?.let(::extractDescription)
+            }
+            val remoteAuthor = existingAuthor ?: fetchedAuthor
 
             val resolvedIsbn = doc.optJSONArray("isbn_13")?.optString(0)?.takeIf(String::isNotBlank)
                 ?: doc.optJSONArray("isbn_10")?.optString(0)?.takeIf(String::isNotBlank)
@@ -348,6 +357,7 @@ internal class OpenLibraryHttpTransport(
             }
 
             var nextLocation: String? = null
+            var keepAliveReusable = false
             try {
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = connectTimeoutMs
@@ -366,6 +376,7 @@ internal class OpenLibraryHttpTransport(
                     else -> {
                         val type = connection.contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
                         val bytes = readBoundedBytes(connection, maxBytes) ?: return null
+                        keepAliveReusable = true
                         return OpenLibraryHttpPayload(bytes, type)
                     }
                 }
@@ -374,7 +385,9 @@ internal class OpenLibraryHttpTransport(
             } catch (_: IOException) {
                 return null
             } finally {
-                connection.disconnect()
+                if (!keepAliveReusable) {
+                    connection.disconnect()
+                }
             }
 
             current = nextLocation ?: return null

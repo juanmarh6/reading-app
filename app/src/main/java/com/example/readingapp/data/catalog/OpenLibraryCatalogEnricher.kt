@@ -24,13 +24,19 @@ import java.util.Locale
 internal class OpenLibraryCatalogEnricher(
     private val transport: OpenLibraryHttpTransport = OpenLibraryHttpTransport(
         urlPolicy = OpenLibraryUrlPolicy.PRODUCTION,
-        connectTimeoutMs = 4_000,
-        readTimeoutMs = 6_000,
+        connectTimeoutMs = 3_000,
+        readTimeoutMs = 4_500,
     ),
     private val baseUrl: String = "https://openlibrary.org",
     private val coversBaseUrl: String = "https://covers.openlibrary.org",
 ) {
-    private val coverFetchSemaphore = Semaphore(4)
+    private val directCoverSemaphore = Semaphore(6)
+    private val searchFallbackSemaphore = Semaphore(3)
+    private val lookupCacheLock = Any()
+    private val titleCoverIdCache = object : LinkedHashMap<String, Int>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?): Boolean =
+            size > MAX_TITLE_LOOKUP_CACHE
+    }
 
     data class PopularityHint(
         val title: String,
@@ -105,30 +111,73 @@ internal class OpenLibraryCatalogEnricher(
         isbns: List<String>,
         title: String,
         authors: List<String>,
-    ): ByteArray? = coverFetchSemaphore.withPermit {
-        withContext(Dispatchers.IO) {
-            try {
-                if (preMatchedCoverId != null && preMatchedCoverId > 0) {
-                    fetchValidImage("${coversBaseUrl.trimEnd('/')}/b/id/$preMatchedCoverId-M.jpg?default=false")
-                        ?.let { return@withContext it }
+    ): ByteArray? =
+        fetchDirectCoverBytes(preMatchedCoverId, isbns)
+            ?: fetchSearchFallbackCoverBytes(title, authors)
+
+    /**
+     * Fast direct CDN cover lookup by pre-matched OpenLibrary `cover_i` or ISBN.
+     * Uses its own concurrency pool so it never stalls behind slower search lookups.
+     */
+    suspend fun fetchDirectCoverBytes(
+        preMatchedCoverId: Int?,
+        isbns: List<String>,
+    ): ByteArray? {
+        if ((preMatchedCoverId == null || preMatchedCoverId <= 0) && isbns.isEmpty()) return null
+        return directCoverSemaphore.withPermit {
+            withContext(Dispatchers.IO) {
+                try {
+                    if (preMatchedCoverId != null && preMatchedCoverId > 0) {
+                        fetchValidImage("${coversBaseUrl.trimEnd('/')}/b/id/$preMatchedCoverId-M.jpg?default=false")
+                            ?.let { return@withContext it }
+                    }
+                    for (isbn in isbns.take(2)) {
+                        val clean = CatalogSearchNormalization.normalizeIsbn(isbn) ?: continue
+                        fetchValidImage("${coversBaseUrl.trimEnd('/')}/b/isbn/${encode(clean)}-M.jpg?default=false")
+                            ?.let { return@withContext it }
+                    }
+                    null
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Exception) {
+                    null
                 }
-                for (isbn in isbns.take(2)) {
-                    val clean = CatalogSearchNormalization.normalizeIsbn(isbn) ?: continue
-                    fetchValidImage("${coversBaseUrl.trimEnd('/')}/b/isbn/${encode(clean)}-M.jpg?default=false")
-                        ?.let { return@withContext it }
-                }
-                val lookedUpCoverId = lookupCoverIdByTitleAuthor(title, authors)
-                if (lookedUpCoverId != null && lookedUpCoverId > 0) {
-                    fetchValidImage("${coversBaseUrl.trimEnd('/')}/b/id/$lookedUpCoverId-M.jpg?default=false")
-                        ?.let { return@withContext it }
-                }
-                null
-            } catch (c: CancellationException) {
-                throw c
-            } catch (_: Exception) {
-                null
             }
         }
+    }
+
+    /**
+     * Fallback cover resolution via OpenLibrary `/search.json` title/author lookup.
+     * Results (including misses) are LRU-cached to avoid repeated search queries.
+     */
+    suspend fun fetchSearchFallbackCoverBytes(
+        title: String,
+        authors: List<String>,
+    ): ByteArray? {
+        val cacheKey = "${cleanQueryText(title, 100).lowercase(Locale.ROOT)}\u0000${cleanAuthor(authors.firstOrNull().orEmpty()).lowercase(Locale.ROOT)}"
+        val cachedCoverId = synchronized(lookupCacheLock) { titleCoverIdCache[cacheKey] }
+        if (cachedCoverId != null) {
+            if (cachedCoverId <= 0) return null
+            return fetchDirectCoverBytes(cachedCoverId, emptyList())
+        }
+
+        val lookedUpCoverId = searchFallbackSemaphore.withPermit {
+            withContext(Dispatchers.IO) {
+                try {
+                    lookupCoverIdByTitleAuthor(title, authors)
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+
+        synchronized(lookupCacheLock) {
+            titleCoverIdCache[cacheKey] = lookedUpCoverId ?: -1
+        }
+        if (lookedUpCoverId == null || lookedUpCoverId <= 0) return null
+        return fetchDirectCoverBytes(lookedUpCoverId, emptyList())
     }
 
     private suspend fun lookupCoverIdByTitleAuthor(title: String, authors: List<String>): Int? {
@@ -267,6 +316,7 @@ internal class OpenLibraryCatalogEnricher(
         private const val MAX_JSON_BYTES = 512 * 1024
         private const val MAX_COVER_BYTES = 2 * 1024 * 1024
         private const val MIN_VALID_IMAGE_BYTES = 256
+        private const val MAX_TITLE_LOOKUP_CACHE = 200
 
         private val ISO_639_1_TO_OL_LANG = mapOf(
             "es" to "spa",

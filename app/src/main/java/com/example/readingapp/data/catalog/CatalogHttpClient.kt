@@ -88,6 +88,7 @@ class CatalogHttpClient(
                 is CatalogResult.Failure -> connection
                 is CatalogResult.Success -> {
                     val conn = connection.value
+                    var keepAliveReusable = false
                     try {
                         val out = ByteArrayOutputStream(minOf(maxBytes, 16L * 1024).toInt())
                         val buffer = ByteArray(8 * 1024)
@@ -104,11 +105,16 @@ class CatalogHttpClient(
                             }
                         }
                         if (exceeded) CatalogResult.Failure(CatalogError.SizeExceeded(maxBytes))
-                        else CatalogResult.Success(Response(conn.responseCode, conn.contentType, out.toByteArray(), conn.url.toString()))
+                        else {
+                            keepAliveReusable = true
+                            CatalogResult.Success(Response(conn.responseCode, conn.contentType, out.toByteArray(), conn.url.toString()))
+                        }
                     } catch (e: java.io.IOException) {
                         CatalogResult.Failure(CatalogError.Network(e.message ?: "network error", classifyNetworkFailure(e)))
                     } finally {
-                        conn.disconnect()
+                        if (!keepAliveReusable) {
+                            conn.disconnect()
+                        }
                     }
                 }
             }

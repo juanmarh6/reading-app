@@ -2,6 +2,8 @@ package com.example.readingapp.data.catalog
 
 import com.example.readingapp.OpenLibraryHttpTransport
 import com.example.readingapp.OpenLibraryUrlPolicy
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -555,6 +557,77 @@ class LibgenCatalogTest {
             val coverBytes = catalog.fetchCover(coverId!!)
             assertNotNull(coverBytes)
             assertEquals(validJpeg.size, coverBytes!!.size)
+        }
+    }
+
+    @Test
+    fun `coalesces concurrent cover fetches into a single network request and persists to disk cache`() = runBlocking {
+        val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+        val coverHits = AtomicInteger(0)
+        val cacheDir = folder.newFolder("dl-coalesce")
+        withLocalServer({ target ->
+            when {
+                target.startsWith("/index.php") -> HttpReply(
+                    status = 200,
+                    body = """
+                        <html><head><title>Library Genesis</title></head><body>
+                        <table id="tablelibgen">
+                          <tr><th></th><th>ID</th><th>A</th><th>P</th><th>Y</th><th>L</th><th>Pg</th><th>S</th><th>E</th><th>M</th></tr>
+                          <tr>
+                            <td><a href="edition.php?id=99"><img src="/covers/99.jpg"></a></td>
+                            <td><a href="edition.php?id=99">Concurrent Cover Book</a></td>
+                            <td>Author</td><td>Pub</td><td>2024</td><td>Spanish</td><td>120</td>
+                            <td><a href="/file.php?id=999">500 kB</a></td><td>epub</td>
+                            <td><a href="/ads.php?md5=5f4bd0b00db4564bdbc63740d7ab9092">1</a></td>
+                          </tr>
+                        </table></body></html>
+                    """.trimIndent().toByteArray(Charsets.UTF_8),
+                    headers = listOf("Content-Type" to "text/html; charset=utf-8"),
+                )
+                target == "/covers/99.jpg" -> {
+                    coverHits.incrementAndGet()
+                    Thread.sleep(150)
+                    HttpReply(200, fakeJpeg, listOf("Content-Type" to "image/jpeg"))
+                }
+                else -> HttpReply(404, ByteArray(0))
+            }
+        }) { baseUrl ->
+            val catalog = LibgenCatalog(
+                http = localHttpClient(),
+                downloadDir = cacheDir,
+                disclaimerAccepted = { true },
+                mirrorBaseUrls = listOf(baseUrl),
+                debug = silentSink,
+                enricher = null,
+            )
+
+            val query = CatalogSearchQuery(CatalogSearchField.TITLE, "Concurrent", CatalogSearchValue.Text("Concurrent"))
+            val work = (catalog.search(query, null, "req-co1") as CatalogResult.Success).value.works.single()
+            val coverId = work.coverId!!
+
+            val results = coroutineScope {
+                val a = async { catalog.fetchCover(coverId) }
+                val b = async { catalog.fetchCover(coverId) }
+                listOf(a.await(), b.await())
+            }
+            assertNotNull(results[0])
+            assertNotNull(results[1])
+            assertEquals("concurrent callers must share one network fetch", 1, coverHits.get())
+
+            // New catalog instance pointing to the same disk cache directory hits disk with 0 network calls!
+            val coldCatalog = LibgenCatalog(
+                http = localHttpClient(),
+                downloadDir = cacheDir,
+                disclaimerAccepted = { true },
+                mirrorBaseUrls = listOf(baseUrl),
+                debug = silentSink,
+                enricher = null,
+            )
+            coldCatalog.search(query, null, "req-co2")
+            val fromDisk = coldCatalog.fetchCover(coverId)
+            assertNotNull(fromDisk)
+            assertEquals(fakeJpeg.size, fromDisk!!.size)
+            assertEquals("cold start should serve cover from disk cache", 1, coverHits.get())
         }
     }
 

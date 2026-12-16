@@ -1,7 +1,6 @@
 package com.example.readingapp.ui.catalog
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -45,9 +44,9 @@ import androidx.compose.ui.unit.sp
 import com.example.readingapp.Book
 import com.example.readingapp.R
 import com.example.readingapp.data.catalog.*
-import kotlinx.coroutines.Dispatchers
+import com.example.readingapp.ui.components.CoverBitmapCache
+import com.example.readingapp.ui.components.CoverBucket
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private const val DEFAULT_DISCOVER_LANGUAGE = "es"
 
@@ -717,25 +716,26 @@ private fun CatalogCover(
     modifier: Modifier = Modifier,
     compact: Boolean = true,
 ) {
-    val bitmap by produceState<Bitmap?>(null, sourceId, coverId) {
-        value = if (coverId.isNullOrBlank()) null else withContext(Dispatchers.IO) {
-            val bytes = repository.fetchCover(sourceId, coverId) ?: return@withContext null
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
-            val reqW = if (compact) 200 else 512
-            val reqH = if (compact) 300 else 720
-            var sample = 1
-            while (bounds.outWidth / (sample * 2) >= reqW && bounds.outHeight / (sample * 2) >= reqH) sample *= 2
-            BitmapFactory.decodeByteArray(
-                bytes,
-                0,
-                bytes.size,
-                BitmapFactory.Options().apply {
-                    inSampleSize = sample
-                    inPreferredConfig = Bitmap.Config.RGB_565
-                },
-            )
+    val bucket = if (compact) CoverBucket.THUMBNAIL else CoverBucket.DETAIL
+    val initialBitmap = remember(sourceId, coverId, bucket) {
+        if (coverId.isNullOrBlank()) null
+        else CoverBitmapCache.getCached(CoverBitmapCache.catalogKey(sourceId.value, coverId, bucket))
+            ?: if (!compact) CoverBitmapCache.getCached(CoverBitmapCache.catalogKey(sourceId.value, coverId, CoverBucket.THUMBNAIL)) else null
+    }
+    val bitmap by produceState<Bitmap?>(initialBitmap, sourceId, coverId, bucket) {
+        if (coverId.isNullOrBlank()) {
+            value = null
+            return@produceState
+        }
+        val exactKey = CoverBitmapCache.catalogKey(sourceId.value, coverId, bucket)
+        CoverBitmapCache.getCached(exactKey)?.let {
+            value = it
+            return@produceState
+        }
+        val bytes = repository.fetchCover(sourceId, coverId) ?: return@produceState
+        val decoded = CoverBitmapCache.decodeCatalog(sourceId.value, coverId, bytes, bucket)
+        if (decoded != null) {
+            value = decoded
         }
     }
 

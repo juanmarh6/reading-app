@@ -54,6 +54,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.util.UUID
@@ -299,7 +300,9 @@ private suspend fun importDownloadedBook(
     var prepared = withContext(Dispatchers.IO) { prepareDownloadedBook(context, acquired, edition) }
     try {
         if (prepared.coverPath.isNullOrBlank() && !edition.coverId.isNullOrBlank()) {
-            val coverBytes = catalogRepository.fetchCover(edition.sourceId, edition.coverId)
+            val coverBytes = withTimeoutOrNull(1_500L) {
+                catalogRepository.fetchCover(edition.sourceId, edition.coverId)
+            }
             val cachedCover = metadataService.saveCoverBytes(coverBytes, prepared.id)
             if (cachedCover != null) {
                 prepared = prepared.copy(coverPath = cachedCover)
