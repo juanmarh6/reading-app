@@ -35,7 +35,7 @@ class CatalogRetryPolicyTest {
         assertFalse(retrying.shouldRetry(CatalogError.UnresolvedPage("tok")))
         assertFalse(retrying.shouldRetry(CatalogError.NotEligible("rights")))
         assertFalse(retrying.shouldRetry(CatalogError.Io("write failed")))
-        assertFalse(retrying.shouldRetry(CatalogError.Unsupported("search", CatalogSourceId.GUTENDEX)))
+        assertFalse(retrying.shouldRetry(CatalogError.Unsupported("search", CatalogSourceId.LIBGEN)))
     }
 
     @Test fun cancellationIsNeverRetryable() {
@@ -51,13 +51,12 @@ class CatalogRetryPolicyTest {
         assertThrows(IllegalArgumentException::class.java) { CatalogRetryPolicy(backoffMs = -1) }
     }
 
-    @Test fun productionNetworkConfigKeepsDefaultsAndStrictPolicy() {
-        val config = GutendexCatalog.networkConfig()
-        assertEquals(10_000, config.connectTimeoutMs)
-        assertEquals(20_000, config.readTimeoutMs)
-        assertEquals(2, config.retryPolicy.maxAttempts)
-        assertTrue(config.retryPolicy.backoffMs > 0)
-        assertNull(config.urlPolicy.reject("https://gutendex.com/books?search=dracula"))
-        assertNull(config.urlPolicy.reject("https://www.gutenberg.org/ebooks/345.epub3.images"))
+    @Test fun libgenProductionNetworkConfigKeepsStrictPolicy() {
+        val config = LibgenCatalog.networkConfig()
+        assertEquals(8_000, config.connectTimeoutMs)
+        assertEquals(25_000, config.readTimeoutMs)
+        assertEquals(1, config.retryPolicy.maxAttempts)
+        assertNull(config.urlPolicy.reject("https://libgen.vg/index.php?req=dracula"))
+        assertNull(config.urlPolicy.reject("https://cdn5.booksdl.lc/get.php?md5=abc&key=123"))
     }
 }

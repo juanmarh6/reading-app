@@ -49,4 +49,18 @@ class UrlPolicyTest {
         val anyPort = UrlPolicy(allowedSchemes = setOf("https"), allowedHosts = setOf("gutendex.com"), allowedPorts = null)
         assertNull(anyPort.reject("https://gutendex.com:8443/books"))
     }
+
+    @Test fun allowedHostSuffixesMatchStrictSubdomainsOnly() {
+        val cdnPolicy = UrlPolicy(
+            allowedSchemes = setOf("https"),
+            allowedHosts = setOf("libgen.vg"),
+            allowedHostSuffixes = setOf(".booksdl.lc"),
+            allowedPorts = setOf(443),
+        )
+        assertNull(cdnPolicy.reject("https://libgen.vg/index.php"))
+        assertNull(cdnPolicy.reject("https://cdn5.booksdl.lc/get.php?md5=abc&key=123"))
+        assertNotNull(cdnPolicy.reject("https://evilbooksdl.lc/get.php"))
+        assertNotNull(cdnPolicy.reject("https://booksdl.lc.evil.com/get.php"))
+        assertNotNull(cdnPolicy.reject("http://cdn5.booksdl.lc/get.php"))
+    }
 }

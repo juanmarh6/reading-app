@@ -363,7 +363,44 @@ class OpenLibraryMetadataTest {
     ): OpenLibraryMetadata = OpenLibraryMetadata(
         context = null,
         transport = loopbackTransport(port, maxRedirects),
+        baseUrl = "http://127.0.0.1:$port",
+        coversBaseUrl = "http://127.0.0.1:$port",
     )
+
+    @Test
+    fun enrichResolvesMultipleSameBookEditionsAndFetchesWorkDescription() {
+        val searchEmptyAuthor = """{"docs":[]}""".toByteArray(Charsets.UTF_8)
+        val searchTwoEditions = """
+            {"docs":[
+              {"key":"/works/OL1W","title":"Don Quijote","author_name":["Miguel de Cervantes"],"first_publish_year":1605},
+              {"key":"/works/OL2W","title":"Don Quijote","author_name":["Miguel de Cervantes"],"cover_i":999,"first_publish_year":1605,"publisher":["Cátedra"],"isbn":["9788437604947"]}
+            ]}
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val workJson = """
+            {"title":"Don Quijote","description":{"type":"/type/text","value":"Novela clásica de Cervantes."}}
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        withConnections(3) { _, _, _, headers, respond ->
+            val requestLine = headers.firstOrNull().orEmpty()
+            when {
+                requestLine.contains("author=") -> respond(200, searchEmptyAuthor, listOf("Content-Type" to "application/json"))
+                requestLine.contains("/search.json") -> respond(200, searchTwoEditions, listOf("Content-Type" to "application/json"))
+                requestLine.contains("/works/OL2W.json") -> respond(200, workJson, listOf("Content-Type" to "application/json"))
+                else -> respond(404, ByteArray(0), emptyList())
+            }
+        }.use { server ->
+            val metadata = loopbackMetadata(server.port)
+            val book = Book("b1", "Don Quijote", "de , Miguel ; Saavedra, Cervantes", "/tmp/dq.epub", "epub")
+            val enriched = runBlocking { metadata.enrich(book) }
+            assertNotNull(enriched)
+            assertEquals("Miguel de Cervantes", enriched?.author)
+            assertEquals("Cátedra", enriched?.publisher)
+            assertEquals("1605", enriched?.year)
+            assertEquals("9788437604947", enriched?.isbn)
+            assertEquals("Novela clásica de Cervantes.", enriched?.description)
+            assertEquals("http://127.0.0.1:${server.port}/b/id/999-L.jpg", enriched?.coverUrl)
+        }
+    }
 
     private fun withConnections(
         count: Int,

@@ -22,6 +22,7 @@ interface CatalogRepository {
     suspend fun search(sourceId: CatalogSourceId, query: CatalogSearchQuery, page: CatalogPage? = null, requestId: String): CatalogResult<CatalogPageResult>
     suspend fun resolveWork(sourceId: CatalogSourceId, workId: String, requestId: String): CatalogResult<CatalogWorkDetail>
     suspend fun acquire(sourceId: CatalogSourceId, location: CatalogLocation, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile>
+    suspend fun fetchCover(sourceId: CatalogSourceId, coverId: String): ByteArray? = null
 }
 
 /** Provider-specific implementation seam. One adapter per source. */
@@ -32,6 +33,7 @@ interface CatalogAdapter {
     suspend fun search(query: CatalogSearchQuery, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult>
     suspend fun resolveWork(workId: String, requestId: String): CatalogResult<CatalogWorkDetail>
     suspend fun acquire(location: CatalogLocation, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile>
+    suspend fun fetchCover(coverId: String): ByteArray? = null
 }
 
 /** Routes operations to the adapter owning each source and guards unsupported operations. */
@@ -121,6 +123,9 @@ class DefaultCatalogRepository(
         if (!adapter.capabilities.acquire) return CatalogResult.Failure(CatalogError.Unsupported("acquire", sourceId))
         return adapter.acquire(location, onProgress)
     }
+
+    override suspend fun fetchCover(sourceId: CatalogSourceId, coverId: String): ByteArray? =
+        byId[sourceId]?.fetchCover(coverId)
 }
 
 /** Defaults for the shared transport; also used by adapters to bound their own reads. */

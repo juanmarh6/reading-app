@@ -325,7 +325,7 @@ class LibgenMetadataMapperTest {
     fun everyStructuredQueryRepresentationIsUnverifiedNeverAll() {
         val fields = CatalogSearchField.values().toList()
 
-        assertEquals(6, fields.size)
+        assertEquals(7, fields.size)
         assertTrue(LibgenMetadataMapper.SEARCH_FIELDS.supportedFields.isEmpty())
         fields.forEach { field ->
             assertFalse("$field must be reported unsupported, never rewritten", LibgenMetadataMapper.SEARCH_FIELDS.supports(field))

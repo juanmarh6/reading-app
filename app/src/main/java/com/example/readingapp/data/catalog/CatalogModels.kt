@@ -25,9 +25,6 @@ import java.io.File
 /** Stable identifier for an external catalog source. */
 data class CatalogSourceId(val value: String) {
     companion object {
-        val GUTENDEX = CatalogSourceId("gutendex")
-
-        /** Declared catalog source whose runtime adapter/repository routing is not integrated yet. */
         val LIBGEN = CatalogSourceId("libgen")
     }
 }
@@ -38,6 +35,8 @@ data class CatalogSource(val id: CatalogSourceId, val displayName: String)
 /** Media types the app understands well enough to acquire and import. */
 object CatalogFormats {
     const val EPUB = "application/epub+zip"
+    const val PDF = "application/pdf"
+    val SUPPORTED_APP_FORMATS: Set<String> = setOf(EPUB, PDF)
 }
 
 /**
@@ -116,6 +115,11 @@ data class CatalogWork(
     val id: String,
     val title: String,
     val authors: List<CatalogAuthor>,
+    val formatLabel: String? = null,
+    val year: String? = null,
+    val language: String? = null,
+    val sizeLabel: String? = null,
+    val coverId: String? = null,
 ) {
     /**
      * Stable identity key for dedup and list row keys: `(sourceId, id)`. Title
@@ -153,7 +157,7 @@ data class CatalogEdition(
     val rightsJurisdiction: String? = null,
 ) {
     /** The work-level view of this edition. */
-    fun toWork(): CatalogWork = CatalogWork(sourceId, workId, title, authors)
+    fun toWork(): CatalogWork = CatalogWork(sourceId, workId, title, authors, coverId = coverId)
 
     /** Files the app is allowed and able to import (public-domain EPUBs only). */
     fun importableFiles(): List<CatalogFile> =
@@ -162,6 +166,19 @@ data class CatalogEdition(
 
     /** Opaque locations the app may acquire (public-domain EPUBs only). */
     fun importableLocations(): List<CatalogLocation> = importableFiles().flatMap { it.locations }
+
+    /**
+     * Files the app can acquire and import, supporting both EPUB and PDF.
+     * Public-domain editions are eligible directly; editions without verified
+     * public-domain status require explicit [userOwnershipAttested] confirmation.
+     */
+    fun acquirableFiles(userOwnershipAttested: Boolean = false): List<CatalogFile> =
+        if (copyright != CopyrightStatus.PUBLIC_DOMAIN && !userOwnershipAttested) emptyList()
+        else files.filter { it.mediaType in CatalogFormats.SUPPORTED_APP_FORMATS && it.locations.isNotEmpty() }
+
+    /** Opaque locations eligible for acquisition under [acquirableFiles]. */
+    fun acquirableLocations(userOwnershipAttested: Boolean = false): List<CatalogLocation> =
+        acquirableFiles(userOwnershipAttested).flatMap { it.locations }
 
     /** True when public-domain evidence is limited to a specific jurisdiction rather than worldwide. */
     val rightsAreJurisdictionLimited: Boolean

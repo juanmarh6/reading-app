@@ -13,6 +13,7 @@ data class CatalogProviderDescriptor(
     val displayName: String,
     val availability: ProviderAvailability,
     val selectedByDefault: Boolean,
+    val requiresDisclaimer: Boolean = false,
 )
 
 /**
@@ -27,16 +28,11 @@ object CatalogProviderRegistry {
 
     val providers: List<CatalogProviderDescriptor> = listOf(
         CatalogProviderDescriptor(
-            id = CatalogSourceId.GUTENDEX,
-            displayName = "Gutendex",
-            availability = ProviderAvailability.OPERATIONAL,
-            selectedByDefault = true,
-        ),
-        CatalogProviderDescriptor(
             id = CatalogSourceId.LIBGEN,
             displayName = "LibGen",
-            availability = ProviderAvailability.PENDING_INTEGRATION,
+            availability = ProviderAvailability.OPERATIONAL,
             selectedByDefault = false,
+            requiresDisclaimer = true,
         ),
     )
 

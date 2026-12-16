@@ -37,6 +37,7 @@ import kotlinx.coroutines.launch
 data class CatalogSearchUiState(
     val submittedQuery: String = "",
     val selectedField: CatalogSearchField = CatalogSearchField.ALL,
+    val selectedLanguage: String? = null,
     val supportedFields: Set<CatalogSearchField> = emptySet(),
     val activeQuery: CatalogSearchQuery? = null,
     /** Typed error for the last rejected input; submission never happened. */
@@ -74,11 +75,17 @@ class CatalogSearchStateHolder(
     private val scope: CoroutineScope,
     private val sourceId: CatalogSourceId,
     private val debug: CatalogDebug.Sink = CatalogDebug.AndroidLogSink,
+    initialLanguage: String? = null,
 ) {
     private val supportedFields: Set<CatalogSearchField> =
         repository.capabilities(sourceId)?.searchFields?.supportedFields ?: emptySet()
 
-    private val _state = MutableStateFlow(CatalogSearchUiState(supportedFields = supportedFields))
+    private val _state = MutableStateFlow(
+        CatalogSearchUiState(
+            supportedFields = supportedFields,
+            selectedLanguage = initialLanguage?.let(CatalogSearchNormalization::normalizeLanguage),
+        ),
+    )
     val state: StateFlow<CatalogSearchUiState> = _state.asStateFlow()
 
     private var activeJob: Job? = null
@@ -94,7 +101,7 @@ class CatalogSearchStateHolder(
         val display = rawQuery.trim()
         val field = _state.value.selectedField
         if (display.isBlank() && field.isTextLike()) { clear(); return }
-        when (val validation = CatalogSearchNormalization.normalize(field, display)) {
+        when (val validation = CatalogSearchNormalization.normalize(field, display, _state.value.selectedLanguage)) {
             is CatalogSearchValidation.Invalid -> rejectInvalid(validation.error)
             is CatalogSearchValidation.Valid -> {
                 val query = validation.query
@@ -142,6 +149,30 @@ class CatalogSearchStateHolder(
         }
     }
 
+    /** Switches to [field] and immediately submits [rawQuery]. */
+    fun submitInField(field: CatalogSearchField, rawQuery: String) {
+        selectField(field)
+        submit(rawQuery)
+    }
+
+    /**
+     * Updates the active language filter (`null` for all languages, or an ISO 639-1
+     * code such as `"es"`). If a search is currently active, re-runs it immediately
+     * with the new language filter.
+     */
+    fun selectLanguage(languageCode: String?) {
+        val normalized = languageCode?.let(CatalogSearchNormalization::normalizeLanguage)
+        val current = _state.value
+        if (current.selectedLanguage == normalized) return
+        val active = current.activeQuery
+        if (active != null && supportedFields.contains(active.field)) {
+            _state.update { it.copy(selectedLanguage = normalized) }
+            startSearch(active.copy(languageFilter = normalized))
+        } else {
+            _state.update { it.copy(selectedLanguage = normalized) }
+        }
+    }
+
     /**
      * Retries the failed operation: a page-continuation failure re-requests the
      * retained continuation (never page one), while an ordinary initial-search
@@ -165,6 +196,7 @@ class CatalogSearchStateHolder(
         _state.update {
             CatalogSearchUiState(
                 selectedField = it.selectedField,
+                selectedLanguage = it.selectedLanguage,
                 supportedFields = supportedFields,
                 // Clearing the text does not make an unhonored criterion supported.
                 unsupportedField = it.selectedField.takeIf { field -> field !in supportedFields },
@@ -380,6 +412,7 @@ class CatalogSearchStateHolder(
 /** True for the free-text criteria ([CatalogSearchField.ALL], TITLE, AUTHOR). */
 private fun CatalogSearchField.isTextLike(): Boolean = when (this) {
     CatalogSearchField.ALL,
+    CatalogSearchField.GENRE,
     CatalogSearchField.TITLE,
     CatalogSearchField.AUTHOR -> true
     CatalogSearchField.ISBN,

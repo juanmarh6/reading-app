@@ -10,6 +10,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.readingapp.data.catalog.CatalogProviderPreferences
 import com.example.readingapp.data.catalog.CatalogProviderRegistry
 import com.example.readingapp.data.catalog.CatalogSourceId
+import com.example.readingapp.data.catalog.LibgenDisclaimer
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -33,7 +34,7 @@ data class ReaderBookmark(val bookId: String, val locatorJson: String, val title
     @Query("DELETE FROM reader_bookmarks WHERE bookId = :bookId AND locatorJson = :locatorJson") suspend fun removeBookmark(bookId: String, locatorJson: String)
     @Query("UPDATE books SET saved = :saved WHERE id = :id") suspend fun setSaved(id: String, saved: Boolean)
     @Query("UPDATE books SET lastOpenedAt = :time WHERE id = :id") suspend fun markOpened(id: String, time: Long)
-     @Query("UPDATE books SET title = CASE WHEN title = '' OR title = 'Untitled book' THEN :title ELSE title END, author = CASE WHEN author = '' OR author = 'Unknown author' THEN :author ELSE author END, isbn = COALESCE(isbn, :isbn), publisher = COALESCE(publisher, :publisher), description = COALESCE(description, :description), year = COALESCE(year, :year), coverPath = COALESCE(coverPath, :coverPath) WHERE id = :id") suspend fun enrich(id: String, title: String, author: String, isbn: String?, publisher: String?, description: String?, year: String?, coverPath: String?)
+    @Query("UPDATE books SET title = CASE WHEN title = '' OR title = 'Untitled book' THEN :title ELSE title END, author = CASE WHEN author = '' OR author = 'Unknown author' THEN :author ELSE author END, isbn = COALESCE(NULLIF(isbn, ''), :isbn), publisher = COALESCE(NULLIF(publisher, ''), :publisher), description = COALESCE(NULLIF(description, ''), :description), year = COALESCE(NULLIF(year, ''), :year), coverPath = COALESCE(NULLIF(coverPath, ''), :coverPath) WHERE id = :id") suspend fun enrich(id: String, title: String, author: String, isbn: String?, publisher: String?, description: String?, year: String?, coverPath: String?)
 }
 
 @Database(entities = [Book::class, ReaderBookmark::class], version = 6, exportSchema = false)
@@ -130,6 +131,8 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     private val continuousKey = booleanPreferencesKey("continuous_scroll")
     private val orientationKey = stringPreferencesKey("reader_orientation")
     private val catalogProvidersKey = stringPreferencesKey("catalog_providers")
+    private val libgenDisclaimerVersionKey = intPreferencesKey("libgen_disclaimer_version")
+    private val libgenDisclaimerAcceptedAtKey = longPreferencesKey("libgen_disclaimer_accepted_at")
     val appTheme = dataStore.data.map { it[appThemeKey] ?: "system" }
     val highContrast = dataStore.data.map { it[highContrastKey] ?: false }
     val reduceMotion = dataStore.data.map { it[reduceMotionKey] ?: false }
@@ -139,6 +142,11 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     val continuousScroll = dataStore.data.map { it[continuousKey] ?: true }
     val readerOrientation = dataStore.data.map { it[orientationKey] ?: "auto" }
     val catalogProviders = dataStore.data.map { CatalogProviderRegistry.decode(it[catalogProvidersKey]) }
+    val libgenDisclaimer: Flow<LibgenDisclaimer.Acceptance> = dataStore.data.map { prefs ->
+        val version = prefs[libgenDisclaimerVersionKey] ?: 0
+        val timestamp = prefs[libgenDisclaimerAcceptedAtKey]
+        if (version > 0) LibgenDisclaimer.Acceptance(version, timestamp) else LibgenDisclaimer.NOT_ACCEPTED
+    }
     val fontSize = dataStore.data.map { it[size] ?: 18f }
     val readerTheme = dataStore.data.map { ReaderPalette.fromName(it[theme]) }
     val fontFamily = dataStore.data.map { it[family] ?: "system" }
@@ -175,6 +183,26 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
                 enabled,
             )
             stored.toMutablePreferences().apply { this[catalogProvidersKey] = CatalogProviderRegistry.encode(desired) }
+        }
+    }
+
+    /** Records explicit user acceptance of the current LibGen responsibility disclaimer. */
+    suspend fun acceptLibgenDisclaimer(timestampMs: Long = System.currentTimeMillis()) {
+        dataStore.updateData { stored ->
+            stored.toMutablePreferences().apply {
+                this[libgenDisclaimerVersionKey] = LibgenDisclaimer.CURRENT_VERSION
+                this[libgenDisclaimerAcceptedAtKey] = timestampMs
+            }
+        }
+    }
+
+    /** Revokes a prior LibGen disclaimer acceptance and clears its timestamp. */
+    suspend fun revokeLibgenDisclaimer() {
+        dataStore.updateData { stored ->
+            stored.toMutablePreferences().apply {
+                remove(libgenDisclaimerVersionKey)
+                remove(libgenDisclaimerAcceptedAtKey)
+            }
         }
     }
 }

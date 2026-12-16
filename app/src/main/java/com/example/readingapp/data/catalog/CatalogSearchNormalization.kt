@@ -31,27 +31,41 @@ object CatalogSearchNormalization {
      * Normalizes [input] for [field] into a validated [CatalogSearchQuery], or a
      * typed [CatalogSearchValidation.Invalid] when the input is malformed.
      */
-    fun normalize(field: CatalogSearchField, input: String): CatalogSearchValidation = when (field) {
-        CatalogSearchField.ALL,
-        CatalogSearchField.TITLE,
-        CatalogSearchField.AUTHOR -> CatalogSearchValidation.Valid(
-            CatalogSearchQuery(field, input, CatalogSearchValue.Text(normalizeText(input))),
-        )
-        CatalogSearchField.ISBN -> normalizeIsbn(input)?.let { canonical ->
-            CatalogSearchValidation.Valid(CatalogSearchQuery(field, input, CatalogSearchValue.Isbn(canonical)))
-        } ?: CatalogSearchValidation.Invalid(
-            CatalogSearchFieldError.InvalidIsbn(field, input, "malformed ISBN"),
-        )
-        CatalogSearchField.LANGUAGE -> normalizeLanguage(input)?.let { code ->
-            CatalogSearchValidation.Valid(CatalogSearchQuery(field, input, CatalogSearchValue.Language(code)))
-        } ?: CatalogSearchValidation.Invalid(
-            CatalogSearchFieldError.InvalidLanguage(field, input, "invalid language tag"),
-        )
-        CatalogSearchField.YEAR -> normalizeYear(input)?.let { year ->
-            CatalogSearchValidation.Valid(CatalogSearchQuery(field, input, CatalogSearchValue.Year(year)))
-        } ?: CatalogSearchValidation.Invalid(
-            CatalogSearchFieldError.InvalidYear(field, input, "invalid publication year"),
-        )
+    fun normalize(
+        field: CatalogSearchField,
+        input: String,
+        languageFilter: String? = null,
+    ): CatalogSearchValidation {
+        val normalizedLang = languageFilter?.takeIf(String::isNotBlank)?.let(::normalizeLanguage)
+        return when (field) {
+            CatalogSearchField.ALL,
+            CatalogSearchField.GENRE,
+            CatalogSearchField.TITLE,
+            CatalogSearchField.AUTHOR -> CatalogSearchValidation.Valid(
+                CatalogSearchQuery(field, input, CatalogSearchValue.Text(normalizeText(input)), normalizedLang),
+            )
+            CatalogSearchField.ISBN -> normalizeIsbn(input)?.let { canonical ->
+                CatalogSearchValidation.Valid(
+                    CatalogSearchQuery(field, input, CatalogSearchValue.Isbn(canonical), normalizedLang),
+                )
+            } ?: CatalogSearchValidation.Invalid(
+                CatalogSearchFieldError.InvalidIsbn(field, input, "malformed ISBN"),
+            )
+            CatalogSearchField.LANGUAGE -> normalizeLanguage(input)?.let { code ->
+                CatalogSearchValidation.Valid(
+                    CatalogSearchQuery(field, input, CatalogSearchValue.Language(code), normalizedLang),
+                )
+            } ?: CatalogSearchValidation.Invalid(
+                CatalogSearchFieldError.InvalidLanguage(field, input, "invalid language tag"),
+            )
+            CatalogSearchField.YEAR -> normalizeYear(input)?.let { year ->
+                CatalogSearchValidation.Valid(
+                    CatalogSearchQuery(field, input, CatalogSearchValue.Year(year), normalizedLang),
+                )
+            } ?: CatalogSearchValidation.Invalid(
+                CatalogSearchFieldError.InvalidYear(field, input, "invalid publication year"),
+            )
+        }
     }
 
     /**

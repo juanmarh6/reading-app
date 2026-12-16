@@ -17,7 +17,7 @@ package com.example.readingapp.data.catalog
  * and [LANGUAGE] this iteration; the remaining fields exist in the domain so
  * providers that do support them can be expressed without changing this type.
  */
-enum class CatalogSearchField { ALL, TITLE, AUTHOR, ISBN, LANGUAGE, YEAR }
+enum class CatalogSearchField { ALL, GENRE, TITLE, AUTHOR, ISBN, LANGUAGE, YEAR }
 
 /**
  * An immutable, validated search criterion for exactly one [field]. [original]
@@ -35,10 +35,12 @@ data class CatalogSearchQuery(
     val field: CatalogSearchField,
     val original: String,
     val value: CatalogSearchValue,
+    val languageFilter: String? = null,
 ) {
     init {
         val expected = when (field) {
             CatalogSearchField.ALL,
+            CatalogSearchField.GENRE,
             CatalogSearchField.TITLE,
             CatalogSearchField.AUTHOR -> CatalogSearchValue.Text(
                 CatalogSearchNormalization.normalizeText(original),
@@ -58,6 +60,11 @@ data class CatalogSearchQuery(
         }
         require(value == expected) {
             "value $value does not match the normalized form of original '$original' for field $field"
+        }
+        if (languageFilter != null) {
+            require(CatalogSearchNormalization.normalizeLanguage(languageFilter) == languageFilter) {
+                "languageFilter must be a canonical ISO 639-1 code: $languageFilter"
+            }
         }
     }
 }

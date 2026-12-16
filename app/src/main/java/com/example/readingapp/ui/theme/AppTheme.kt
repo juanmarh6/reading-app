@@ -9,8 +9,20 @@ import androidx.compose.ui.graphics.Color
 
 private val Ink = Color(0xFF101318)
 private val SurfaceInk = Color(0xFF1A1F26)
+private val SurfaceVariantInk = Color(0xFF232A34)
 private val Ivory = Color(0xFFF1EBDD)
+private val MutedIvory = Color(0xFFC4BDB0)
 private val Gold = Color(0xFFE6B96A)
+private val GoldContainerDark = Color(0xFF3E3016)
+private val OutlineDark = Color(0xFF424A56)
+
+private val WarmPaper = Color(0xFFFFFBF4)
+private val WarmSurfaceVariant = Color(0xFFF2EADF)
+private val Espresso = Color(0xFF1C1B18)
+private val MutedEspresso = Color(0xFF534E45)
+private val WarmAmber = Color(0xFF684500)
+private val WarmAmberContainer = Color(0xFFF5DFB8)
+private val OutlineLight = Color(0xFFC8BEB0)
 
 @Composable
 fun AppTheme(theme: String, highContrast: Boolean, content: @Composable () -> Unit) {
@@ -20,19 +32,70 @@ fun AppTheme(theme: String, highContrast: Boolean, content: @Composable () -> Un
         highContrast && dark -> Color.Black
         else -> Ink
     }
+    val surface = when {
+        theme == "amoled" -> Color(0xFF0A0C0F)
+        highContrast && dark -> Color(0xFF0E1116)
+        else -> SurfaceInk
+    }
+    val surfaceVariant = when {
+        theme == "amoled" -> Color(0xFF151920)
+        else -> SurfaceVariantInk
+    }
     val foreground = if (highContrast) Color.White else Ivory
-    MaterialTheme(
-        colorScheme = if (dark) darkColorScheme(
-            background = background,
-            surface = if (theme == "amoled") Color(0xFF080808) else SurfaceInk,
+    val mutedForeground = if (highContrast) Color(0xFFE5E1D8) else MutedIvory
+
+    val colorScheme = if (dark) {
+        darkColorScheme(
             primary = Gold,
+            onPrimary = Ink,
+            primaryContainer = GoldContainerDark,
+            onPrimaryContainer = Ivory,
+            secondary = Gold,
+            onSecondary = Ink,
+            secondaryContainer = GoldContainerDark,
+            onSecondaryContainer = Ivory,
+            background = background,
             onBackground = foreground,
+            surface = surface,
             onSurface = foreground,
-            onPrimary = Ink
-        ) else lightColorScheme(
-            primary = Color(0xFF684500), background = Color(0xFFFFFBF4), surface = Color.White,
-            onBackground = Color(0xFF1C1B18), onSurface = Color(0xFF1C1B18)
-        ),
-        content = content
+            surfaceVariant = surfaceVariant,
+            onSurfaceVariant = mutedForeground,
+            outline = OutlineDark,
+            outlineVariant = Color(0xFF2E3540),
+            surfaceContainerLowest = background,
+            surfaceContainerLow = surface,
+            surfaceContainer = surface,
+            surfaceContainerHigh = surfaceVariant,
+            surfaceContainerHighest = Color(0xFF2D3542),
+        )
+    } else {
+        lightColorScheme(
+            primary = WarmAmber,
+            onPrimary = Color.White,
+            primaryContainer = WarmAmberContainer,
+            onPrimaryContainer = Espresso,
+            secondary = WarmAmber,
+            onSecondary = Color.White,
+            secondaryContainer = WarmAmberContainer,
+            onSecondaryContainer = Espresso,
+            background = WarmPaper,
+            onBackground = if (highContrast) Color.Black else Espresso,
+            surface = Color.White,
+            onSurface = if (highContrast) Color.Black else Espresso,
+            surfaceVariant = WarmSurfaceVariant,
+            onSurfaceVariant = if (highContrast) Espresso else MutedEspresso,
+            outline = OutlineLight,
+            outlineVariant = Color(0xFFE2D8C8),
+            surfaceContainerLowest = Color.White,
+            surfaceContainerLow = WarmPaper,
+            surfaceContainer = WarmSurfaceVariant,
+            surfaceContainerHigh = Color(0xFFECE2D4),
+            surfaceContainerHighest = Color(0xFFE4D8C7),
+        )
+    }
+
+    MaterialTheme(
+        colorScheme = colorScheme,
+        content = content,
     )
 }

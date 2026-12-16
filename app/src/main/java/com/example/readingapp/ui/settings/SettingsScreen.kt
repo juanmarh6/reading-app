@@ -22,7 +22,10 @@ import androidx.compose.ui.unit.sp
 import com.example.readingapp.*
 import com.example.readingapp.R
 import com.example.readingapp.data.catalog.CatalogProviderRegistry
+import com.example.readingapp.data.catalog.CatalogSourceId
+import com.example.readingapp.data.catalog.LibgenDisclaimer
 import com.example.readingapp.data.catalog.ProviderAvailability
+import com.example.readingapp.ui.catalog.LibgenDisclaimerDialog
 import kotlinx.coroutines.launch
 
 @Composable
@@ -46,6 +49,8 @@ fun SettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     val continuous by prefs.continuousScroll.collectAsState(initial = true)
     val orientation by prefs.readerOrientation.collectAsState(initial = "auto")
     val providers by prefs.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
+    val libgenDisclaimer by prefs.libgenDisclaimer.collectAsState(initial = LibgenDisclaimer.NOT_ACCEPTED)
+    var showLibgenDisclaimer by remember { mutableStateOf(false) }
     var section by rememberSaveable { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     BackHandler(section != null) { section = null }
@@ -77,19 +82,49 @@ fun SettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 SettingSwitch(stringResource(R.string.default_sort), "", sortRecent) { scope.launch { prefs.setSortRecent(it) } }
             }
             "providers" -> {
+                if (showLibgenDisclaimer) {
+                    LibgenDisclaimerDialog(
+                        onConfirm = {
+                            showLibgenDisclaimer = false
+                            scope.launch {
+                                prefs.acceptLibgenDisclaimer()
+                                prefs.setCatalogProviderEnabled(CatalogSourceId.LIBGEN, true)
+                            }
+                        },
+                        onDismiss = { showLibgenDisclaimer = false },
+                    )
+                }
                 SettingHeading(R.string.providers)
                 Text(stringResource(R.string.providers_description), modifier = Modifier.padding(top = 8.dp, bottom = 8.dp))
                 CatalogProviderRegistry.providers.forEach { provider ->
+                    val disclaimerSatisfied = !provider.requiresDisclaimer || libgenDisclaimer.isAccepted
+                    val isChecked = provider.id in providers.desired && disclaimerSatisfied
+                    val statusRes = when {
+                        provider.requiresDisclaimer && libgenDisclaimer.isAccepted -> R.string.provider_status_disclaimer_accepted
+                        provider.requiresDisclaimer -> R.string.provider_status_disclaimer_required
+                        provider.availability == ProviderAvailability.OPERATIONAL -> R.string.provider_status_operational
+                        else -> R.string.provider_status_pending
+                    }
                     SettingSwitch(
                         title = provider.displayName,
-                        summary = stringResource(
-                            when (provider.availability) {
-                                ProviderAvailability.OPERATIONAL -> R.string.provider_status_operational
-                                ProviderAvailability.PENDING_INTEGRATION -> R.string.provider_status_pending
-                            },
-                        ),
-                        checked = provider.id in providers.desired,
-                    ) { enabled -> scope.launch { prefs.setCatalogProviderEnabled(provider.id, enabled) } }
+                        summary = stringResource(statusRes),
+                        checked = isChecked,
+                    ) { enabled ->
+                        when {
+                            provider.requiresDisclaimer && enabled && !libgenDisclaimer.isAccepted -> {
+                                showLibgenDisclaimer = true
+                            }
+                            provider.requiresDisclaimer && !enabled -> {
+                                scope.launch {
+                                    prefs.setCatalogProviderEnabled(provider.id, false)
+                                    prefs.revokeLibgenDisclaimer()
+                                }
+                            }
+                            else -> {
+                                scope.launch { prefs.setCatalogProviderEnabled(provider.id, enabled) }
+                            }
+                        }
+                    }
                 }
                 Text(stringResource(R.string.providers_pending_note), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 12.dp))
             }

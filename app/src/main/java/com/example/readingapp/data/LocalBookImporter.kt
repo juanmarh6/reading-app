@@ -112,7 +112,7 @@ object LocalBookImporter {
         )
     }
 
-    private fun requireValidPdf(file: File) {
+    fun requireValidPdf(file: File) {
         require(file.isFile && file.length() > 0L) { "PDF file is empty" }
         val headerSize = minOf(file.length(), PDF_HEADER_SCAN_BYTES.toLong()).toInt()
         val header = ByteArray(headerSize)

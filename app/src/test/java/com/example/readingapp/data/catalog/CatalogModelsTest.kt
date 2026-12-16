@@ -72,10 +72,11 @@ class CatalogModelsTest {
 
     // --- CSS-1: structured search query domain ---
 
-    @Test fun searchFieldExposesSixProviderNeutralFields() {
+    @Test fun searchFieldExposesSevenProviderNeutralFields() {
         assertEquals(
             listOf(
                 CatalogSearchField.ALL,
+                CatalogSearchField.GENRE,
                 CatalogSearchField.TITLE,
                 CatalogSearchField.AUTHOR,
                 CatalogSearchField.ISBN,

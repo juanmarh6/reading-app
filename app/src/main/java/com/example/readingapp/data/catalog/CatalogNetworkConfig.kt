@@ -47,4 +47,9 @@ data class CatalogNetworkConfig(
     val headers: Map<String, String> = emptyMap(),
     val urlPolicy: UrlPolicy = UrlPolicy(),
     val retryPolicy: CatalogRetryPolicy = CatalogRetryPolicy(),
-)
+    val acceptHeader: String = DEFAULT_ACCEPT_HEADER,
+) {
+    companion object {
+        const val DEFAULT_ACCEPT_HEADER = "application/json, application/epub+zip, image/*, */*"
+    }
+}

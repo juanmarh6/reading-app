@@ -2,7 +2,6 @@ package com.example.readingapp
 
 import android.content.Context
 import android.graphics.BitmapFactory
-import android.net.Uri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -15,48 +14,75 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 
 class OpenLibraryMetadata internal constructor(
     private val context: Context?,
     private val transport: OpenLibraryHttpTransport,
+    private val baseUrl: String = "https://openlibrary.org",
+    private val coversBaseUrl: String = "https://covers.openlibrary.org",
 ) {
     constructor(context: Context) : this(context, OpenLibraryHttpTransport())
 
     suspend fun enrich(book: Book): BookMetadata? = withContext(Dispatchers.IO) {
         try {
-            val edition = book.isbn?.let { fetchJson("https://openlibrary.org/isbn/${Uri.encode(it)}.json") }
-            val title = book.title.takeUnless { it == "Untitled book" }.orEmpty()
-            val queryAuthor = book.author.takeUnless { it == "Unknown author" }.orEmpty()
-            val candidates = search(title, queryAuthor)
-            val selection = selectCandidate(book.id, title, queryAuthor, book.isbn, edition, candidates)
+            val cleanIsbn = book.isbn?.filter { it.isLetterOrDigit() }?.takeIf { it.length == 10 || it.length == 13 }
+            val edition = cleanIsbn?.let { fetchJson("${baseUrl.trimEnd('/')}/isbn/${encodeQuery(it)}.json") }
+            val title = book.title.takeUnless { it.isBlank() || it == "Untitled book" }.orEmpty().trim()
+            val queryAuthor = book.author.takeUnless { it.isBlank() || it == "Unknown author" }.orEmpty().trim()
+            val candidates = if (edition != null) emptyList() else search(title, queryAuthor)
+            val selection = selectCandidate(book.id, title, queryAuthor, cleanIsbn, edition, candidates)
                 ?: return@withContext null
             val doc = selection.edition ?: selection.candidate ?: return@withContext null
             val searchDoc = selection.candidate
+
+            // Fetch the work record when description is missing (OpenLibrary search docs omit description).
+            val workKey = doc.optJSONArray("works")?.optJSONObject(0)?.optString("key")?.takeIf { it.startsWith("/works/") }
+                ?: doc.optString("key").takeIf { it.startsWith("/works/") }
+                ?: searchDoc?.optString("key")?.takeIf { it.startsWith("/works/") }
+            var description = extractDescription(doc)
+            var workJson: JSONObject? = null
+            if (description == null && workKey != null) {
+                workJson = fetchJson("${baseUrl.trimEnd('/')}$workKey.json")
+                description = workJson?.let(::extractDescription)
+            }
+
             val authorRef = doc.optJSONArray("authors")?.optJSONObject(0)
             val authorKey = authorRef?.optString("key")?.takeIf { it.startsWith("/authors/") }
+                ?: authorRef?.optJSONObject("author")?.optString("key")?.takeIf { it.startsWith("/authors/") }
             val remoteAuthor = authorRef?.optString("name")?.takeIf(String::isNotBlank)
-                ?: authorKey?.let { fetchJson("https://openlibrary.org${it}.json")?.optString("name")?.takeIf(String::isNotBlank) }
                 ?: searchDoc?.optJSONArray("author_name")?.optString(0)?.takeIf(String::isNotBlank)
-            val covers = doc.optJSONArray("covers")
-            val coverId = covers?.optInt(0, 0)?.takeIf { it > 0 }
+                ?: authorKey?.let { fetchJson("${baseUrl.trimEnd('/')}$it.json")?.optString("name")?.takeIf(String::isNotBlank) }
+
+            val resolvedIsbn = doc.optJSONArray("isbn_13")?.optString(0)?.takeIf(String::isNotBlank)
+                ?: doc.optJSONArray("isbn_10")?.optString(0)?.takeIf(String::isNotBlank)
+                ?: searchDoc?.optJSONArray("isbn")?.optString(0)?.takeIf(String::isNotBlank)
+                ?: cleanIsbn
+
+            val coverId = doc.optJSONArray("covers")?.optInt(0, 0)?.takeIf { it > 0 }
+                ?: workJson?.optJSONArray("covers")?.optInt(0, 0)?.takeIf { it > 0 }
                 ?: doc.optInt("covers", 0).takeIf { it > 0 }
                 ?: doc.optInt("cover_i", 0).takeIf { it > 0 }
                 ?: searchDoc?.optInt("cover_i", 0)?.takeIf { it > 0 }
-            val coverUrl = coverId?.let { "https://covers.openlibrary.org/b/id/$it-L.jpg" }
-            android.util.Log.i("ReadingMetadata", "bookId=${book.id} result=${if (selection.exactIsbn) "isbn_exact" else "title_author_confident"}")
+            val coverUrl = coverId?.let { "${coversBaseUrl.trimEnd('/')}/b/id/$it-L.jpg" }
+                ?: resolvedIsbn?.let { "${coversBaseUrl.trimEnd('/')}/b/isbn/${encodeQuery(it)}-L.jpg?default=false" }
+
+            runCatching {
+                android.util.Log.i("ReadingMetadata", "bookId=${book.id} result=${if (selection.exactIsbn) "isbn_exact" else "title_author_confident"}")
+            }
             BookMetadata(
-                title = doc.optString("title").takeIf(String::isNotBlank) ?: searchDoc?.optString("title")?.takeIf(String::isNotBlank),
+                title = doc.optString("title").takeIf(String::isNotBlank)
+                    ?: workJson?.optString("title")?.takeIf(String::isNotBlank)
+                    ?: searchDoc?.optString("title")?.takeIf(String::isNotBlank),
                 author = remoteAuthor,
-                isbn = doc.optJSONArray("isbn_13")?.optString(0)?.takeIf(String::isNotBlank)
-                    ?: doc.optJSONArray("isbn_10")?.optString(0)?.takeIf(String::isNotBlank)
-                    ?: searchDoc?.optJSONArray("isbn")?.optString(0)?.takeIf(String::isNotBlank),
+                isbn = resolvedIsbn,
                 coverUrl = coverUrl,
                 publisher = doc.optJSONArray("publishers")?.optString(0)?.takeIf(String::isNotBlank)
                     ?: searchDoc?.optJSONArray("publisher")?.optString(0)?.takeIf(String::isNotBlank),
-                description = doc.opt("description")?.let { if (it is JSONObject) it.optString("value") else it.toString() }?.takeIf(String::isNotBlank),
+                description = description,
                 year = doc.optString("publish_date").takeIf(String::isNotBlank)
-                    ?: searchDoc?.optInt("first_publish_year", 0)?.takeIf { it > 0 }?.toString()
+                    ?: searchDoc?.optInt("first_publish_year", 0)?.takeIf { it > 0 }?.toString(),
             )
         } catch (e: CancellationException) {
             throw e
@@ -67,13 +93,23 @@ class OpenLibraryMetadata internal constructor(
 
     suspend fun cacheCover(url: String?, id: String): String? = withContext(Dispatchers.IO) {
         if (url.isNullOrBlank()) return@withContext null
-        var target: File? = null
-        var startedWrite = false
         try {
             val response = getResponse(url, MAX_COVER_BYTES) ?: return@withContext null
             if (!response.contentType.startsWith("image/")) return@withContext null
-            val bytes = response.bytes
-            if (bytes.isEmpty()) return@withContext null
+            saveCoverBytes(response.bytes, id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Decodes, downsamples, and saves raw cover image bytes into app-private `covers/$id.jpg`. */
+    suspend fun saveCoverBytes(bytes: ByteArray?, id: String): String? = withContext(Dispatchers.IO) {
+        if (bytes == null || bytes.isEmpty()) return@withContext null
+        var target: File? = null
+        var startedWrite = false
+        try {
             val ctx = context ?: return@withContext null
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -104,8 +140,21 @@ class OpenLibraryMetadata internal constructor(
     }
 
     private suspend fun search(title: String, author: String): List<JSONObject> {
-        val query = "title:${title.take(100)}${if (author.isNotBlank()) " author:${author.take(80)}" else ""}"
-        val response = fetchJson("https://openlibrary.org/search.json?q=${Uri.encode(query)}&limit=8") ?: return emptyList()
+        if (title.isBlank()) return emptyList()
+        val cleanTitle = cleanQuerySegment(title, 120)
+        val primaryAuthor = cleanAuthorForSearch(author)
+        val root = baseUrl.trimEnd('/')
+        if (primaryAuthor.isNotBlank()) {
+            val byTitleAndAuthor = fetchSearchDocs(
+                "$root/search.json?title=${encodeQuery(cleanTitle)}&author=${encodeQuery(primaryAuthor)}&limit=8",
+            )
+            if (byTitleAndAuthor.isNotEmpty()) return byTitleAndAuthor
+        }
+        return fetchSearchDocs("$root/search.json?title=${encodeQuery(cleanTitle)}&limit=8")
+    }
+
+    private suspend fun fetchSearchDocs(url: String): List<JSONObject> {
+        val response = fetchJson(url) ?: return emptyList()
         val docs = response.optJSONArray("docs") ?: return emptyList()
         return (0 until docs.length()).mapNotNull(docs::optJSONObject)
     }
@@ -116,10 +165,87 @@ class OpenLibraryMetadata internal constructor(
         val matches = docs.map { doc -> doc to catalogMatch(doc) }
         val exact = edition?.let(::catalogMatch)
         val chosen = chooseCatalogCandidate(title, author, isbn, matches.map { it.second }, exact)
-            ?: run { android.util.Log.w("ReadingMetadata", "bookId=$bookId reason=no_confident_catalog_match"); return null }
-        if (exact != null && chosen == exact) return Selection(edition, null, true)
-        return Selection(null, matches.firstOrNull { it.second == chosen }?.first, false)
+        if (chosen != null) {
+            if (exact != null && chosen == exact) return Selection(edition, null, true)
+            return Selection(null, matches.firstOrNull { it.second == chosen }?.first, false)
+        }
+        // When OpenLibrary returns multiple editions of the same book (very common),
+        // chooseCatalogCandidate rejects them due to the margin check; pick the richest
+        // high-confidence match if all top contenders represent the same book.
+        val bestSameWork = pickBestEditionMatch(title, author, matches)
+        if (bestSameWork != null) return Selection(null, bestSameWork, false)
+
+        runCatching { android.util.Log.w("ReadingMetadata", "bookId=$bookId reason=no_confident_catalog_match") }
+        return null
     }
+
+    private fun pickBestEditionMatch(
+        title: String,
+        author: String,
+        matches: List<Pair<JSONObject, CatalogMatch>>,
+    ): JSONObject? {
+        if (matches.isEmpty()) return null
+        val targetTitleTokens = tokenize(title)
+        if (targetTitleTokens.isEmpty()) return null
+        val targetAuthorTokens = if (author.isBlank() || author == "Unknown author") emptySet() else tokenize(author)
+
+        val scored = matches.map { (doc, match) ->
+            val candTitleTokens = tokenize(match.title)
+            val titleScore = tokenContainmentOrJaccard(targetTitleTokens, candTitleTokens)
+            val authorScore = if (targetAuthorTokens.isEmpty()) 0.6
+            else tokenContainmentOrJaccard(targetAuthorTokens, tokenize(match.author.orEmpty()))
+            val combined = titleScore * 0.72 + authorScore * 0.28
+            val richness = (if (match.coverId != null) 4 else 0) +
+                (if (doc.optInt("first_publish_year", 0) > 0) 2 else 0) +
+                (if (doc.optJSONArray("publisher")?.length() ?: 0 > 0) 1 else 0) +
+                (if (match.isbn != null) 1 else 0)
+            Triple(doc, combined, richness)
+        }.filter { it.second >= 0.65 }
+
+        if (scored.isEmpty()) return null
+        val maxScore = scored.maxOf { it.second }
+        val topTier = scored.filter { maxScore - it.second <= 0.12 }
+        return topTier.maxWithOrNull(compareBy<Triple<JSONObject, Double, Int>> { it.third }.thenBy { it.second })?.first
+    }
+
+    private fun tokenize(value: String): Set<String> =
+        value.lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+            .trim()
+            .split(Regex("\\s+"))
+            .filter { it.length >= 2 }
+            .toSet()
+
+    private fun tokenContainmentOrJaccard(target: Set<String>, candidate: Set<String>): Double {
+        if (target.isEmpty() || candidate.isEmpty()) return 0.0
+        val inter = target.intersect(candidate).size.toDouble()
+        val jaccard = inter / target.union(candidate).size.toDouble()
+        val containment = inter / minOf(target.size, candidate.size).toDouble()
+        return maxOf(jaccard, containment * 0.85)
+    }
+
+    private fun extractDescription(obj: JSONObject): String? {
+        val raw = obj.opt("description") ?: return null
+        if (raw === JSONObject.NULL) return null
+        val text = when (raw) {
+            is JSONObject -> raw.optString("value")
+            else -> raw.toString()
+        }.trim()
+        return text.ifBlank { null }
+    }
+
+    private fun cleanQuerySegment(raw: String, maxLen: Int): String =
+        raw.replace(Regex("[;:()\\[\\]{}\"]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(maxLen)
+
+    private fun cleanAuthorForSearch(raw: String): String {
+        val first = raw.substringBefore(';').substringBefore('&').trim()
+        return cleanQuerySegment(first.replace(',', ' '), 80)
+    }
+
+    private fun encodeQuery(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
 
     private fun catalogMatch(doc: JSONObject): CatalogMatch {
         val isbnArray = doc.optJSONArray("isbn_13") ?: doc.optJSONArray("isbn_10") ?: doc.optJSONArray("isbn")
@@ -276,8 +402,8 @@ internal class OpenLibraryHttpTransport(
     }
 
     companion object {
-        const val CONNECT_TIMEOUT_MS = 3500
-        const val READ_TIMEOUT_MS = 4500
+        const val CONNECT_TIMEOUT_MS = 8_000
+        const val READ_TIMEOUT_MS = 12_000
         const val USER_AGENT = "ReadingApp/1.0"
     }
 }

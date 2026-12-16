@@ -1,7 +1,6 @@
 package com.example.readingapp.data.catalog
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -17,16 +16,16 @@ class CatalogProviderPreferencesTest {
     }
 
     @Test
-    fun `enabling a pending provider is persisted as intent and stays non operational`() {
+    fun `enabling libgen is persisted and becomes operational`() {
         val selection = persistedAfterToggle(CatalogProviderRegistry.defaults(), CatalogSourceId.LIBGEN, true)
 
-        assertEquals(setOf(CatalogSourceId.GUTENDEX, CatalogSourceId.LIBGEN), selection.desired)
-        assertEquals(setOf(CatalogSourceId.GUTENDEX), selection.operational)
+        assertEquals(setOf(CatalogSourceId.LIBGEN), selection.desired)
+        assertEquals(setOf(CatalogSourceId.LIBGEN), selection.operational)
     }
 
     @Test
-    fun `disabling the default provider stores an explicit empty preference`() {
-        val selection = persistedAfterToggle(CatalogProviderRegistry.defaults(), CatalogSourceId.GUTENDEX, false)
+    fun `disabling libgen stores an explicit empty preference`() {
+        val selection = persistedAfterToggle(setOf(CatalogSourceId.LIBGEN), CatalogSourceId.LIBGEN, false)
 
         assertTrue(selection.desired.isEmpty())
         assertTrue(selection.operational.isEmpty())
@@ -34,7 +33,7 @@ class CatalogProviderPreferencesTest {
 
     @Test
     fun `toggling an unknown identity leaves the desired set untouched`() {
-        val current = setOf(CatalogSourceId.GUTENDEX)
+        val current = setOf(CatalogSourceId.LIBGEN)
 
         assertEquals(current, CatalogProviderPreferences.toggle(current, CatalogSourceId("bogus"), true))
         assertEquals(current, CatalogProviderPreferences.toggle(current, CatalogSourceId("bogus"), false))
@@ -48,23 +47,20 @@ class CatalogProviderPreferencesTest {
         val enabledAgain = CatalogProviderPreferences.toggle(enabled, CatalogSourceId.LIBGEN, true)
         val disabled = CatalogProviderPreferences.toggle(enabledAgain, CatalogSourceId.LIBGEN, false)
 
-        assertEquals(setOf(CatalogSourceId.GUTENDEX, CatalogSourceId.LIBGEN), enabledAgain)
-        assertEquals(CatalogProviderRegistry.defaults(), disabled)
+        assertEquals(setOf(CatalogSourceId.LIBGEN), enabledAgain)
+        assertTrue(disabled.isEmpty())
     }
 
     @Test
-    fun `persisted pending preference survives a round trip without becoming operational`() {
-        val withPending = CatalogProviderPreferences.toggle(
-            CatalogProviderRegistry.defaults(), CatalogSourceId.LIBGEN, true,
-        )
+    fun `persisted libgen preference survives a round trip as operational`() {
         val stored = CatalogProviderRegistry.encode(
-            CatalogProviderPreferences.toggle(withPending, CatalogSourceId.GUTENDEX, false),
+            CatalogProviderPreferences.toggle(CatalogProviderRegistry.defaults(), CatalogSourceId.LIBGEN, true),
         )
 
         assertEquals("libgen", stored)
         val selection = CatalogProviderRegistry.decode(stored)
         assertEquals(setOf(CatalogSourceId.LIBGEN), selection.desired)
-        assertTrue(selection.operational.isEmpty())
-        assertFalse(CatalogProviderRegistry.isOperational(CatalogSourceId.LIBGEN))
+        assertEquals(setOf(CatalogSourceId.LIBGEN), selection.operational)
+        assertTrue(CatalogProviderRegistry.isOperational(CatalogSourceId.LIBGEN))
     }
 }

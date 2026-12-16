@@ -35,8 +35,13 @@ import com.example.readingapp.data.cleanupFinalCopy
 import com.example.readingapp.data.cleanupImportedBook
 import com.example.readingapp.data.catalog.AcquiredFile
 import com.example.readingapp.data.catalog.CatalogEdition
+import com.example.readingapp.data.catalog.CatalogFormats
+import com.example.readingapp.data.catalog.CatalogProviderRegistry
+import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.DefaultCatalogRepository
-import com.example.readingapp.data.catalog.GutendexCatalog
+import com.example.readingapp.data.catalog.IdentifierScheme
+import com.example.readingapp.data.catalog.LibgenCatalog
+import com.example.readingapp.data.catalog.LibgenDisclaimer
 import com.example.readingapp.ui.catalog.DiscoverScreen
 import com.example.readingapp.R
 import com.example.readingapp.CatalogScreen
@@ -79,8 +84,21 @@ private fun AppRoot() {
     val preferences = remember { ReaderPreferences(context) }
     val hideFinished by preferences.hideFinished.collectAsState(initial = false)
     val reduceMotion by preferences.reduceMotion.collectAsState(initial = false)
+    val providerSelection by preferences.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
+    val libgenDisclaimer by preferences.libgenDisclaimer.collectAsState(initial = LibgenDisclaimer.NOT_ACCEPTED)
+    val libgenAcceptedState = rememberUpdatedState(libgenDisclaimer.isAccepted)
     val service = remember(context) { OpenLibraryMetadata(context) }
-    val catalogRepository = remember { DefaultCatalogRepository(listOf(GutendexCatalog(GutendexCatalog.httpClient(), context.cacheDir))) }
+    val catalogRepository = remember {
+        DefaultCatalogRepository(
+            listOf(
+                LibgenCatalog(
+                    http = LibgenCatalog.httpClient(),
+                    downloadDir = context.cacheDir,
+                    disclaimerAccepted = { libgenAcceptedState.value },
+                ),
+            ),
+        )
+    }
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val metadataStates = remember { mutableStateMapOf<String, MetadataUiState>() }
@@ -106,7 +124,13 @@ private fun AppRoot() {
         when { selected != null -> selected = null; else -> destination = Destination.HOME }
     }
     if (current != null) {
-        BookDetailScreen(current, metadataStates[current.id] ?: MetadataUiState.UNAVAILABLE,
+        val hasSavedMetadata = !current.coverPath.isNullOrBlank() ||
+            !current.description.isNullOrBlank() ||
+            !current.publisher.isNullOrBlank() ||
+            !current.isbn.isNullOrBlank()
+        val detailMetadataState = metadataStates[current.id]
+            ?: if (hasSavedMetadata) MetadataUiState.AVAILABLE else MetadataUiState.IDLE
+        BookDetailScreen(current, detailMetadataState,
             onBack = { selected = null }, onOpen = {
                 scope.launch { dao.markOpened(current.id, System.currentTimeMillis()) }
                 context.startActivity(android.content.Intent(context, com.example.readingapp.ui.reader.BookReaderActivity::class.java)
@@ -142,21 +166,64 @@ private fun AppRoot() {
                     onSelect = { selected = it }, onImport = { picker.launch(arrayOf("application/epub+zip", "application/pdf")) },
                     onSettings = { destination = Destination.SETTINGS }, reduceMotion = reduceMotion, modifier = Modifier.padding(padding))
                 Destination.LIBRARY -> CatalogScreen(books, { selected = it }, false, Modifier.padding(padding))
-                Destination.DISCOVER -> DiscoverScreen(catalogRepository, onImport = { acquired, edition ->
-                    scope.launch {
+                Destination.DISCOVER -> DiscoverScreen(
+                    repository = catalogRepository,
+                    enabledProviders = providerSelection.desired,
+                    libgenDisclaimerAccepted = libgenDisclaimer.isAccepted,
+                    onAcceptLibgenDisclaimer = {
+                        scope.launch {
+                            preferences.acceptLibgenDisclaimer()
+                            preferences.setCatalogProviderEnabled(CatalogSourceId.LIBGEN, true)
+                        }
+                    },
+                    onOpenBook = { book ->
+                        destination = Destination.LIBRARY
+                        selected = book
+                    },
+                    onImport = { acquired, edition ->
                         try {
-                            importDownloadedEpub(context, dao, acquired.file, edition)
+                            val imported = importDownloadedBook(
+                                context = context,
+                                dao = dao,
+                                acquired = acquired,
+                                edition = edition,
+                                catalogRepository = catalogRepository,
+                                metadataService = service,
+                            )
                             acquired.file.delete()
-                            snackbar.showSnackbar(context.getString(R.string.import_started))
+                            val missingExtra = imported.coverPath.isNullOrBlank() ||
+                                imported.description.isNullOrBlank() ||
+                                imported.publisher.isNullOrBlank() ||
+                                imported.year.isNullOrBlank() ||
+                                imported.isbn.isNullOrBlank()
+                            if (missingExtra) {
+                                enrichMetadata(imported, service, dao, metadataStates, metadataJobs, scope)
+                            }
+                            scope.launch {
+                                val res = snackbar.showSnackbar(
+                                    message = context.getString(R.string.catalog_import_success),
+                                    actionLabel = context.getString(R.string.catalog_open_action),
+                                    duration = SnackbarDuration.Long,
+                                )
+                                if (res == SnackbarResult.ActionPerformed) {
+                                    destination = Destination.LIBRARY
+                                    selected = imported
+                                }
+                            }
+                            imported
                         } catch (c: kotlinx.coroutines.CancellationException) {
                             acquired.file.delete()
                             throw c
                         } catch (e: Exception) {
                             acquired.file.delete()
-                            snackbar.showSnackbar(context.getString(R.string.add_book_error))
+                            scope.launch {
+                                snackbar.showSnackbar(context.getString(R.string.add_book_error))
+                            }
+                            null
                         }
-                    }
-                }, Modifier.padding(padding))
+                    },
+                    modifier = Modifier.padding(padding),
+                )
                 Destination.SETTINGS -> SettingsScreen(onBack = { destination = Destination.HOME }, modifier = Modifier.padding(padding))
             }
         }
@@ -173,11 +240,19 @@ private fun enrichMetadata(book: Book, service: OpenLibraryMetadata, dao: BookDa
             val metadata = service.enrich(book)
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             if (metadata == null) { states[book.id] = MetadataUiState.UNAVAILABLE; return@launch }
-            val cover = service.cacheCover(metadata.coverUrl, book.id)
+            val cover = if (book.coverPath.isNullOrBlank()) service.cacheCover(metadata.coverUrl, book.id) else null
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val merged = mergeMetadata(BookMetadata(book.title, book.author, book.isbn, book.coverPath), metadata)
-            dao.enrich(book.id, merged.title ?: book.title, merged.author ?: book.author, merged.isbn,
-                metadata.publisher, metadata.description, metadata.year, if (book.coverPath == null) cover else null)
+            dao.enrich(
+                id = book.id,
+                title = merged.title ?: book.title,
+                author = merged.author ?: book.author,
+                isbn = merged.isbn,
+                publisher = metadata.publisher,
+                description = metadata.description,
+                year = metadata.year,
+                coverPath = cover,
+            )
             states[book.id] = MetadataUiState.AVAILABLE
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (_: Exception) { states[book.id] = MetadataUiState.UNAVAILABLE }
@@ -206,20 +281,30 @@ private suspend fun importLocalBook(context: Context, dao: BookDao, uri: Uri): B
 }
 
 /**
- * Imports a provider-acquired EPUB transactionally: validates the source, copies
- * it to permanent storage, parses metadata/cover, then commits via the DAO. The
- * permanent EPUB and extracted cover are retained only when [BookDao.put]
- * succeeds; any cancellation, parse, copy, promotion, or DAO failure removes
- * them. The temporary acquired file is owned by the caller.
+ * Imports a provider-acquired EPUB or PDF transactionally: validates the source,
+ * copies it to permanent storage, parses EPUB metadata/cover when applicable,
+ * then commits via the DAO. The permanent file and any extracted cover are
+ * retained only when [BookDao.put] succeeds; any cancellation, validation,
+ * copy, or DAO failure removes them. The temporary acquired file is owned by
+ * the caller.
  */
-private suspend fun importDownloadedEpub(
+private suspend fun importDownloadedBook(
     context: Context,
     dao: BookDao,
-    source: File,
+    acquired: AcquiredFile,
     edition: CatalogEdition,
+    catalogRepository: com.example.readingapp.data.catalog.CatalogRepository,
+    metadataService: OpenLibraryMetadata,
 ): Book {
-    val prepared = withContext(Dispatchers.IO) { prepareDownloadedEpub(context, source, edition) }
+    var prepared = withContext(Dispatchers.IO) { prepareDownloadedBook(context, acquired, edition) }
     try {
+        if (prepared.coverPath.isNullOrBlank() && !edition.coverId.isNullOrBlank()) {
+            val coverBytes = catalogRepository.fetchCover(edition.sourceId, edition.coverId)
+            val cachedCover = metadataService.saveCoverBytes(coverBytes, prepared.id)
+            if (cachedCover != null) {
+                prepared = prepared.copy(coverPath = cachedCover)
+            }
+        }
         dao.put(prepared)
         return prepared
     } catch (c: kotlinx.coroutines.CancellationException) {
@@ -231,20 +316,53 @@ private suspend fun importDownloadedEpub(
     }
 }
 
-/** Copies, validates, and parses the downloaded source into a permanent [Book]. Throws on any failure. */
-private fun prepareDownloadedEpub(context: Context, source: File, edition: CatalogEdition): Book {
-    val file = File(context.filesDir, "${UUID.randomUUID()}.epub")
+/** Copies, validates, and parses the downloaded EPUB/PDF into a permanent [Book]. Throws on any failure. */
+private fun prepareDownloadedBook(context: Context, acquired: AcquiredFile, edition: CatalogEdition): Book {
+    val isPdf = acquired.mediaType == CatalogFormats.PDF
+    val format = if (isPdf) "pdf" else "epub"
+    val file = File(context.filesDir, "${UUID.randomUUID()}.$format")
+    val editionIsbn = edition.identifiers.firstOrNull {
+        it.scheme == IdentifierScheme.ISBN_13 || it.scheme == IdentifierScheme.ISBN_10 || it.scheme == IdentifierScheme.ISBN
+    }?.value
     try {
-        EpubBookParser.requireValidEpub(source)
-        source.copyTo(file, overwrite = true)
+        if (isPdf) {
+            LocalBookImporter.requireValidPdf(acquired.file)
+            acquired.file.copyTo(file, overwrite = true)
+            val title = edition.title.takeIf(String::isNotBlank) ?: file.nameWithoutExtension
+            val author = edition.authors.joinToString(", ") { it.name }.ifBlank { "" }
+            return Book(
+                id = file.nameWithoutExtension,
+                title = title,
+                author = author,
+                filePath = file.absolutePath,
+                format = "pdf",
+                coverPath = null,
+                isbn = editionIsbn,
+                publisher = edition.publisher,
+                description = edition.description,
+                year = edition.year,
+            )
+        }
+        EpubBookParser.requireValidEpub(acquired.file)
+        acquired.file.copyTo(file, overwrite = true)
         // Throws if the copied body is not a readable EPUB, which rejects the import.
         val metadata = EpubBookParser.metadata(file)
         val title = edition.title.takeIf(String::isNotBlank)
             ?: metadata.title.takeIf(String::isNotBlank) ?: file.nameWithoutExtension
-        val author = edition.authors.firstOrNull()?.name?.takeIf(String::isNotBlank)
+        val author = edition.authors.joinToString(", ") { it.name }.ifBlank { null }
             ?: metadata.author.takeIf(String::isNotBlank).orEmpty()
-        return Book(file.nameWithoutExtension, title, author, file.absolutePath, "epub",
-            metadata.coverPath, isbn = metadata.isbn, description = edition.description)
+        return Book(
+            id = file.nameWithoutExtension,
+            title = title,
+            author = author,
+            filePath = file.absolutePath,
+            format = "epub",
+            coverPath = metadata.coverPath,
+            isbn = metadata.isbn ?: editionIsbn,
+            publisher = edition.publisher,
+            description = edition.description,
+            year = edition.year,
+        )
     } catch (e: Exception) {
         cleanupFinalCopy(file)
         throw e

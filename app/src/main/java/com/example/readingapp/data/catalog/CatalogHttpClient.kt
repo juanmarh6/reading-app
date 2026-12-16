@@ -219,7 +219,7 @@ class CatalogHttpClient(
                 connection.readTimeout = config.readTimeoutMs
                 config.headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
                 connection.setRequestProperty("User-Agent", config.userAgent)
-                connection.setRequestProperty("Accept", "application/json, application/epub+zip, image/*, */*")
+                connection.setRequestProperty("Accept", config.acceptHeader)
                 val status = connection.responseCode
                 when {
                     status in 300..399 -> {
@@ -329,7 +329,14 @@ class UrlPolicy(
     private val allowedHosts: Set<String>? = null,
     private val allowedPorts: Set<Int>? = null,
     val maxRedirects: Int = 5,
+    private val allowedHostSuffixes: Set<String> = emptySet(),
 ) {
+    private val normalizedHosts = allowedHosts?.map { it.lowercase() }?.toSet()
+    private val normalizedSuffixes = allowedHostSuffixes
+        .map { it.lowercase() }
+        .filter { it.startsWith(".") && it.length > 2 }
+        .toSet()
+
     /** Returns a rejection reason, or null when the URL is acceptable. */
     fun reject(url: String): String? {
         val parsed = runCatching { URI(url) }.getOrNull() ?: return "malformed URL"
@@ -337,7 +344,13 @@ class UrlPolicy(
         if (scheme !in allowedSchemes) return "disallowed scheme: $scheme"
         if (parsed.rawUserInfo != null) return "credentials in URL"
         val host = parsed.host?.lowercase() ?: return "missing host"
-        if (allowedHosts != null && host !in allowedHosts) return "disallowed host: $host"
+        if (normalizedHosts != null || normalizedSuffixes.isNotEmpty()) {
+            val exactMatch = normalizedHosts != null && host in normalizedHosts
+            val suffixMatch = normalizedSuffixes.any { suffix ->
+                host.endsWith(suffix) && host.length > suffix.length
+            }
+            if (!exactMatch && !suffixMatch) return "disallowed host: $host"
+        }
         val port = if (parsed.port == -1) (if (scheme == "https") 443 else 80) else parsed.port
         if (allowedPorts != null && port !in allowedPorts) return "disallowed port: $port"
         return null
