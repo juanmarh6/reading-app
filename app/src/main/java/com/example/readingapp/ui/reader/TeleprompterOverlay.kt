@@ -83,6 +83,7 @@ internal fun TeleprompterOverlayLayer(
     onSpeedCommit: (Float) -> Unit,
     onSpeedStep: (Int) -> Unit,
     onTapToPauseChange: (Boolean) -> Unit,
+    onDoubleTapToResumeChange: (Boolean) -> Unit,
     onSwipeToResumeChange: (Boolean) -> Unit,
     onGuideEnabledChange: (Boolean) -> Unit,
     onToggleSettings: (Boolean) -> Unit,
@@ -137,6 +138,7 @@ internal fun TeleprompterOverlayLayer(
                 onSpeedCommit = onSpeedCommit,
                 onSpeedStep = onSpeedStep,
                 onTapToPauseChange = onTapToPauseChange,
+                onDoubleTapToResumeChange = onDoubleTapToResumeChange,
                 onSwipeToResumeChange = onSwipeToResumeChange,
                 onGuideEnabledChange = onGuideEnabledChange,
                 onClose = { onToggleSettings(false) },
@@ -157,8 +159,12 @@ internal fun TeleprompterOverlayLayer(
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 val hintText = statusHint ?: when (status) {
                     TeleprompterStatus.Paused -> stringResource(
-                        if (config.swipeToResume) R.string.teleprompter_status_paused_swipe
-                        else R.string.teleprompter_status_paused,
+                        when {
+                            config.doubleTapToResume && config.swipeToResume -> R.string.teleprompter_status_paused_both
+                            config.doubleTapToResume -> R.string.teleprompter_status_paused_double_tap
+                            config.swipeToResume -> R.string.teleprompter_status_paused_swipe
+                            else -> R.string.teleprompter_status_paused
+                        },
                     )
                     else -> null
                 }
@@ -419,6 +425,7 @@ private fun TeleprompterSettingsCard(
     onSpeedCommit: (Float) -> Unit,
     onSpeedStep: (Int) -> Unit,
     onTapToPauseChange: (Boolean) -> Unit,
+    onDoubleTapToResumeChange: (Boolean) -> Unit,
     onSwipeToResumeChange: (Boolean) -> Unit,
     onGuideEnabledChange: (Boolean) -> Unit,
     onClose: () -> Unit,
@@ -603,6 +610,13 @@ private fun TeleprompterSettingsCard(
                 subtitle = stringResource(R.string.teleprompter_tap_pause_desc),
                 checked = config.tapToPause,
                 onCheckedChange = onTapToPauseChange,
+            )
+            TeleprompterSwitchRow(
+                chrome = chrome,
+                title = stringResource(R.string.teleprompter_double_tap_resume),
+                subtitle = stringResource(R.string.teleprompter_double_tap_resume_desc),
+                checked = config.doubleTapToResume,
+                onCheckedChange = onDoubleTapToResumeChange,
             )
             TeleprompterSwitchRow(
                 chrome = chrome,

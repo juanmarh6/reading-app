@@ -135,6 +135,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     private val pdfHorizontalKey = booleanPreferencesKey("pdf_horizontal")
     private val teleprompterSpeedKey = floatPreferencesKey("teleprompter_speed")
     private val teleprompterTapPauseKey = booleanPreferencesKey("teleprompter_tap_pause")
+    private val teleprompterDoubleTapResumeKey = booleanPreferencesKey("teleprompter_double_tap_resume")
     private val teleprompterSwipeResumeKey = booleanPreferencesKey("teleprompter_swipe_resume")
     private val teleprompterGuideKey = booleanPreferencesKey("teleprompter_guide")
     private val catalogProvidersKey = stringPreferencesKey("catalog_providers")
@@ -183,6 +184,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
             pdfHorizontal = prefs[pdfHorizontalKey] ?: false,
             teleprompterSpeedDpPerSec = (prefs[teleprompterSpeedKey] ?: 36f).coerceIn(12f, 140f),
             teleprompterTapToPause = prefs[teleprompterTapPauseKey] ?: true,
+            teleprompterDoubleTapToResume = prefs[teleprompterDoubleTapResumeKey] ?: true,
             teleprompterSwipeToResume = prefs[teleprompterSwipeResumeKey] ?: true,
             teleprompterGuideEnabled = prefs[teleprompterGuideKey] ?: true,
         )
@@ -207,6 +209,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     suspend fun setPdfHorizontal(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[pdfHorizontalKey] = value } } }
     suspend fun setTeleprompterSpeed(value: Float) { dataStore.updateData { it.toMutablePreferences().apply { this[teleprompterSpeedKey] = value.coerceIn(12f, 140f) } } }
     suspend fun setTeleprompterTapToPause(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[teleprompterTapPauseKey] = value } } }
+    suspend fun setTeleprompterDoubleTapToResume(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[teleprompterDoubleTapResumeKey] = value } } }
     suspend fun setTeleprompterSwipeToResume(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[teleprompterSwipeResumeKey] = value } } }
     suspend fun setTeleprompterGuideEnabled(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[teleprompterGuideKey] = value } } }
     suspend fun resetReadingTypography() {
@@ -275,6 +278,7 @@ data class ReaderSettingsSnapshot(
     val pdfHorizontal: Boolean = false,
     val teleprompterSpeedDpPerSec: Float = 36f,
     val teleprompterTapToPause: Boolean = true,
+    val teleprompterDoubleTapToResume: Boolean = true,
     val teleprompterSwipeToResume: Boolean = true,
     val teleprompterGuideEnabled: Boolean = true,
 )

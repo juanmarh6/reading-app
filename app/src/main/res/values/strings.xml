@@ -391,10 +391,14 @@
     <string name="teleprompter_preset_fast">Rápido</string>
     <string name="teleprompter_tap_pause">Tocar para pausar</string>
     <string name="teleprompter_tap_pause_desc">Un toque en la pantalla detiene el desplazamiento al instante.</string>
+    <string name="teleprompter_double_tap_resume">Doble toque para reanudar</string>
+    <string name="teleprompter_double_tap_resume_desc">Dos toques rápidos en la pantalla reanudan el avance.</string>
     <string name="teleprompter_swipe_resume">Deslizar para activar</string>
     <string name="teleprompter_swipe_resume_desc">Un ligero deslizamiento hacia arriba reanuda el avance.</string>
     <string name="teleprompter_guide">Guía visual de lectura</string>
     <string name="teleprompter_guide_desc">Muestra una banda suave para mantener la vista en la línea.</string>
+    <string name="teleprompter_status_paused_both">En pausa · Doble toque o desliza para seguir</string>
+    <string name="teleprompter_status_paused_double_tap">En pausa · Doble toque para seguir</string>
     <string name="teleprompter_status_paused_swipe">En pausa · Desliza hacia arriba para seguir</string>
     <string name="teleprompter_status_paused">En pausa</string>
     <string name="teleprompter_status_scroll_switched">Modo deslizar activado para teleprompter</string>
