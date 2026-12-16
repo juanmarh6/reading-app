@@ -458,7 +458,7 @@ class BookReaderActivityInstrumentedTest {
 
                 // Tap screen once -> should pause immediately and show paused hint
                 dispatchTapThroughWindow(scenario, webView, .5f, .5f)
-                val pausedHint = context.getString(com.example.readingapp.R.string.teleprompter_status_paused_swipe)
+                val pausedHint = context.getString(com.example.readingapp.R.string.teleprompter_status_paused_both)
                 waitFor { device.findObject(By.text(pausedHint)) != null }
                 val pausedScrollY = viewValue { webView.scrollY }
                 Thread.sleep(350)
@@ -466,7 +466,16 @@ class BookReaderActivityInstrumentedTest {
                 assertTrue("Expected teleprompter to remain paused (before=$pausedScrollY, after=$settledScrollY)",
                     kotlin.math.abs(settledScrollY - pausedScrollY) <= 4)
 
-                // Light upward swipe (~12% of screen height) -> should resume auto-scrolling
+                // Double-tap -> should resume auto-scrolling immediately
+                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                Thread.sleep(80)
+                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                val afterDoubleTapScrollY = viewValue { webView.scrollY }
+                waitFor { viewValue { webView.scrollY } > afterDoubleTapScrollY + 40 }
+
+                // Tap to pause again, then light upward swipe -> should also resume auto-scrolling
+                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                waitFor { device.findObject(By.text(pausedHint)) != null }
                 dispatchGestureThroughWindow(scenario, webView, .5f, .62f, .5f, .48f)
                 val afterSwipeScrollY = viewValue { webView.scrollY }
                 waitFor { viewValue { webView.scrollY } > afterSwipeScrollY + 40 }

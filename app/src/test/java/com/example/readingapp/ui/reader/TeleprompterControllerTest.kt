@@ -180,4 +180,79 @@ class TeleprompterControllerTest {
         classifier.onDown(300f, 500f, 7000L, TeleprompterStatus.Playing)
         assertEquals(TeleprompterGestureEffect.ReleaseSuspend, classifier.onCancel())
     }
+
+    @Test
+    fun doubleTapWhilePausedResumesAndSecondDownIsWithinCaptureWindow() {
+        val classifier = TeleprompterGestureClassifier(
+            touchSlopPx = 16f,
+            resumeSwipeThresholdPx = 50f,
+            doubleTapSlopPx = 120f,
+            doubleTapTimeoutMs = 320L,
+        )
+        val config = TeleprompterConfig(doubleTapToResume = true)
+
+        // Tap 1 while paused -> PausedSingleTap
+        classifier.onDown(300f, 500f, 1000L, TeleprompterStatus.Paused)
+        assertEquals(
+            TeleprompterGestureEffect.PausedSingleTap,
+            classifier.onUp(302f, 501f, 1060L, config),
+        )
+
+        // Tap 2 within window -> captured + ResumeByDoubleTap
+        assertTrue(classifier.isWithinDoubleTapWindow(310f, 515f, 1200L, TeleprompterStatus.Paused, config))
+        classifier.onDown(310f, 515f, 1200L, TeleprompterStatus.Paused)
+        assertEquals(
+            TeleprompterGestureEffect.ResumeByDoubleTap,
+            classifier.onUp(312f, 516f, 1250L, config),
+        )
+    }
+
+    @Test
+    fun tapThatPausesDoesNotCountAsFirstTapOfDoubleTap() {
+        val classifier = TeleprompterGestureClassifier(
+            touchSlopPx = 16f,
+            resumeSwipeThresholdPx = 50f,
+            doubleTapSlopPx = 120f,
+            doubleTapTimeoutMs = 320L,
+        )
+        val config = TeleprompterConfig(tapToPause = true, doubleTapToResume = true)
+
+        // Tap 0 pauses playback
+        classifier.onDown(300f, 500f, 1000L, TeleprompterStatus.Playing)
+        assertEquals(
+            TeleprompterGestureEffect.PauseByTap,
+            classifier.onUp(301f, 500f, 1050L, config),
+        )
+
+        // Immediate next tap is Tap 1 (PausedSingleTap), NOT ResumeByDoubleTap
+        classifier.onDown(300f, 500f, 1180L, TeleprompterStatus.Paused)
+        assertEquals(
+            TeleprompterGestureEffect.PausedSingleTap,
+            classifier.onUp(301f, 500f, 1220L, config),
+        )
+    }
+
+    @Test
+    fun doubleTapExpiresAfterTimeoutOrWhenDisabled() {
+        val classifier = TeleprompterGestureClassifier(
+            touchSlopPx = 16f,
+            resumeSwipeThresholdPx = 50f,
+            doubleTapSlopPx = 120f,
+            doubleTapTimeoutMs = 320L,
+        )
+        val enabledConfig = TeleprompterConfig(doubleTapToResume = true)
+
+        // First tap
+        classifier.onDown(300f, 500f, 1000L, TeleprompterStatus.Paused)
+        assertEquals(TeleprompterGestureEffect.PausedSingleTap, classifier.onUp(300f, 500f, 1050L, enabledConfig))
+
+        // Second tap too late (> 320ms later) -> starts a fresh single tap instead of resuming
+        classifier.onDown(300f, 500f, 1500L, TeleprompterStatus.Paused)
+        assertEquals(TeleprompterGestureEffect.PausedSingleTap, classifier.onUp(300f, 500f, 1540L, enabledConfig))
+
+        // When disabled -> returns None
+        val disabledConfig = TeleprompterConfig(doubleTapToResume = false)
+        classifier.onDown(300f, 500f, 1600L, TeleprompterStatus.Paused)
+        assertEquals(TeleprompterGestureEffect.None, classifier.onUp(300f, 500f, 1640L, disabledConfig))
+    }
 }

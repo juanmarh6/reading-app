@@ -14,6 +14,7 @@ internal enum class TeleprompterStatus { Off, Playing, Paused }
 internal data class TeleprompterConfig(
     val speedDpPerSec: Float = TeleprompterMath.DEFAULT_SPEED_DP_PER_SEC,
     val tapToPause: Boolean = true,
+    val doubleTapToResume: Boolean = true,
     val swipeToResume: Boolean = true,
     val guideEnabled: Boolean = true,
 )
@@ -33,6 +34,7 @@ internal object TeleprompterMath {
     const val DEFAULT_RAMP_MS = 350L
     const val RESUME_SWIPE_THRESHOLD_DP = 22f
     const val TAP_MAX_DURATION_MS = 450L
+    const val DOUBLE_TAP_TIMEOUT_MS = 320L
 
     fun clampSpeed(dpPerSec: Float): Float =
         dpPerSec.coerceIn(MIN_SPEED_DP_PER_SEC, MAX_SPEED_DP_PER_SEC)
@@ -92,6 +94,8 @@ internal enum class TeleprompterGestureEffect {
     ReleaseSuspend,
     PauseByTap,
     PauseByRewindDrag,
+    PausedSingleTap,
+    ResumeByDoubleTap,
     ResumeBySwipe,
 }
 
@@ -101,13 +105,16 @@ internal enum class TeleprompterGestureEffect {
  * - Quick tap while Playing pauses cleanly (when tapToPause is enabled).
  * - Press-and-hold while Playing temporarily holds scroll and resumes on release.
  * - Dragging downward while Playing pauses so the reader can re-read earlier lines.
+ * - Double tap while Paused resumes smoothly (when doubleTapToResume is enabled).
  * - A light upward swipe while Paused activates Playing smoothly (when swipeToResume is enabled).
  * - Multi-touch (pinch-to-zoom) never triggers false pause/resume transitions.
  */
 internal class TeleprompterGestureClassifier(
     private val touchSlopPx: Float,
     private val resumeSwipeThresholdPx: Float,
+    private val doubleTapSlopPx: Float = touchSlopPx * 5f,
     private val tapMaxDurationMs: Long = TeleprompterMath.TAP_MAX_DURATION_MS,
+    private val doubleTapTimeoutMs: Long = TeleprompterMath.DOUBLE_TAP_TIMEOUT_MS,
 ) {
     private var active = false
     private var multiTouch = false
@@ -116,6 +123,23 @@ internal class TeleprompterGestureClassifier(
     private var downY = 0f
     private var downTimeMs = 0L
     private var statusAtDown = TeleprompterStatus.Off
+    private var lastPausedTapX = 0f
+    private var lastPausedTapY = 0f
+    private var lastPausedTapTimeMs = 0L
+
+    fun isWithinDoubleTapWindow(
+        x: Float,
+        y: Float,
+        uptimeMs: Long,
+        status: TeleprompterStatus,
+        config: TeleprompterConfig,
+    ): Boolean {
+        if (status != TeleprompterStatus.Paused || !config.doubleTapToResume) return false
+        if (lastPausedTapTimeMs <= 0L) return false
+        val elapsed = uptimeMs - lastPausedTapTimeMs
+        if (elapsed !in 0L..doubleTapTimeoutMs) return false
+        return hypot(x - lastPausedTapX, y - lastPausedTapY) <= doubleTapSlopPx
+    }
 
     fun onDown(
         x: Float,
@@ -124,7 +148,7 @@ internal class TeleprompterGestureClassifier(
         status: TeleprompterStatus,
     ): TeleprompterGestureEffect {
         if (status == TeleprompterStatus.Off) {
-            reset()
+            resetAll()
             return TeleprompterGestureEffect.None
         }
         active = true
@@ -135,6 +159,7 @@ internal class TeleprompterGestureClassifier(
         downTimeMs = uptimeMs
         statusAtDown = status
         return if (status == TeleprompterStatus.Playing) {
+            clearPendingTap()
             TeleprompterGestureEffect.SuspendScroll
         } else {
             TeleprompterGestureEffect.None
@@ -142,7 +167,10 @@ internal class TeleprompterGestureClassifier(
     }
 
     fun onMultiTouch() {
-        if (active) multiTouch = true
+        if (active) {
+            multiTouch = true
+            clearPendingTap()
+        }
     }
 
     fun onMove(x: Float, y: Float) {
@@ -168,6 +196,7 @@ internal class TeleprompterGestureClassifier(
         reset()
 
         if (wasMultiTouch) {
+            clearPendingTap()
             return if (startStatus == TeleprompterStatus.Playing) {
                 TeleprompterGestureEffect.ReleaseSuspend
             } else {
@@ -181,11 +210,34 @@ internal class TeleprompterGestureClassifier(
 
         if (!wasBeyondSlop && durationMs <= tapMaxDurationMs) {
             return when {
-                startStatus == TeleprompterStatus.Playing && config.tapToPause -> TeleprompterGestureEffect.PauseByTap
-                startStatus == TeleprompterStatus.Playing -> TeleprompterGestureEffect.ReleaseSuspend
+                startStatus == TeleprompterStatus.Playing && config.tapToPause -> {
+                    clearPendingTap()
+                    TeleprompterGestureEffect.PauseByTap
+                }
+                startStatus == TeleprompterStatus.Playing -> {
+                    clearPendingTap()
+                    TeleprompterGestureEffect.ReleaseSuspend
+                }
+                startStatus == TeleprompterStatus.Paused && config.doubleTapToResume -> {
+                    val elapsedSincePrev = uptimeMs - lastPausedTapTimeMs
+                    val isDoubleTap = lastPausedTapTimeMs > 0L &&
+                        elapsedSincePrev in 0L..doubleTapTimeoutMs &&
+                        hypot(x - lastPausedTapX, y - lastPausedTapY) <= doubleTapSlopPx
+                    if (isDoubleTap) {
+                        clearPendingTap()
+                        TeleprompterGestureEffect.ResumeByDoubleTap
+                    } else {
+                        lastPausedTapX = x
+                        lastPausedTapY = y
+                        lastPausedTapTimeMs = uptimeMs
+                        TeleprompterGestureEffect.PausedSingleTap
+                    }
+                }
                 else -> TeleprompterGestureEffect.None
             }
         }
+
+        clearPendingTap()
 
         if (isMostlyVertical && dy <= -resumeSwipeThresholdPx) {
             return when {
@@ -213,7 +265,14 @@ internal class TeleprompterGestureClassifier(
     fun onCancel(): TeleprompterGestureEffect {
         val wasPlaying = active && statusAtDown == TeleprompterStatus.Playing
         reset()
+        clearPendingTap()
         return if (wasPlaying) TeleprompterGestureEffect.ReleaseSuspend else TeleprompterGestureEffect.None
+    }
+
+    fun clearPendingTap() {
+        lastPausedTapTimeMs = 0L
+        lastPausedTapX = 0f
+        lastPausedTapY = 0f
     }
 
     fun reset() {
@@ -221,6 +280,11 @@ internal class TeleprompterGestureClassifier(
         multiTouch = false
         movedBeyondSlop = false
         statusAtDown = TeleprompterStatus.Off
+    }
+
+    fun resetAll() {
+        reset()
+        clearPendingTap()
     }
 }
 

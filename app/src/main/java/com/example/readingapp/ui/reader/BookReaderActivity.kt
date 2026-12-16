@@ -115,6 +115,7 @@ class BookReaderActivity : FragmentActivity() {
     private var teleprompterSettingsOpen by mutableStateOf(false)
     private var teleprompterHint by mutableStateOf<String?>(null)
     private var teleprompterHintJob: Job? = null
+    private var pendingPausedTapJob: Job? = null
     private var lastTeleprompterTapConsumedMs = 0L
     private val pixelStepAccumulator = PixelStepAccumulator()
     private var chapterBottomStallMs = 0L
@@ -150,9 +151,11 @@ class BookReaderActivity : FragmentActivity() {
 
         host = FrameLayout(this)
         val density = resources.displayMetrics.density
+        val viewConfig = ViewConfiguration.get(this)
         teleprompterGestures = TeleprompterGestureClassifier(
-            touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop.toFloat(),
+            touchSlopPx = viewConfig.scaledTouchSlop.toFloat(),
             resumeSwipeThresholdPx = TeleprompterMath.RESUME_SWIPE_THRESHOLD_DP * density,
+            doubleTapSlopPx = viewConfig.scaledDoubleTapSlop.toFloat().coerceAtLeast(80f * density),
         )
         teleprompterDriver = TeleprompterScrollDriver(
             density = density,
@@ -162,7 +165,10 @@ class BookReaderActivity : FragmentActivity() {
         )
         navigatorContainer = PinchGestureContainer(this).apply {
             id = View.generateViewId()
-            setTeleprompterTouchListener(::handleTeleprompterTouchEvent)
+            setTeleprompterTouchListener(
+                listener = ::handleTeleprompterTouchEvent,
+                shouldCaptureDoubleTap = ::shouldCaptureTeleprompterDoubleTap,
+            )
         }
         host.addView(navigatorContainer, FrameLayout.LayoutParams(-1, -1))
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -322,6 +328,10 @@ class BookReaderActivity : FragmentActivity() {
                             teleprompterConfig = teleprompterConfig.copy(tapToPause = enabled)
                             lifecycleScope.launch { preferences.setTeleprompterTapToPause(enabled) }
                         },
+                        onTeleprompterDoubleTapToResume = { enabled ->
+                            teleprompterConfig = teleprompterConfig.copy(doubleTapToResume = enabled)
+                            lifecycleScope.launch { preferences.setTeleprompterDoubleTapToResume(enabled) }
+                        },
                         onTeleprompterSwipeToResume = { enabled ->
                             teleprompterConfig = teleprompterConfig.copy(swipeToResume = enabled)
                             lifecycleScope.launch { preferences.setTeleprompterSwipeToResume(enabled) }
@@ -435,6 +445,7 @@ class BookReaderActivity : FragmentActivity() {
         teleprompterConfig = TeleprompterConfig(
             speedDpPerSec = snapshot.teleprompterSpeedDpPerSec,
             tapToPause = snapshot.teleprompterTapToPause,
+            doubleTapToResume = snapshot.teleprompterDoubleTapToResume,
             swipeToResume = snapshot.teleprompterSwipeToResume,
             guideEnabled = snapshot.teleprompterGuideEnabled,
         )
@@ -922,6 +933,8 @@ class BookReaderActivity : FragmentActivity() {
 
     private fun resumeTeleprompter(haptic: Boolean) {
         if (teleprompterStatus == TeleprompterStatus.Off) return
+        pendingPausedTapJob?.cancel()
+        pendingPausedTapJob = null
         teleprompterHintJob?.cancel()
         teleprompterHint = null
         pixelStepAccumulator.reset()
@@ -937,10 +950,12 @@ class BookReaderActivity : FragmentActivity() {
     private fun exitTeleprompter() {
         teleprompterStatus = TeleprompterStatus.Off
         teleprompterSettingsOpen = false
+        pendingPausedTapJob?.cancel()
+        pendingPausedTapJob = null
         teleprompterHintJob?.cancel()
         teleprompterHint = null
         teleprompterDriver.stop()
-        teleprompterGestures.reset()
+        teleprompterGestures.resetAll()
         pixelStepAccumulator.reset()
         chapterBottomStallMs = 0L
         pdfBottomStallMs = 0L
@@ -973,6 +988,23 @@ class BookReaderActivity : FragmentActivity() {
         runCatching {
             navigatorContainer.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         }
+    }
+
+    private fun shouldCaptureTeleprompterDoubleTap(event: MotionEvent): Boolean {
+        if (status != ReaderStatus.Ready ||
+            teleprompterStatus != TeleprompterStatus.Paused ||
+            controlsVisible ||
+            panel != ReaderPanel.None
+        ) {
+            return false
+        }
+        return teleprompterGestures.isWithinDoubleTapWindow(
+            x = event.x,
+            y = event.y,
+            uptimeMs = event.eventTime,
+            status = teleprompterStatus,
+            config = teleprompterConfig,
+        )
     }
 
     private fun handleTeleprompterTouchEvent(event: MotionEvent) {
@@ -1016,6 +1048,27 @@ class BookReaderActivity : FragmentActivity() {
                 pauseTeleprompter(haptic = true)
             }
             TeleprompterGestureEffect.PauseByRewindDrag -> pauseTeleprompter(haptic = false)
+            TeleprompterGestureEffect.PausedSingleTap -> {
+                lastTeleprompterTapConsumedMs = SystemClock.uptimeMillis()
+                val tapXFraction = event.x / navigatorContainer.width.coerceAtLeast(1).toFloat()
+                pendingPausedTapJob?.cancel()
+                pendingPausedTapJob = lifecycleScope.launch {
+                    delay(TeleprompterMath.DOUBLE_TAP_TIMEOUT_MS)
+                    if (teleprompterStatus == TeleprompterStatus.Paused &&
+                        !controlsVisible &&
+                        panel == ReaderPanel.None &&
+                        tapXFraction in 0.2f..0.8f
+                    ) {
+                        controlsVisible = true
+                        syncOverlayVisibility()
+                        syncTeleprompterDriver()
+                    }
+                }
+            }
+            TeleprompterGestureEffect.ResumeByDoubleTap -> {
+                lastTeleprompterTapConsumedMs = SystemClock.uptimeMillis()
+                resumeTeleprompter(haptic = true)
+            }
             TeleprompterGestureEffect.ResumeBySwipe -> resumeTeleprompter(haptic = true)
         }
     }
@@ -1175,6 +1228,8 @@ class BookReaderActivity : FragmentActivity() {
     }
 
     override fun onPause() {
+        pendingPausedTapJob?.cancel()
+        pendingPausedTapJob = null
         if (teleprompterStatus == TeleprompterStatus.Playing) {
             pauseTeleprompter(haptic = false)
         }
@@ -1203,6 +1258,7 @@ class BookReaderActivity : FragmentActivity() {
 
     override fun onDestroy() {
         if (::teleprompterDriver.isInitialized) teleprompterDriver.stop()
+        pendingPausedTapJob?.cancel()
         teleprompterHintJob?.cancel()
         saveJob?.cancel()
         searchJob?.cancel()
@@ -1235,6 +1291,8 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
     private var onScale: ((Float) -> Unit)? = null
     private var onScaleEnd: (() -> Unit)? = null
     private var teleprompterTouchListener: ((MotionEvent) -> Unit)? = null
+    private var shouldCaptureTeleprompterDoubleTap: ((MotionEvent) -> Boolean)? = null
+    private var doubleTapCaptured = false
     private var pinchCaptured = false
     private var previousSpan = 0f
 
@@ -1244,12 +1302,25 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
         this.onScaleEnd = onScaleEnd
     }
 
-    fun setTeleprompterTouchListener(listener: ((MotionEvent) -> Unit)?) {
+    fun setTeleprompterTouchListener(
+        listener: ((MotionEvent) -> Unit)?,
+        shouldCaptureDoubleTap: ((MotionEvent) -> Boolean)? = null,
+    ) {
         teleprompterTouchListener = listener
+        shouldCaptureTeleprompterDoubleTap = shouldCaptureDoubleTap
     }
 
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            doubleTapCaptured = shouldCaptureTeleprompterDoubleTap?.invoke(event) == true
+        }
         teleprompterTouchListener?.invoke(event)
+        if (doubleTapCaptured) {
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                doubleTapCaptured = false
+            }
+            return true
+        }
         if (pinchEnabled?.invoke() == true && onScale != null) {
             if (event.actionMasked == android.view.MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
                 pinchCaptured = true
