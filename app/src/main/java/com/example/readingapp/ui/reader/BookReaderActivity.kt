@@ -130,6 +130,7 @@ class BookReaderActivity : FragmentActivity() {
     private var teleprompterHint by mutableStateOf<String?>(null)
     private var teleprompterHintJob: Job? = null
     private var pendingPausedTapJob: Job? = null
+    private var overlayHideJob: Job? = null
     private var lastTeleprompterTapConsumedMs = 0L
     private val pixelStepAccumulator = PixelStepAccumulator()
     private var chapterBottomStallMs = 0L
@@ -315,6 +316,7 @@ class BookReaderActivity : FragmentActivity() {
                             syncTeleprompterDriver()
                         },
                         onClosePanel = { closePanel() },
+                        onDismissAllOverlays = { dismissAllOverlays() },
                         onBack = { finish() },
                         onRetry = {
                             val retryId = activeBookId ?: return@ReaderOverlay
@@ -557,7 +559,7 @@ class BookReaderActivity : FragmentActivity() {
                 )
                 mountPdfView(loaded, restoredPage.coerceAtLeast(0), initialSettings)
                 status = ReaderStatus.Ready
-                syncOverlayVisibility()
+                syncOverlayVisibility(immediate = true)
                 return
             }
 
@@ -637,7 +639,7 @@ class BookReaderActivity : FragmentActivity() {
                 }
             }
             status = ReaderStatus.Ready
-            syncOverlayVisibility()
+            syncOverlayVisibility(immediate = true)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -877,7 +879,13 @@ class BookReaderActivity : FragmentActivity() {
         }
     }
 
-    private fun beginInteractivePageTurn(direction: PageTurnDirection, x: Float, y: Float): Boolean {
+    private fun beginInteractivePageTurn(
+        direction: PageTurnDirection,
+        startX: Float,
+        startY: Float,
+        x: Float,
+        y: Float,
+    ): Boolean {
         if (!canTurnPageInDirection(direction)) return false
         val isPdf = book?.format.equals("pdf", ignoreCase = true)
         val effectivePalette = if (isPdf && selectedPdfNightMode) ReaderPalette.DARK else selectedPalette
@@ -887,6 +895,8 @@ class BookReaderActivity : FragmentActivity() {
             sourceView = navigatorContainer,
             style = PageTurnAnimationStyle.fromPref(selectedPageTurnAnimation),
             direction = direction,
+            startX = startX,
+            startY = startY,
             touchX = x,
             touchY = y,
             paperBgArgb = paper.background.toArgb(),
@@ -1096,6 +1106,15 @@ class BookReaderActivity : FragmentActivity() {
     private fun closePanel() {
         panel = ReaderPanel.None
         invalidateSearch()
+        syncOverlayVisibility()
+        syncTeleprompterDriver()
+    }
+
+    private fun dismissAllOverlays() {
+        panel = ReaderPanel.None
+        controlsVisible = false
+        invalidateSearch()
+        syncOverlayVisibility()
         syncTeleprompterDriver()
     }
 
@@ -1112,13 +1131,41 @@ class BookReaderActivity : FragmentActivity() {
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    private fun syncOverlayVisibility() {
+    private fun syncOverlayVisibility(immediate: Boolean = false) {
+        val view = overlayView ?: return
         val hidden = status == ReaderStatus.Ready &&
             !controlsVisible &&
             panel == ReaderPanel.None &&
             locatorHistorySize == 0 &&
             teleprompterStatus == TeleprompterStatus.Off
-        overlayView?.visibility = if (hidden) View.GONE else View.VISIBLE
+        if (!hidden) {
+            overlayHideJob?.cancel()
+            overlayHideJob = null
+            if (view.visibility != View.VISIBLE) {
+                view.visibility = View.VISIBLE
+            }
+            return
+        }
+        if (view.visibility == View.GONE) return
+        if (immediate || reduceMotion) {
+            overlayHideJob?.cancel()
+            overlayHideJob = null
+            view.visibility = View.GONE
+            return
+        }
+        if (overlayHideJob?.isActive == true) return
+        // Allow Compose slide-out and scrim fade-out exit animations to finish smoothly before View.GONE.
+        overlayHideJob = lifecycleScope.launch {
+            delay(250L)
+            val stillHidden = status == ReaderStatus.Ready &&
+                !controlsVisible &&
+                panel == ReaderPanel.None &&
+                locatorHistorySize == 0 &&
+                teleprompterStatus == TeleprompterStatus.Off
+            if (stillHidden) {
+                overlayView?.visibility = View.GONE
+            }
+        }
     }
 
     private fun toggleTeleprompterFromShelf() {
@@ -1579,6 +1626,7 @@ class BookReaderActivity : FragmentActivity() {
     override fun onDestroy() {
         if (::teleprompterDriver.isInitialized) teleprompterDriver.stop()
         if (::pageTurnOverlay.isInitialized) pageTurnOverlay.release()
+        overlayHideJob?.cancel()
         pendingPausedTapJob?.cancel()
         teleprompterHintJob?.cancel()
         saveJob?.cancel()
@@ -1616,7 +1664,7 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
     private var teleprompterTouchListener: ((MotionEvent) -> Unit)? = null
     private var shouldCaptureTeleprompterDoubleTap: ((MotionEvent) -> Boolean)? = null
     private var pageTurnEnabled: (() -> Boolean)? = null
-    private var onPageTurnBegin: ((PageTurnDirection, Float, Float) -> Boolean)? = null
+    private var onPageTurnBegin: ((PageTurnDirection, Float, Float, Float, Float) -> Boolean)? = null
     private var onPageTurnMove: ((Float, Float) -> Unit)? = null
     private var onPageTurnEnd: ((Boolean) -> Unit)? = null
     private var doubleTapCaptured = false
@@ -1647,7 +1695,7 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
 
     fun setInteractivePageTurnCallbacks(
         isEnabled: () -> Boolean,
-        onBegin: (PageTurnDirection, Float, Float) -> Boolean,
+        onBegin: (PageTurnDirection, Float, Float, Float, Float) -> Boolean,
         onMove: (Float, Float) -> Unit,
         onEnd: (Boolean) -> Unit,
     ) {
@@ -1690,9 +1738,9 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
                     if (!dragCaptured && event.pointerCount == 1) {
                         val dx = event.x - dragDownX
                         val dy = event.y - dragDownY
-                        if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.25f) {
+                        if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.15f) {
                             val dir = if (dx < 0f) PageTurnDirection.FORWARD else PageTurnDirection.BACKWARD
-                            if (onPageTurnBegin?.invoke(dir, event.x, event.y) == true) {
+                            if (onPageTurnBegin?.invoke(dir, dragDownX, dragDownY, event.x, event.y) == true) {
                                 dragCaptured = true
                                 dragDirection = dir
                                 dragLastX = event.x

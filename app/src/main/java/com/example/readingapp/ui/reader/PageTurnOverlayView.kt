@@ -35,6 +35,8 @@ internal enum class PageTurnAnimationStyle(val prefValue: String) {
 
 internal enum class PageTurnDirection { FORWARD, BACKWARD }
 
+internal enum class PageCurlAnchorMode { TOP_CORNER, BOTTOM_CORNER, MIDDLE_EDGE }
+
 /**
  * Full 10-point quadratic Bezier paper-fold geometry matching real book page-curl physics
  * (Moon+ Reader / BookPageWidget model):
@@ -99,9 +101,46 @@ internal object PageTurnGeometry {
         return ax to ay
     }
 
+    fun anchorModeForY(startY: Float, height: Float): PageCurlAnchorMode {
+        if (height <= 0f) return PageCurlAnchorMode.BOTTOM_CORNER
+        val fraction = (startY / height).coerceIn(0f, 1f)
+        return when {
+            fraction < 0.33f -> PageCurlAnchorMode.TOP_CORNER
+            fraction > 0.67f -> PageCurlAnchorMode.BOTTOM_CORNER
+            else -> PageCurlAnchorMode.MIDDLE_EDGE
+        }
+    }
+
+    /**
+     * Maps a finger drag starting anywhere horizontally on screen ([startX]) into a smooth,
+     * jump-free normalized drag progress in `0f..1.35f` so grabbing the middle of the page lifts
+     * the page edge smoothly from the very first millimeter.
+     */
+    fun dragProgressFromStart(
+        startX: Float,
+        currentX: Float,
+        width: Float,
+        direction: PageTurnDirection,
+    ): Float {
+        if (width <= 0f) return 0f
+        return when (direction) {
+            PageTurnDirection.FORWARD -> {
+                val delta = (startX - currentX).coerceAtLeast(0f)
+                val span = startX.coerceAtLeast(width * 0.45f)
+                (delta / span).coerceIn(0f, 1.35f)
+            }
+            PageTurnDirection.BACKWARD -> {
+                val delta = (currentX - startX).coerceAtLeast(0f)
+                val span = (width - startX).coerceAtLeast(width * 0.45f)
+                (delta / span).coerceIn(0f, 1.35f)
+            }
+        }
+    }
+
     /**
      * Computes all 10 quadratic Bezier fold points for a lifted corner at ([rawAx], [rawAy])
-     * anchored to corner ([fx], [fy]). Safe against degenerate horizontal/vertical touches.
+     * anchored to corner ([fx], [fy]). Applies a physical lifting-cone clamp so dragging upward
+     * toward the middle of the page never shoots control points off-screen.
      */
     fun computeBezierFold(
         width: Float,
@@ -119,6 +158,14 @@ internal object PageTurnGeometry {
         // Avoid zero-denominator edge alignment when touch lands exactly on the corner axis.
         if (abs(fx - ax) < 2f) {
             ax = if (fx > safeW * 0.5f) fx - 2f else fx + 2f
+        }
+        // Keep the lifted corner inside the physical paper-lift cone so mid-height drags stay smooth.
+        val dxTotal = abs(fx - ax)
+        val maxDy = minOf(safeH * 0.44f, dxTotal * 0.72f + 24f)
+        ay = if (fy > safeH * 0.5f) {
+            ay.coerceAtLeast(fy - maxDy)
+        } else {
+            ay.coerceAtMost(fy + maxDy)
         }
         if (abs(fy - ay) < 2f) {
             ay = if (fy > safeH * 0.5f) fy - 2f else fy + 2f
@@ -225,6 +272,7 @@ internal object PageTurnGeometry {
 internal class PageTurnOverlayView(context: Context) : View(context) {
     private val density = context.resources.displayMetrics.density
     private val maxCastShadowPx = 46f * density
+    private val maxMiddleCurlPx = 112f * density
     private val slideShadowPx = 28f * density
 
     private var snapshot: Bitmap? = null
@@ -233,11 +281,15 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
 
     private var activeStyle = PageTurnAnimationStyle.CURL
     private var activeDirection = PageTurnDirection.FORWARD
+    private var anchorMode = PageCurlAnchorMode.BOTTOM_CORNER
     private var fromTopCorner = false
     private var isInteractive = false
     private var progress = 0f
+    private var dragStartX = 0f
+    private var dragStartY = 0f
     private var currentTouchX = 0f
     private var currentTouchY = 0f
+    private var currentRawTouchY = 0f
     private var paperBackColor = Color.parseColor("#EFE7D6")
     private var isLightTheme = true
 
@@ -340,6 +392,7 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         activeStyle = style
         activeDirection = direction
         fromTopCorner = touchYFraction < 0.34f
+        anchorMode = if (fromTopCorner) PageCurlAnchorMode.TOP_CORNER else PageCurlAnchorMode.BOTTOM_CORNER
         applyThemePaints(paperBgArgb, lightTheme)
         progress = 0f
         val (startX, startY) = PageTurnGeometry.tapArcTouchPoint(
@@ -394,6 +447,8 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         sourceView: View,
         style: PageTurnAnimationStyle,
         direction: PageTurnDirection,
+        startX: Float,
+        startY: Float,
         touchX: Float,
         touchY: Float,
         paperBgArgb: Int,
@@ -411,11 +466,12 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         isInteractive = true
         activeStyle = style
         activeDirection = direction
-        fromTopCorner = touchY < sourceView.height * 0.36f
+        dragStartX = startX
+        dragStartY = startY
+        anchorMode = PageTurnGeometry.anchorModeForY(startY, sourceView.height.toFloat())
+        fromTopCorner = anchorMode == PageCurlAnchorMode.TOP_CORNER
         applyThemePaints(paperBgArgb, lightTheme)
-        currentTouchX = touchX
-        currentTouchY = touchY
-        progress = computeSlideProgressFromTouch(touchX, sourceView.width.toFloat(), direction)
+        updateInteractiveGeometry(touchX, touchY, sourceView.width.toFloat(), sourceView.height.toFloat())
         visibility = VISIBLE
         invalidate()
         return true
@@ -423,10 +479,24 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
 
     fun updateInteractiveTouch(touchX: Float, touchY: Float) {
         if (!isInteractive || visibility != VISIBLE) return
-        currentTouchX = touchX
-        currentTouchY = touchY
-        progress = computeSlideProgressFromTouch(touchX, width.coerceAtLeast(1).toFloat(), activeDirection)
+        updateInteractiveGeometry(
+            touchX = touchX,
+            touchY = touchY,
+            w = width.coerceAtLeast(1).toFloat(),
+            h = height.coerceAtLeast(1).toFloat(),
+        )
         invalidate()
+    }
+
+    private fun updateInteractiveGeometry(touchX: Float, touchY: Float, w: Float, h: Float) {
+        currentRawTouchY = touchY
+        val dragNorm = PageTurnGeometry.dragProgressFromStart(dragStartX, touchX, w, activeDirection)
+        progress = dragNorm.coerceIn(0f, 1f)
+        currentTouchX = when (activeDirection) {
+            PageTurnDirection.FORWARD -> w - dragNorm * (w * 1.45f)
+            PageTurnDirection.BACKWARD -> dragNorm * (w * 1.45f)
+        }
+        currentTouchY = touchY.coerceIn(2f, h - 2f)
     }
 
     /**
@@ -443,9 +513,9 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         val h = height.coerceAtLeast(1).toFloat()
         val startX = currentTouchX
         val startY = currentTouchY
+        val startRawY = currentRawTouchY
         val startProgress = progress
 
-        val fy = if (fromTopCorner) 0f else h
         val targetX = when {
             commit && activeDirection == PageTurnDirection.FORWARD -> -w * 0.96f
             commit && activeDirection == PageTurnDirection.BACKWARD -> w * 1.96f
@@ -455,7 +525,11 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         val targetY = if (fromTopCorner) (h * 0.05f) else (h * 0.95f)
         val targetProgress = if (commit) 1f else 0f
 
-        val remainingFraction = abs(targetX - startX) / (w * 1.6f)
+        val remainingFraction = if (anchorMode == PageCurlAnchorMode.MIDDLE_EDGE || activeStyle == PageTurnAnimationStyle.SLIDE) {
+            abs(targetProgress - startProgress)
+        } else {
+            abs(targetX - startX) / (w * 1.6f)
+        }
         val durationMs = (160L + remainingFraction * 180L).roundToInt().toLong().coerceIn(150L, 320L)
 
         animator?.cancel()
@@ -466,6 +540,7 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
                 val t = anim.animatedValue as Float
                 currentTouchX = startX + (targetX - startX) * t
                 currentTouchY = startY + (targetY - startY) * t
+                currentRawTouchY = startRawY + (dragStartY - startRawY) * t
                 progress = startProgress + (targetProgress - startProgress) * t
                 invalidate()
             }
@@ -512,12 +587,6 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         edgeHighlightPaint.color = if (lightTheme) 0x36000000 else 0x34FFFFFF
         ghostBackPaint.alpha = if (lightTheme) 56 else 48
     }
-
-    private fun computeSlideProgressFromTouch(touchX: Float, w: Float, direction: PageTurnDirection): Float =
-        when (direction) {
-            PageTurnDirection.FORWARD -> ((w - touchX) / w).coerceIn(0f, 1f)
-            PageTurnDirection.BACKWARD -> (touchX / w).coerceIn(0f, 1f)
-        }
 
     private fun captureSnapshot(sourceView: View, fallbackBgArgb: Int): Boolean {
         val targetW = (sourceView.width * snapshotScale).roundToInt().coerceAtLeast(1)
@@ -566,10 +635,128 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         dstRect.set(0f, 0f, w, h)
 
         when (activeStyle) {
-            PageTurnAnimationStyle.CURL -> drawBezierBookCurl(canvas, bmp, w, h)
+            PageTurnAnimationStyle.CURL -> {
+                if (anchorMode == PageCurlAnchorMode.MIDDLE_EDGE) {
+                    drawMiddleEdgeCurl(canvas, bmp, w, h)
+                } else {
+                    drawBezierBookCurl(canvas, bmp, w, h)
+                }
+            }
             PageTurnAnimationStyle.SLIDE -> drawPageSlide(canvas, bmp, w, h)
             PageTurnAnimationStyle.NONE -> Unit
         }
+    }
+
+    /**
+     * Full-height cylindrical paper curl when grabbing the middle vertical third of the page.
+     * Tracks the thumb smoothly from the very first pixel with mirrored reverse-side ink,
+     * subtle organic tilt, cylindrical paper highlight, and cast drop shadow.
+     */
+    private fun drawMiddleEdgeCurl(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {
+        val p = progress.coerceIn(0f, 1f)
+        val foldX = when (activeDirection) {
+            PageTurnDirection.FORWARD -> w * (1f - p)
+            PageTurnDirection.BACKWARD -> w * p
+        }
+        val arch = sin(p * Math.PI).toFloat().coerceIn(0f, 1f)
+        val curlW = minOf(w * 0.19f, maxMiddleCurlPx) * arch
+        val shadowW = minOf(w * 0.13f, maxCastShadowPx) * arch
+        val tiltDeg = ((currentRawTouchY - dragStartY) / h.coerceAtLeast(1f) * 14f).coerceIn(-5f, 5f) * arch
+
+        val rootSave = canvas.save()
+        if (abs(tiltDeg) > 0.05f) {
+            canvas.rotate(tiltDeg, foldX, h * 0.5f)
+        }
+        val pad = h * 0.12f
+
+        if (activeDirection == PageTurnDirection.FORWARD) {
+            // 1. Outgoing front page up to foldX
+            if (foldX > 0.5f) {
+                val frontSave = canvas.save()
+                canvas.clipRect(-pad, -pad, foldX, h + pad)
+                canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
+                if (curlW > 1f) {
+                    val creaseW = (curlW * 0.35f).coerceIn(8f * density, 28f * density)
+                    shaderMatrix.reset()
+                    shaderMatrix.setScale(creaseW, 1f)
+                    shaderMatrix.postTranslate(foldX - creaseW * 0.5f, 0f)
+                    frontCreaseShadowPaint.shader?.setLocalMatrix(shaderMatrix)
+                    canvas.drawRect(foldX - creaseW, -pad, foldX, h + pad, frontCreaseShadowPaint)
+                }
+                canvas.restoreToCount(frontSave)
+            }
+
+            // 2. Cast shadow onto live next page underneath (to the right of foldX)
+            if (shadowW > 0.5f && foldX < w + pad) {
+                shaderMatrix.reset()
+                shaderMatrix.setScale(shadowW, 1f)
+                shaderMatrix.postTranslate(foldX, 0f)
+                castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
+                canvas.drawRect(foldX, -pad, (foldX + shadowW).coerceAtMost(w + pad), h + pad, castShadowPaint)
+            }
+
+            // 3. Curved paper back-face strip with mirrored reverse-side ink
+            if (curlW > 0.5f && foldX > 0.5f) {
+                val curlLeft = (foldX - curlW).coerceAtLeast(-pad)
+                val curlActualW = (foldX - curlLeft).coerceAtLeast(1f)
+                val backSave = canvas.save()
+                canvas.clipRect(curlLeft, -pad, foldX, h + pad)
+                canvas.drawRect(curlLeft, -pad, foldX, h + pad, paperFillPaint)
+
+                bitmapToViewMatrix.reset()
+                bitmapToViewMatrix.setScale(-w / bmp.width.toFloat(), h / bmp.height.toFloat())
+                bitmapToViewMatrix.postTranslate(foldX * 2f, 0f)
+                canvas.drawBitmap(bmp, bitmapToViewMatrix, ghostBackPaint)
+
+                shaderMatrix.reset()
+                shaderMatrix.setScale(curlActualW, 1f)
+                shaderMatrix.postRotate(180f)
+                shaderMatrix.postTranslate(foldX, 0f)
+                backShadePaint.shader?.setLocalMatrix(shaderMatrix)
+                canvas.drawRect(curlLeft, -pad, foldX, h + pad, backShadePaint)
+                canvas.drawLine(curlLeft, -pad, curlLeft, h + pad, edgeHighlightPaint)
+                canvas.restoreToCount(backSave)
+            }
+        } else {
+            // Backward: outgoing page clears left-to-right while curled edge sweeps right
+            if (foldX < w - 0.5f) {
+                val frontSave = canvas.save()
+                canvas.clipRect(foldX, -pad, w + pad, h + pad)
+                canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
+                canvas.restoreToCount(frontSave)
+            }
+
+            if (shadowW > 0.5f && foldX < w + pad) {
+                shaderMatrix.reset()
+                shaderMatrix.setScale(shadowW, 1f)
+                shaderMatrix.postTranslate(foldX, 0f)
+                castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
+                canvas.drawRect(foldX, -pad, (foldX + shadowW).coerceAtMost(w + pad), h + pad, castShadowPaint)
+            }
+
+            if (curlW > 0.5f && foldX > 0.5f) {
+                val curlLeft = (foldX - curlW).coerceAtLeast(-pad)
+                val curlActualW = (foldX - curlLeft).coerceAtLeast(1f)
+                val backSave = canvas.save()
+                canvas.clipRect(curlLeft, -pad, foldX, h + pad)
+                canvas.drawRect(curlLeft, -pad, foldX, h + pad, paperFillPaint)
+
+                bitmapToViewMatrix.reset()
+                bitmapToViewMatrix.setScale(-w / bmp.width.toFloat(), h / bmp.height.toFloat())
+                bitmapToViewMatrix.postTranslate(foldX * 2f, 0f)
+                canvas.drawBitmap(bmp, bitmapToViewMatrix, ghostBackPaint)
+
+                shaderMatrix.reset()
+                shaderMatrix.setScale(curlActualW, 1f)
+                shaderMatrix.postRotate(180f)
+                shaderMatrix.postTranslate(foldX, 0f)
+                backShadePaint.shader?.setLocalMatrix(shaderMatrix)
+                canvas.drawRect(curlLeft, -pad, foldX, h + pad, backShadePaint)
+                canvas.drawLine(foldX, -pad, foldX, h + pad, edgeHighlightPaint)
+                canvas.restoreToCount(backSave)
+            }
+        }
+        canvas.restoreToCount(rootSave)
     }
 
     private fun drawBezierBookCurl(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {

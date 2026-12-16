@@ -3,6 +3,12 @@ package com.example.readingapp.ui.reader
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.EaseOutCubic
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -11,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,12 +78,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -92,6 +101,7 @@ import androidx.compose.ui.unit.sp
 import com.example.readingapp.R
 import com.example.readingapp.ReaderBookmark
 import com.example.readingapp.ReaderPalette
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.readium.r2.shared.publication.Link
 import org.readium.r2.shared.publication.Locator
@@ -276,6 +286,7 @@ internal fun ReaderOverlay(
     teleprompterHint: String?,
     onToggleControls: () -> Unit,
     onClosePanel: () -> Unit,
+    onDismissAllOverlays: () -> Unit,
     onBack: () -> Unit,
     onRetry: () -> Unit,
     onReturnPrevious: () -> Unit,
@@ -320,8 +331,27 @@ internal fun ReaderOverlay(
     onPageTurnAnimation: (String) -> Unit,
     onVolumeKeyPageTurn: (Boolean) -> Unit,
 ) {
-    val enter: EnterTransition = if (reduceMotion) EnterTransition.None else fadeIn()
-    val exit: ExitTransition = if (reduceMotion) ExitTransition.None else fadeOut()
+    val topBarEnter: EnterTransition = if (reduceMotion) EnterTransition.None else {
+        slideInVertically(tween(260, easing = EaseOutCubic)) { -it } + fadeIn(tween(200))
+    }
+    val topBarExit: ExitTransition = if (reduceMotion) ExitTransition.None else {
+        slideOutVertically(tween(210, easing = FastOutSlowInEasing)) { -it } + fadeOut(tween(180))
+    }
+    val bottomBarEnter: EnterTransition = if (reduceMotion) EnterTransition.None else {
+        slideInVertically(tween(280, easing = EaseOutCubic)) { it } + fadeIn(tween(200))
+    }
+    val bottomBarExit: ExitTransition = if (reduceMotion) ExitTransition.None else {
+        slideOutVertically(tween(220, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(180))
+    }
+    val sheetEnter: EnterTransition = if (reduceMotion) EnterTransition.None else {
+        slideInVertically(tween(300, easing = EaseOutCubic)) { it } + fadeIn(tween(180))
+    }
+    val sheetExit: ExitTransition = if (reduceMotion) ExitTransition.None else {
+        slideOutVertically(tween(230, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(160))
+    }
+    val scrimEnter: EnterTransition = if (reduceMotion) EnterTransition.None else fadeIn(tween(240, easing = EaseOutCubic))
+    val scrimExit: ExitTransition = if (reduceMotion) ExitTransition.None else fadeOut(tween(200, easing = FastOutSlowInEasing))
+    var sheetDragFraction by remember(panel) { mutableFloatStateOf(0f) }
 
     Box(Modifier.fillMaxSize()) {
         when (status) {
@@ -389,7 +419,7 @@ internal fun ReaderOverlay(
                 onOpenReaderMenu = onTeleprompterOpenReaderMenu,
                 onExit = onTeleprompterExit,
             )
-            AnimatedVisibility(visible = controlsVisible, enter = enter, exit = exit, modifier = Modifier.align(Alignment.TopCenter)) {
+            AnimatedVisibility(visible = controlsVisible && panel == ReaderPanel.None, enter = topBarEnter, exit = topBarExit, modifier = Modifier.align(Alignment.TopCenter)) {
                 ReaderTopBar(
                     title = title,
                     chrome = chrome,
@@ -407,9 +437,9 @@ internal fun ReaderOverlay(
                 )
             }
             AnimatedVisibility(
-                visible = controlsVisible,
-                enter = if (reduceMotion) EnterTransition.None else slideInVertically { it } + fadeIn(),
-                exit = if (reduceMotion) ExitTransition.None else slideOutVertically { it } + fadeOut(),
+                visible = controlsVisible && panel == ReaderPanel.None,
+                enter = bottomBarEnter,
+                exit = bottomBarExit,
                 modifier = Modifier.align(Alignment.BottomCenter),
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -481,8 +511,23 @@ internal fun ReaderOverlay(
             }
         }
 
-        if (panel == ReaderPanel.Navigation) {
-            SheetScrim(chrome, onClosePanel)
+        AnimatedVisibility(
+            visible = panel != ReaderPanel.None,
+            enter = scrimEnter,
+            exit = scrimExit,
+        ) {
+            SheetScrim(
+                chrome = chrome,
+                alphaMultiplier = (1f - sheetDragFraction).coerceIn(0f, 1f),
+                onClose = onDismissAllOverlays,
+            )
+        }
+        AnimatedVisibility(
+            visible = panel == ReaderPanel.Navigation,
+            enter = sheetEnter,
+            exit = sheetExit,
+            modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.66f),
+        ) {
             NavigationSheet(
                 chrome = chrome,
                 navTab = navTab,
@@ -500,12 +545,17 @@ internal fun ReaderOverlay(
                 onOpenSearchResult = onOpenSearchResult,
                 onSearchQuery = onSearchQuery,
                 onSearchSubmit = onSearchSubmit,
+                onDragFraction = { sheetDragFraction = it },
                 onClose = onClosePanel,
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.66f),
+                modifier = Modifier.fillMaxSize(),
             )
         }
-        if (panel == ReaderPanel.Appearance) {
-            SheetScrim(chrome, onClosePanel)
+        AnimatedVisibility(
+            visible = panel == ReaderPanel.Appearance,
+            enter = sheetEnter,
+            exit = sheetExit,
+            modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.78f),
+        ) {
             AppearanceSheet(
                 chrome = chrome,
                 appearance = appearance,
@@ -526,8 +576,9 @@ internal fun ReaderOverlay(
                 onPdfFitWidth = onPdfFitWidth,
                 onPageTurnAnimation = onPageTurnAnimation,
                 onVolumeKeyPageTurn = onVolumeKeyPageTurn,
+                onDragFraction = { sheetDragFraction = it },
                 onClose = onClosePanel,
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.78f),
+                modifier = Modifier.fillMaxSize(),
             )
         }
     }
@@ -787,12 +838,24 @@ private fun ShelfAction(
 }
 
 @Composable
-private fun SheetScrim(chrome: ReaderChrome, onClose: () -> Unit) {
+private fun SheetScrim(
+    chrome: ReaderChrome,
+    alphaMultiplier: Float,
+    onClose: () -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val closeLabel = stringResource(R.string.reader_close_sheet)
     Box(
         Modifier
             .fillMaxSize()
-            .background(chrome.scrim)
-            .clickable(role = Role.Button, onClickLabel = stringResource(R.string.reader_close_sheet), onClick = onClose),
+            .background(chrome.scrim.copy(alpha = chrome.scrim.alpha * alphaMultiplier))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClickLabel = closeLabel,
+                onClick = onClose,
+            ),
     )
 }
 
@@ -800,48 +863,86 @@ private fun SheetScrim(chrome: ReaderChrome, onClose: () -> Unit) {
 private fun SheetContainer(
     chrome: ReaderChrome,
     modifier: Modifier,
+    onDragFraction: (Float) -> Unit,
     onDismiss: () -> Unit,
+    headerContent: @Composable () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    var dragOffset by remember { mutableFloatStateOf(0f) }
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val dismissThresholdPx = with(density) { 104.dp.toPx() }
+    val maxDragVisualPx = with(density) { 260.dp.toPx() }
+    val dragOffset = remember { Animatable(0f) }
+
     Surface(
         color = chrome.surface,
         contentColor = chrome.onSurface,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        tonalElevation = 6.dp,
+        shadowElevation = 10.dp,
         modifier = modifier
             .widthIn(max = 640.dp)
             .fillMaxWidth()
-            .offset { IntOffset(0, dragOffset.roundToInt()) },
+            .offset { IntOffset(0, dragOffset.value.roundToInt()) },
     ) {
         Column(Modifier.fillMaxHeight()) {
-            Box(
+            Column(
                 Modifier
                     .fillMaxWidth()
                     .pointerInput(Unit) {
                         detectVerticalDragGestures(
                             onDragEnd = {
-                                if (dragOffset > 140f) {
-                                    dragOffset = 0f
+                                if (dragOffset.value > dismissThresholdPx) {
+                                    onDragFraction(0f)
                                     onDismiss()
                                 } else {
-                                    dragOffset = 0f
+                                    scope.launch {
+                                        dragOffset.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(
+                                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                                stiffness = Spring.StiffnessMedium,
+                                            ),
+                                        )
+                                        onDragFraction(0f)
+                                    }
+                                }
+                            },
+                            onDragCancel = {
+                                scope.launch {
+                                    dragOffset.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioNoBouncy,
+                                            stiffness = Spring.StiffnessMedium,
+                                        ),
+                                    )
+                                    onDragFraction(0f)
                                 }
                             },
                             onVerticalDrag = { change, amount ->
                                 change.consume()
-                                dragOffset = (dragOffset + amount).coerceAtLeast(0f)
+                                val next = (dragOffset.value + amount).coerceAtLeast(0f)
+                                scope.launch { dragOffset.snapTo(next) }
+                                onDragFraction((next / maxDragVisualPx).coerceIn(0f, 1f))
                             },
                         )
-                    }
-                    .padding(vertical = 10.dp),
-                contentAlignment = Alignment.Center,
+                    },
             ) {
                 Box(
                     Modifier
-                        .size(width = 40.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(chrome.onSurfaceVariant.copy(alpha = 0.5f)),
-                )
+                        .fillMaxWidth()
+                        .padding(top = 10.dp, bottom = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier
+                            .size(width = 40.dp, height = 4.dp)
+                            .clip(CircleShape)
+                            .background(chrome.onSurfaceVariant.copy(alpha = 0.45f)),
+                    )
+                }
+                headerContent()
             }
             content()
         }
@@ -866,23 +967,31 @@ private fun NavigationSheet(
     onOpenSearchResult: (Locator) -> Unit,
     onSearchQuery: (String) -> Unit,
     onSearchSubmit: () -> Unit,
+    onDragFraction: (Float) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    SheetContainer(chrome = chrome, modifier = modifier, onDismiss = onClose) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                stringResource(R.string.reader_navigation_title),
-                modifier = Modifier.weight(1f),
-                style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold),
-            )
-            IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.reader_close_sheet), tint = chrome.onSurfaceVariant)
+    SheetContainer(
+        chrome = chrome,
+        modifier = modifier,
+        onDragFraction = onDragFraction,
+        onDismiss = onClose,
+        headerContent = {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    stringResource(R.string.reader_navigation_title),
+                    modifier = Modifier.weight(1f),
+                    style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold),
+                )
+                IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.reader_close_sheet), tint = chrome.onSurfaceVariant)
+                }
             }
-        }
+        },
+    ) {
         ReaderTabs(chrome = chrome, selected = navTab, onSelect = onNavTab)
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when (navTab) {
@@ -1152,11 +1261,16 @@ private fun AppearanceSheet(
     onPdfFitWidth: () -> Unit,
     onPageTurnAnimation: (String) -> Unit,
     onVolumeKeyPageTurn: (Boolean) -> Unit,
+    onDragFraction: (Float) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    SheetContainer(chrome = chrome, modifier = modifier, onDismiss = onClose) {
-        Column(Modifier.fillMaxWidth().weight(1f).navigationBarsPadding()) {
+    SheetContainer(
+        chrome = chrome,
+        modifier = modifier,
+        onDragFraction = onDragFraction,
+        onDismiss = onClose,
+        headerContent = {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     stringResource(R.string.appearance),
@@ -1167,6 +1281,9 @@ private fun AppearanceSheet(
                     Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.reader_close_sheet), tint = chrome.onSurfaceVariant)
                 }
             }
+        },
+    ) {
+        Column(Modifier.fillMaxWidth().weight(1f).navigationBarsPadding()) {
             Column(
                 Modifier
                     .fillMaxWidth()
