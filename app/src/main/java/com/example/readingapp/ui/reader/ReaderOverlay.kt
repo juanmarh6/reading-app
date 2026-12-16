@@ -115,6 +115,8 @@ internal data class ReaderAppearanceState(
     val keepScreenOn: Boolean = false,
     val pdfNightMode: Boolean = false,
     val pdfHorizontal: Boolean = false,
+    val pageTurnAnimation: String = "curl",
+    val volumeKeyPageTurn: Boolean = false,
 )
 
 /** Page ink/paper colors. Independent from the app accent so the book keeps its own identity. */
@@ -292,6 +294,7 @@ internal fun ReaderOverlay(
     onTeleprompterSwipeToResume: (Boolean) -> Unit,
     onTeleprompterGuide: (Boolean) -> Unit,
     onTeleprompterToggleSettings: (Boolean) -> Unit,
+    onTeleprompterOpenReaderMenu: () -> Unit,
     onTeleprompterExit: () -> Unit,
     onNavTab: (ReaderNavTab) -> Unit,
     onBookmark: () -> Unit,
@@ -314,6 +317,8 @@ internal fun ReaderOverlay(
     onPdfNightMode: (Boolean) -> Unit,
     onPdfHorizontal: (Boolean) -> Unit,
     onPdfFitWidth: () -> Unit,
+    onPageTurnAnimation: (String) -> Unit,
+    onVolumeKeyPageTurn: (Boolean) -> Unit,
 ) {
     val enter: EnterTransition = if (reduceMotion) EnterTransition.None else fadeIn()
     val exit: ExitTransition = if (reduceMotion) ExitTransition.None else fadeOut()
@@ -361,6 +366,7 @@ internal fun ReaderOverlay(
         }
 
         if (status == ReaderStatus.Ready) {
+            val isPagedMode = if (isPdf) appearance.pdfHorizontal else (!appearance.continuousScroll || !supportsReflowPrefs)
             TeleprompterOverlayLayer(
                 status = teleprompterStatus,
                 config = teleprompterConfig,
@@ -380,6 +386,7 @@ internal fun ReaderOverlay(
                 onSwipeToResumeChange = onTeleprompterSwipeToResume,
                 onGuideEnabledChange = onTeleprompterGuide,
                 onToggleSettings = onTeleprompterToggleSettings,
+                onOpenReaderMenu = onTeleprompterOpenReaderMenu,
                 onExit = onTeleprompterExit,
             )
             AnimatedVisibility(visible = controlsVisible, enter = enter, exit = exit, modifier = Modifier.align(Alignment.TopCenter)) {
@@ -388,6 +395,12 @@ internal fun ReaderOverlay(
                     chrome = chrome,
                     canBookmark = canBookmark,
                     isBookmarked = isCurrentBookmarked,
+                    canToggleReadingMode = isPdf || supportsReflowPrefs,
+                    isPagedMode = isPagedMode,
+                    onToggleReadingMode = {
+                        if (isPdf) onPdfHorizontal(!appearance.pdfHorizontal)
+                        else onContinuousScroll(!appearance.continuousScroll)
+                    },
                     onBack = onBack,
                     onBookmark = onBookmark,
                     onToggleControls = onToggleControls,
@@ -455,6 +468,7 @@ internal fun ReaderOverlay(
                         canBookmark = canBookmark,
                         isBookmarked = isCurrentBookmarked,
                         teleprompterActive = teleprompterStatus != TeleprompterStatus.Off,
+                        teleprompterEnabled = !isPagedMode,
                         onScrubProgress = onScrubProgress,
                         onStepBackward = onStepBackward,
                         onStepForward = onStepForward,
@@ -510,6 +524,8 @@ internal fun ReaderOverlay(
                 onPdfNightMode = onPdfNightMode,
                 onPdfHorizontal = onPdfHorizontal,
                 onPdfFitWidth = onPdfFitWidth,
+                onPageTurnAnimation = onPageTurnAnimation,
+                onVolumeKeyPageTurn = onVolumeKeyPageTurn,
                 onClose = onClosePanel,
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.78f),
             )
@@ -523,6 +539,9 @@ private fun ReaderTopBar(
     chrome: ReaderChrome,
     canBookmark: Boolean,
     isBookmarked: Boolean,
+    canToggleReadingMode: Boolean,
+    isPagedMode: Boolean,
+    onToggleReadingMode: () -> Unit,
     onBack: () -> Unit,
     onBookmark: () -> Unit,
     onToggleControls: () -> Unit,
@@ -537,13 +556,31 @@ private fun ReaderTopBar(
             }
             Text(
                 text = title.ifBlank { stringResource(R.string.untitled_book) },
-                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold),
+                style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
             )
+            if (canToggleReadingMode) {
+                Surface(
+                    onClick = onToggleReadingMode,
+                    color = chrome.surfaceVariant,
+                    contentColor = chrome.onSurface,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.padding(end = 2.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (isPagedMode) R.string.reader_mode_badge_paged else R.string.reader_mode_badge_scroll,
+                        ),
+                        style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
             if (canBookmark) {
-                IconButton(onClick = onBookmark, modifier = Modifier.size(48.dp)) {
+                IconButton(onClick = onBookmark, modifier = Modifier.size(44.dp)) {
                     Icon(
                         Icons.Filled.Star,
                         contentDescription = stringResource(R.string.reader_bookmark),
@@ -551,7 +588,7 @@ private fun ReaderTopBar(
                     )
                 }
             }
-            IconButton(onClick = onToggleControls, modifier = Modifier.size(48.dp)) {
+            IconButton(onClick = onToggleControls, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close_reader_controls), tint = chrome.onSurfaceVariant)
             }
         }
@@ -570,6 +607,7 @@ private fun ReaderControlShelf(
     canBookmark: Boolean,
     isBookmarked: Boolean,
     teleprompterActive: Boolean,
+    teleprompterEnabled: Boolean,
     onScrubProgress: (Float) -> Unit,
     onStepBackward: () -> Unit,
     onStepForward: () -> Unit,
@@ -673,10 +711,15 @@ private fun ReaderControlShelf(
                         Icon(
                             Icons.Filled.PlayArrow,
                             contentDescription = null,
-                            tint = if (teleprompterActive) chrome.accent else chrome.onSurface,
+                            tint = when {
+                                !teleprompterEnabled -> chrome.onSurfaceVariant.copy(alpha = 0.45f)
+                                teleprompterActive -> chrome.accent
+                                else -> chrome.onSurface
+                            },
                         )
                     },
-                    highlighted = teleprompterActive,
+                    enabled = teleprompterEnabled,
+                    highlighted = teleprompterActive && teleprompterEnabled,
                     onClick = onToggleTeleprompter,
                 )
                 ShelfAction(
@@ -1107,6 +1150,8 @@ private fun AppearanceSheet(
     onPdfNightMode: (Boolean) -> Unit,
     onPdfHorizontal: (Boolean) -> Unit,
     onPdfFitWidth: () -> Unit,
+    onPageTurnAnimation: (String) -> Unit,
+    onVolumeKeyPageTurn: (Boolean) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1151,6 +1196,15 @@ private fun AppearanceSheet(
                             stringResource(R.string.reader_pdf_direction_horizontal),
                             appearance.pdfHorizontal,
                         ) { onPdfHorizontal(true) }
+                    }
+                    if (appearance.pdfHorizontal) {
+                        PagedModeControlsSection(
+                            chrome = chrome,
+                            pageTurnAnimation = appearance.pageTurnAnimation,
+                            volumeKeyPageTurn = appearance.volumeKeyPageTurn,
+                            onPageTurnAnimation = onPageTurnAnimation,
+                            onVolumeKeyPageTurn = onVolumeKeyPageTurn,
+                        )
                     }
                     Spacer(Modifier.height(16.dp))
                     OutlinedButton(
@@ -1244,6 +1298,16 @@ private fun AppearanceSheet(
                             ToggleChip(Modifier.weight(1f), chrome, stringResource(R.string.reader_mode_scroll), appearance.continuousScroll) { onContinuousScroll(true) }
                         }
 
+                        if (!appearance.continuousScroll) {
+                            PagedModeControlsSection(
+                                chrome = chrome,
+                                pageTurnAnimation = appearance.pageTurnAnimation,
+                                volumeKeyPageTurn = appearance.volumeKeyPageTurn,
+                                onPageTurnAnimation = onPageTurnAnimation,
+                                onVolumeKeyPageTurn = onVolumeKeyPageTurn,
+                            )
+                        }
+
                         Spacer(Modifier.height(12.dp))
                         ReaderSwitchRow(
                             chrome = chrome,
@@ -1267,6 +1331,51 @@ private fun AppearanceSheet(
             }
         }
     }
+}
+
+@Composable
+private fun PagedModeControlsSection(
+    chrome: ReaderChrome,
+    pageTurnAnimation: String,
+    volumeKeyPageTurn: Boolean,
+    onPageTurnAnimation: (String) -> Unit,
+    onVolumeKeyPageTurn: (Boolean) -> Unit,
+) {
+    SectionLabel(chrome, stringResource(R.string.reader_page_turn_animation_label))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ToggleChip(
+            Modifier.weight(1f),
+            chrome,
+            stringResource(R.string.reader_page_turn_curl),
+            pageTurnAnimation == PageTurnAnimationStyle.CURL.prefValue,
+        ) { onPageTurnAnimation(PageTurnAnimationStyle.CURL.prefValue) }
+        ToggleChip(
+            Modifier.weight(1f),
+            chrome,
+            stringResource(R.string.reader_page_turn_slide),
+            pageTurnAnimation == PageTurnAnimationStyle.SLIDE.prefValue,
+        ) { onPageTurnAnimation(PageTurnAnimationStyle.SLIDE.prefValue) }
+        ToggleChip(
+            Modifier.weight(1f),
+            chrome,
+            stringResource(R.string.reader_page_turn_none),
+            pageTurnAnimation == PageTurnAnimationStyle.NONE.prefValue,
+        ) { onPageTurnAnimation(PageTurnAnimationStyle.NONE.prefValue) }
+    }
+    Spacer(Modifier.height(8.dp))
+    ReaderSwitchRow(
+        chrome = chrome,
+        title = stringResource(R.string.reader_volume_keys_turn),
+        subtitle = stringResource(R.string.reader_volume_keys_turn_desc),
+        checked = volumeKeyPageTurn,
+        onCheckedChange = onVolumeKeyPageTurn,
+    )
+    Text(
+        text = "${stringResource(R.string.reader_paged_hint_taps)} ${stringResource(R.string.reader_paged_teleprompter_blocked)}",
+        color = chrome.onSurfaceVariant,
+        style = TextStyle(fontSize = 12.sp),
+        modifier = Modifier.padding(top = 4.dp),
+    )
 }
 
 @Composable

@@ -33,6 +33,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -88,6 +89,7 @@ internal fun TeleprompterOverlayLayer(
     onSwipeToResumeChange: (Boolean) -> Unit,
     onGuideEnabledChange: (Boolean) -> Unit,
     onToggleSettings: (Boolean) -> Unit,
+    onOpenReaderMenu: () -> Unit,
     onExit: () -> Unit,
 ) {
     if (status == TeleprompterStatus.Off) return
@@ -201,6 +203,7 @@ internal fun TeleprompterOverlayLayer(
                         onSpeedStep(delta)
                     },
                     onOpenSettings = { onToggleSettings(true) },
+                    onOpenReaderMenu = onOpenReaderMenu,
                     onExit = onExit,
                 )
             }
@@ -300,6 +303,7 @@ private fun TeleprompterFloatingBar(
     onTogglePlayPause: () -> Unit,
     onSpeedStep: (Int) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenReaderMenu: () -> Unit,
     onExit: () -> Unit,
 ) {
     val isPlaying = status == TeleprompterStatus.Playing
@@ -394,7 +398,7 @@ private fun TeleprompterFloatingBar(
             // Open full live-preview teleprompter config
             IconButton(
                 onClick = onOpenSettings,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(38.dp),
             ) {
                 Icon(
                     Icons.Filled.Settings,
@@ -404,10 +408,23 @@ private fun TeleprompterFloatingBar(
                 )
             }
 
+            // Explicitly open the full reader menu without tap ambiguity
+            IconButton(
+                onClick = onOpenReaderMenu,
+                modifier = Modifier.size(38.dp),
+            ) {
+                Icon(
+                    Icons.Filled.Menu,
+                    contentDescription = stringResource(R.string.teleprompter_open_reader_menu),
+                    tint = chrome.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+
             // Exit teleprompter mode
             IconButton(
                 onClick = onExit,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(38.dp),
             ) {
                 Icon(
                     Icons.Filled.Close,

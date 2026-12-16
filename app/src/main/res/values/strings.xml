@@ -404,4 +404,15 @@
     <string name="teleprompter_status_scroll_switched">Modo deslizar activado para teleprompter</string>
     <string name="teleprompter_status_book_end">Fin del libro</string>
     <string name="teleprompter_live_preview_hint">El texto sigue avanzando para que ajustes el ritmo en vivo.</string>
+    <string name="teleprompter_open_reader_menu">Abrir menú del lector</string>
+    <string name="reader_paged_teleprompter_blocked">El teleprompter solo está disponible en modo desplazamiento.</string>
+    <string name="reader_page_turn_animation_label">Animación de paso de página</string>
+    <string name="reader_page_turn_curl">Hoja real</string>
+    <string name="reader_page_turn_slide">Deslizar</string>
+    <string name="reader_page_turn_none">Sin animación</string>
+    <string name="reader_volume_keys_turn">Botones de volumen para pasar página</string>
+    <string name="reader_volume_keys_turn_desc">Usa subir y bajar volumen para avanzar o retroceder páginas.</string>
+    <string name="reader_paged_hint_taps">Toca los bordes o desliza para pasar página; toca el centro para ver el menú.</string>
+    <string name="reader_mode_badge_paged">Páginas</string>
+    <string name="reader_mode_badge_scroll">Deslizar</string>
 </resources>

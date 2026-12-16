@@ -4,6 +4,7 @@ import android.content.pm.ActivityInfo
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -76,6 +77,7 @@ class BookReaderActivity : FragmentActivity() {
     private lateinit var preferences: ReaderPreferences
     private lateinit var host: FrameLayout
     private lateinit var navigatorContainer: FrameLayout
+    private lateinit var pageTurnOverlay: PageTurnOverlayView
     private var publication: Publication? = null
     private var epubPositions: List<Locator> = emptyList()
     private var navigator: VisualNavigator? = null
@@ -102,7 +104,16 @@ class BookReaderActivity : FragmentActivity() {
     private var selectedKeepScreenOn by mutableStateOf(false)
     private var selectedPdfNightMode by mutableStateOf(false)
     private var selectedPdfHorizontal by mutableStateOf(false)
+    private var selectedPageTurnAnimation by mutableStateOf(PageTurnAnimationStyle.CURL.prefValue)
+    private var selectedVolumeKeyPageTurn by mutableStateOf(false)
     private var appliedPdfHorizontal: Boolean? = null
+
+    private val isPagedMode: Boolean
+        get() = if (book?.format.equals("pdf", ignoreCase = true)) {
+            selectedPdfHorizontal
+        } else {
+            !selectedContinuousScroll || !supportsReflowPrefs
+        }
     private var highContrast by mutableStateOf(false)
     private var supportsReflowPrefs by mutableStateOf(true)
     private var searchQuery by mutableStateOf("")
@@ -175,6 +186,8 @@ class BookReaderActivity : FragmentActivity() {
             )
         }
         host.addView(navigatorContainer, FrameLayout.LayoutParams(-1, -1))
+        pageTurnOverlay = PageTurnOverlayView(this)
+        host.addView(pageTurnOverlay, FrameLayout.LayoutParams(-1, -1))
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
@@ -272,6 +285,8 @@ class BookReaderActivity : FragmentActivity() {
                             keepScreenOn = selectedKeepScreenOn,
                             pdfNightMode = selectedPdfNightMode,
                             pdfHorizontal = selectedPdfHorizontal,
+                            pageTurnAnimation = selectedPageTurnAnimation,
+                            volumeKeyPageTurn = selectedVolumeKeyPageTurn,
                         ),
                         teleprompterStatus = teleprompterStatus,
                         teleprompterConfig = teleprompterConfig,
@@ -348,6 +363,12 @@ class BookReaderActivity : FragmentActivity() {
                         onTeleprompterToggleSettings = { open ->
                             teleprompterSettingsOpen = open
                         },
+                        onTeleprompterOpenReaderMenu = {
+                            teleprompterSettingsOpen = false
+                            controlsVisible = true
+                            syncOverlayVisibility()
+                            syncTeleprompterDriver()
+                        },
                         onTeleprompterExit = { exitTeleprompter() },
                         onNavTab = { tab -> navigationTab = tab; if (tab == ReaderNavTab.Search) invalidateSearch() },
                         onBookmark = { toggleCurrentBookmark() },
@@ -391,6 +412,14 @@ class BookReaderActivity : FragmentActivity() {
                                 view.resetZoomWithAnimation()
                                 view.fitToWidth()
                             }
+                        },
+                        onPageTurnAnimation = { style ->
+                            selectedPageTurnAnimation = style
+                            lifecycleScope.launch { preferences.setPageTurnAnimation(style) }
+                        },
+                        onVolumeKeyPageTurn = { enabled ->
+                            selectedVolumeKeyPageTurn = enabled
+                            lifecycleScope.launch { preferences.setVolumeKeyPageTurn(enabled) }
                         },
                     )
                 }
@@ -445,6 +474,8 @@ class BookReaderActivity : FragmentActivity() {
         selectedKeepScreenOn = snapshot.keepScreenAwake
         selectedPdfNightMode = snapshot.pdfNightMode
         selectedPdfHorizontal = snapshot.pdfHorizontal
+        selectedPageTurnAnimation = snapshot.pageTurnAnimation
+        selectedVolumeKeyPageTurn = snapshot.volumeKeyPageTurn
         highContrast = snapshot.highContrast
         reduceMotion = snapshot.reduceMotion
         teleprompterConfig = TeleprompterConfig(
@@ -454,6 +485,9 @@ class BookReaderActivity : FragmentActivity() {
             swipeToResume = snapshot.teleprompterSwipeToResume,
             guideEnabled = snapshot.teleprompterGuideEnabled,
         )
+        if (isPagedMode && teleprompterStatus != TeleprompterStatus.Off) {
+            exitTeleprompter()
+        }
 
         requestedOrientation = when (snapshot.readerOrientation) {
             "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -540,17 +574,12 @@ class BookReaderActivity : FragmentActivity() {
                     }
 
                     override fun onTap(point: android.graphics.PointF): Boolean {
-                        if (SystemClock.uptimeMillis() - lastTeleprompterTapConsumedMs < 400L) {
-                            return true
-                        }
                         val width = navigatorContainer.width.toFloat().coerceAtLeast(1f)
-                        if (point.x < width * .2f) navigator?.goBackward(true) {}
-                        else if (point.x > width * .8f) navigator?.goForward(true) {}
-                        else {
-                            controlsVisible = !controlsVisible
-                            syncOverlayVisibility()
-                            syncTeleprompterDriver()
-                        }
+                        val height = navigatorContainer.height.toFloat().coerceAtLeast(1f)
+                        handleReaderContentTap(
+                            xFraction = point.x / width,
+                            yFraction = point.y / height,
+                        )
                         return true
                     }
                 },
@@ -649,17 +678,12 @@ class BookReaderActivity : FragmentActivity() {
                 }
             }
             .onTap { event ->
-                if (SystemClock.uptimeMillis() - lastTeleprompterTapConsumedMs < 400L) {
-                    return@onTap true
-                }
-                val fraction = event.x / view.width.coerceAtLeast(1).toFloat()
-                if (fraction in .2f.. .8f) {
-                    controlsVisible = !controlsVisible
-                    syncOverlayVisibility()
-                    syncTeleprompterDriver()
-                }
-                else if (fraction < .2f) view.jumpTo((view.currentPage - 1).coerceAtLeast(0))
-                else view.jumpTo((view.currentPage + 1).coerceAtMost(view.pageCount - 1))
+                val width = view.width.coerceAtLeast(1).toFloat()
+                val height = view.height.coerceAtLeast(1).toFloat()
+                handleReaderContentTap(
+                    xFraction = event.x / width,
+                    yFraction = event.y / height,
+                )
                 true
             }
             .onError { status = ReaderStatus.Error }
@@ -781,20 +805,121 @@ class BookReaderActivity : FragmentActivity() {
         pub.locatorFromLink(order[idx])?.let(::goToLocator)
     }
 
-    private fun stepBackward() {
-        if (book?.format.equals("pdf", ignoreCase = true)) {
-            pdfView?.let { view -> view.jumpTo((view.currentPage - 1).coerceAtLeast(0)) }
-        } else {
-            navigator?.goBackward(true) {}
+    private fun handleReaderContentTap(xFraction: Float, yFraction: Float) {
+        if (SystemClock.uptimeMillis() - lastTeleprompterTapConsumedMs < 400L) return
+
+        // If the reader menu is already open, tapping anywhere on the book dismisses it cleanly.
+        if (controlsVisible) {
+            controlsVisible = false
+            syncOverlayVisibility()
+            syncTeleprompterDriver()
+            return
+        }
+
+        // While Teleprompter is active, single taps on the body never flash full reader bars;
+        // only the top strip (or the explicit Menu button on the floating bar) opens reader controls.
+        if (teleprompterStatus != TeleprompterStatus.Off) {
+            if (yFraction <= 0.14f) {
+                teleprompterSettingsOpen = false
+                controlsVisible = true
+                syncOverlayVisibility()
+                syncTeleprompterDriver()
+            }
+            return
+        }
+
+        val edgeThreshold = if (isPagedMode) 0.24f else 0.20f
+        when {
+            xFraction < edgeThreshold -> turnPage(PageTurnDirection.BACKWARD)
+            xFraction > 1f - edgeThreshold -> turnPage(PageTurnDirection.FORWARD)
+            else -> {
+                controlsVisible = true
+                syncOverlayVisibility()
+                syncTeleprompterDriver()
+            }
         }
     }
 
-    private fun stepForward() {
-        if (book?.format.equals("pdf", ignoreCase = true)) {
-            pdfView?.let { view -> view.jumpTo((view.currentPage + 1).coerceAtMost((view.pageCount - 1).coerceAtLeast(0))) }
-        } else {
-            navigator?.goForward(true) {}
+    private fun turnPage(direction: PageTurnDirection) {
+        val isPdf = book?.format.equals("pdf", ignoreCase = true)
+        if (isPdf) {
+            val view = pdfView ?: return
+            val targetPage = when (direction) {
+                PageTurnDirection.BACKWARD -> (view.currentPage - 1).coerceAtLeast(0)
+                PageTurnDirection.FORWARD -> (view.currentPage + 1).coerceAtMost((view.pageCount - 1).coerceAtLeast(0))
+            }
+            if (targetPage == view.currentPage) return
+            if (isPagedMode) {
+                runPageTurnAnimation(direction) { view.jumpTo(targetPage, false) }
+            } else {
+                view.jumpTo(targetPage)
+            }
+            return
         }
+
+        val nav = navigator ?: return
+        if (isPagedMode) {
+            val isAtVeryStart = direction == PageTurnDirection.BACKWARD &&
+                (currentLocator?.locations?.totalProgression ?: 1.0) <= 0.0001 &&
+                (currentLocator?.locations?.progression ?: 1.0) <= 0.0001
+            if (isAtVeryStart) return
+            runPageTurnAnimation(direction) {
+                when (direction) {
+                    PageTurnDirection.BACKWARD -> nav.goBackward(animated = false) {}
+                    PageTurnDirection.FORWARD -> nav.goForward(animated = false) {}
+                }
+            }
+        } else {
+            when (direction) {
+                PageTurnDirection.BACKWARD -> nav.goBackward(true) {}
+                PageTurnDirection.FORWARD -> nav.goForward(true) {}
+            }
+        }
+    }
+
+    private fun runPageTurnAnimation(direction: PageTurnDirection, commitPageChange: () -> Unit) {
+        val isPdf = book?.format.equals("pdf", ignoreCase = true)
+        val effectivePalette = if (isPdf && selectedPdfNightMode) ReaderPalette.DARK else selectedPalette
+        val paper = readerPaper(effectivePalette, highContrast)
+        val chrome = readerChrome(effectivePalette, highContrast)
+        pageTurnOverlay.animateTurn(
+            sourceView = navigatorContainer,
+            style = PageTurnAnimationStyle.fromPref(selectedPageTurnAnimation),
+            direction = direction,
+            paperBgArgb = paper.background.toArgb(),
+            lightTheme = chrome.isLight,
+            reduceMotion = reduceMotion,
+            onCommitPageChange = commitPageChange,
+        )
+    }
+
+    private fun stepBackward() {
+        turnPage(PageTurnDirection.BACKWARD)
+    }
+
+    private fun stepForward() {
+        turnPage(PageTurnDirection.FORWARD)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (status == ReaderStatus.Ready &&
+            isPagedMode &&
+            selectedVolumeKeyPageTurn &&
+            panel == ReaderPanel.None &&
+            !controlsVisible
+        ) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    turnPage(PageTurnDirection.FORWARD)
+                    return true
+                }
+                KeyEvent.KEYCODE_VOLUME_UP -> {
+                    turnPage(PageTurnDirection.BACKWARD)
+                    return true
+                }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun chapterLabelFor(locator: Locator?): String {
@@ -909,32 +1034,23 @@ class BookReaderActivity : FragmentActivity() {
             exitTeleprompter()
             return
         }
+        // Teleprompter is intentionally blocked in paged reading mode.
+        if (isPagedMode) return
         val isPdf = book?.format.equals("pdf", ignoreCase = true)
-        var switchedToScroll = false
-        if (isPdf && selectedPdfHorizontal) {
-            switchedToScroll = true
-            lifecycleScope.launch { preferences.setPdfHorizontal(false) }
-        } else if (!isPdf && supportsReflowPrefs && !selectedContinuousScroll) {
-            switchedToScroll = true
-            lifecycleScope.launch { preferences.setContinuousScroll(true) }
-        }
         controlsVisible = false
         panel = ReaderPanel.None
         teleprompterSettingsOpen = false
         teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
         pixelStepAccumulator.reset()
-        chapterBottomStallMs = if (switchedToScroll) -600L else 0L
+        chapterBottomStallMs = 0L
         runwayWaitMs = 0L
         pdfTileRefreshAccumMs = 0L
-        pdfBottomStallMs = if (switchedToScroll) -600L else 0L
+        pdfBottomStallMs = 0L
         teleprompterStatus = TeleprompterStatus.Playing
         if (!isPdf && supportsReflowPrefs) {
             findActiveEpubWebView(navigatorContainer)?.let { webView ->
                 ensureEpubRunwayInjected(webView, epubRunwayKey(webView, currentLocator?.href))
             }
-        }
-        if (switchedToScroll) {
-            showTeleprompterHint(getString(R.string.teleprompter_status_scroll_switched))
         }
         syncOverlayVisibility()
         syncKeepScreenOn()
@@ -1123,18 +1239,20 @@ class BookReaderActivity : FragmentActivity() {
             }
             TeleprompterGestureEffect.PausedSingleTap -> {
                 lastTeleprompterTapConsumedMs = SystemClock.uptimeMillis()
-                val tapXFraction = event.x / navigatorContainer.width.coerceAtLeast(1).toFloat()
+                val tapYFraction = event.y / navigatorContainer.height.coerceAtLeast(1).toFloat()
                 pendingPausedTapJob?.cancel()
-                pendingPausedTapJob = lifecycleScope.launch {
-                    delay(TeleprompterMath.DOUBLE_TAP_TIMEOUT_MS)
-                    if (teleprompterStatus == TeleprompterStatus.Paused &&
-                        !controlsVisible &&
-                        panel == ReaderPanel.None &&
-                        tapXFraction in 0.2f..0.8f
-                    ) {
-                        controlsVisible = true
-                        syncOverlayVisibility()
-                        syncTeleprompterDriver()
+                if (tapYFraction <= 0.14f) {
+                    pendingPausedTapJob = lifecycleScope.launch {
+                        delay(TeleprompterMath.DOUBLE_TAP_TIMEOUT_MS)
+                        if (teleprompterStatus == TeleprompterStatus.Paused &&
+                            !controlsVisible &&
+                            panel == ReaderPanel.None
+                        ) {
+                            teleprompterSettingsOpen = false
+                            controlsVisible = true
+                            syncOverlayVisibility()
+                            syncTeleprompterDriver()
+                        }
                     }
                 }
             }
@@ -1368,6 +1486,7 @@ class BookReaderActivity : FragmentActivity() {
 
     override fun onDestroy() {
         if (::teleprompterDriver.isInitialized) teleprompterDriver.stop()
+        if (::pageTurnOverlay.isInitialized) pageTurnOverlay.release()
         pendingPausedTapJob?.cancel()
         teleprompterHintJob?.cancel()
         saveJob?.cancel()

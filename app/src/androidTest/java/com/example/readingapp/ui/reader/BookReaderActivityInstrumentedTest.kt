@@ -489,6 +489,63 @@ class BookReaderActivityInstrumentedTest {
         }
     }
 
+    @Test
+    fun pagedModeBlocksTeleprompterAndTurnsPagesWithCleanMenuDismiss() = runBlocking {
+        val id = "epub-paged-mode-it-${System.currentTimeMillis()}"
+        val file = File(context.filesDir, "$id.epub")
+        createEpub(file)
+        val preferences = com.example.readingapp.ReaderPreferences(context)
+        val previousScrollPref = preferences.continuousScroll.first()
+        preferences.setContinuousScroll(false)
+        dao.put(Book(id, "Paged EPUB fixture", "", file.absolutePath, "epub"))
+        try {
+            val scenario = ActivityScenario.launch<BookReaderActivity>(
+                Intent(context, BookReaderActivity::class.java).putExtra(BookReaderActivity.EXTRA_BOOK_ID, id)
+            )
+            try {
+                val fragment = awaitFragment(scenario)
+                val webView = awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                val overlay = awaitView<ComposeView>(scenario) { it is ComposeView && it.visibility == View.GONE }
+                val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+
+                // Tap center -> reveal menu; verify "Páginas" badge is visible and "Auto" is disabled
+                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                waitFor { visibilityOf(overlay) == View.VISIBLE }
+                val pagedBadge = context.getString(com.example.readingapp.R.string.reader_mode_badge_paged)
+                waitFor { device.findObject(By.text(pagedBadge)) != null }
+                val autoLabel = context.getString(com.example.readingapp.R.string.reader_action_teleprompter)
+                val autoObj = device.findObject(By.text(autoLabel))
+                assertNotNull("Expected Auto button in shelf", autoObj)
+                // Tapping disabled Auto must keep controls open and not enter teleprompter
+                autoObj.click()
+                Thread.sleep(200)
+                assertEquals(View.VISIBLE, visibilityOf(overlay))
+
+                // Tap right edge WHILE menu is open -> must dismiss menu instead of turning page
+                dispatchTapThroughWindow(scenario, webView, .90f, .5f)
+                waitFor { visibilityOf(overlay) == View.GONE }
+                assertTrue("Expected edge tap while menu open to stay on chapter1", currentHref(fragment).contains("chapter1"))
+
+                // Now with menu closed, tap right edge -> turns to chapter2 with page-turn overlay
+                repeat(3) {
+                    if (!currentHref(fragment).contains("chapter2")) {
+                        dispatchTapThroughWindow(scenario, webView, .90f, .5f)
+                        waitBriefly { currentHref(fragment).contains("chapter2") }
+                    }
+                }
+                waitFor { currentHref(fragment).contains("chapter2") }
+                assertTrue(currentHref(fragment).contains("chapter2"))
+                scenario.close()
+            } finally {
+                runCatching { scenario.close() }
+            }
+        } finally {
+            preferences.setContinuousScroll(previousScrollPref)
+            dao.deleteById(id)
+            file.delete()
+        }
+    }
+
     private fun createPdf(file: File, pageCount: Int = 2) {
         val pdf = PdfDocument()
         try {

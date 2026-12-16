@@ -138,6 +138,8 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     private val teleprompterDoubleTapResumeKey = booleanPreferencesKey("teleprompter_double_tap_resume")
     private val teleprompterSwipeResumeKey = booleanPreferencesKey("teleprompter_swipe_resume")
     private val teleprompterGuideKey = booleanPreferencesKey("teleprompter_guide")
+    private val pageTurnAnimationKey = stringPreferencesKey("page_turn_animation")
+    private val volumeKeyPageTurnKey = booleanPreferencesKey("volume_key_page_turn")
     private val catalogProvidersKey = stringPreferencesKey("catalog_providers")
     private val libgenDisclaimerVersionKey = intPreferencesKey("libgen_disclaimer_version")
     private val libgenDisclaimerAcceptedAtKey = longPreferencesKey("libgen_disclaimer_accepted_at")
@@ -187,6 +189,8 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
             teleprompterDoubleTapToResume = prefs[teleprompterDoubleTapResumeKey] ?: true,
             teleprompterSwipeToResume = prefs[teleprompterSwipeResumeKey] ?: true,
             teleprompterGuideEnabled = prefs[teleprompterGuideKey] ?: true,
+            pageTurnAnimation = prefs[pageTurnAnimationKey] ?: "curl",
+            volumeKeyPageTurn = prefs[volumeKeyPageTurnKey] ?: false,
         )
     }.distinctUntilChanged()
 
@@ -212,6 +216,8 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     suspend fun setTeleprompterDoubleTapToResume(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[teleprompterDoubleTapResumeKey] = value } } }
     suspend fun setTeleprompterSwipeToResume(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[teleprompterSwipeResumeKey] = value } } }
     suspend fun setTeleprompterGuideEnabled(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[teleprompterGuideKey] = value } } }
+    suspend fun setPageTurnAnimation(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[pageTurnAnimationKey] = value } } }
+    suspend fun setVolumeKeyPageTurn(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[volumeKeyPageTurnKey] = value } } }
     suspend fun resetReadingTypography() {
         dataStore.updateData { stored ->
             stored.toMutablePreferences().apply {
@@ -281,6 +287,8 @@ data class ReaderSettingsSnapshot(
     val teleprompterDoubleTapToResume: Boolean = true,
     val teleprompterSwipeToResume: Boolean = true,
     val teleprompterGuideEnabled: Boolean = true,
+    val pageTurnAnimation: String = "curl",
+    val volumeKeyPageTurn: Boolean = false,
 )
 
 data class ReaderTheme(val background: Long, val foreground: Long)
