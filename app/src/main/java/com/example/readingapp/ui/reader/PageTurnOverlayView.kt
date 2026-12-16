@@ -105,8 +105,8 @@ internal object PageTurnGeometry {
         if (height <= 0f) return PageCurlAnchorMode.BOTTOM_CORNER
         val fraction = (startY / height).coerceIn(0f, 1f)
         return when {
-            fraction < 0.33f -> PageCurlAnchorMode.TOP_CORNER
-            fraction > 0.67f -> PageCurlAnchorMode.BOTTOM_CORNER
+            fraction < 0.28f -> PageCurlAnchorMode.TOP_CORNER
+            fraction > 0.72f -> PageCurlAnchorMode.BOTTOM_CORNER
             else -> PageCurlAnchorMode.MIDDLE_EDGE
         }
     }
@@ -272,10 +272,7 @@ internal object PageTurnGeometry {
 internal class PageTurnOverlayView(context: Context) : View(context) {
     private val density = context.resources.displayMetrics.density
     private val maxCastShadowPx = 46f * density
-    private val maxMiddleCurlPx = 54f * density
-    private val maxMiddleShadowPx = 34f * density
-    private val maxMiddleBowPx = 38f * density
-    private val maxMiddleLeanPx = 32f * density
+    private val maxSheetShadowPx = 40f * density
     private val slideShadowPx = 28f * density
 
     private var snapshot: Bitmap? = null
@@ -302,12 +299,15 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
     // Pre-allocated drawing primitives (zero allocation per frame in onDraw).
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val ghostBackPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 56 }
-    private val gentleGhostBackPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 34 }
     private val paperFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val backShadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val gentleBackShadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val ambientRevealPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val castShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val frontCreaseShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val sheetRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * density
+    }
     private val edgeHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.1f * density
@@ -335,19 +335,6 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         0f, 0f, 1f, 0f,
         intArrayOf(0x6E000000, 0x20000000, 0x26FFFFFF, 0x1E000000, 0x4E000000),
         floatArrayOf(0f, 0.24f, 0.54f, 0.82f, 1f),
-        Shader.TileMode.CLAMP,
-    )
-    // Soft matte paper shading for middle-edge drags (gentle lifted lip instead of a rolled tube).
-    private val lightGentleLiftShader = LinearGradient(
-        0f, 0f, 1f, 0f,
-        intArrayOf(0x1E000000, 0x05000000, 0x18FFFFFF, 0x06000000, 0x12000000),
-        floatArrayOf(0f, 0.24f, 0.56f, 0.84f, 1f),
-        Shader.TileMode.CLAMP,
-    )
-    private val darkGentleLiftShader = LinearGradient(
-        0f, 0f, 1f, 0f,
-        intArrayOf(0x42000000, 0x12000000, 0x18FFFFFF, 0x10000000, 0x2C000000),
-        floatArrayOf(0f, 0.24f, 0.56f, 0.84f, 1f),
         Shader.TileMode.CLAMP,
     )
     private val lightCastShadowShader = LinearGradient(
@@ -600,12 +587,11 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         paperBackColor = blendPaperBackColor(paperBgArgb, lightTheme)
         paperFillPaint.color = paperBackColor
         backShadePaint.shader = if (lightTheme) lightBackCurlShader else darkBackCurlShader
-        gentleBackShadePaint.shader = if (lightTheme) lightGentleLiftShader else darkGentleLiftShader
         castShadowPaint.shader = if (lightTheme) lightCastShadowShader else darkCastShadowShader
         frontCreaseShadowPaint.shader = frontCreaseShader
         edgeHighlightPaint.color = if (lightTheme) 0x36000000 else 0x34FFFFFF
+        sheetRimPaint.color = if (lightTheme) 0x22000000 else 0x28FFFFFF
         ghostBackPaint.alpha = if (lightTheme) 56 else 48
-        gentleGhostBackPaint.alpha = if (lightTheme) 34 else 28
     }
 
     private fun captureSnapshot(sourceView: View, fallbackBgArgb: Int): Boolean {
@@ -668,132 +654,59 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
     }
 
     /**
-     * Natural, gracefully curved paperback turn when dragging from the middle vertical band.
-     * Curves forward around the thumb's vertical position with a subtle diagonal lean and a
-     * tapered matte paper lip — never a straight vertical bar and never a heavy rolled tube.
+     * Tactile physical-sheet glide when dragging horizontally from the middle of the page
+     * (Apple Books / Kindle real-sheet style): no rolled cylinder — the top sheet lifts and
+     * glides cleanly off the page below with ambient light reveal, crisp paper-thickness rim,
+     * and a soft multi-stop cast drop shadow onto the live underlying page.
      */
     private fun drawMiddleEdgeCurl(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {
         val p = progress.coerceIn(0f, 1f)
-        val foldX = when (activeDirection) {
-            PageTurnDirection.FORWARD -> w * (1f - p)
+        val arch = sin(p * Math.PI).toFloat().coerceIn(0f, 1f)
+        val shadowW = minOf(w * 0.11f, maxSheetShadowPx) * (0.25f + 0.75f * arch)
+        val dx = when (activeDirection) {
+            PageTurnDirection.FORWARD -> -w * p
             PageTurnDirection.BACKWARD -> w * p
         }
-        val arch = sin(p * Math.PI).toFloat().coerceIn(0f, 1f)
-        val lipCenterW = minOf(w * 0.105f, maxMiddleCurlPx) * arch
-        val lipEdgeW = lipCenterW * 0.56f
-        val shadowW = minOf(w * 0.09f, maxMiddleShadowPx) * arch
-        val bowPx = minOf(w * 0.10f, maxMiddleBowPx) * arch
+        val edgeX = if (activeDirection == PageTurnDirection.FORWARD) w + dx else dx
 
-        // Subtle natural diagonal lean based on whether the thumb is slightly above or below center.
-        val thumbY = currentRawTouchY.coerceIn(h * 0.18f, h * 0.82f)
-        val verticalBias = ((thumbY - h * 0.5f) / (h * 0.35f)).coerceIn(-1f, 1f)
-        val bowDir = if (activeDirection == PageTurnDirection.FORWARD) -1f else 1f
-        val leanPx = verticalBias * maxMiddleLeanPx * arch
-
-        // Top and bottom endpoints of the curved fold line (leaning smoothly toward the active side).
-        val topFoldX = foldX - bowDir * leanPx
-        val bottomFoldX = foldX + bowDir * leanPx
-        val controlX = foldX + bowDir * bowPx
-
-        // Curved front-page clip path (text stays 100% straight and readable).
-        pathFoldRegion.rewind()
-        if (activeDirection == PageTurnDirection.FORWARD) {
-            pathFoldRegion.moveTo(-w * 0.25f, 0f)
-            pathFoldRegion.lineTo(topFoldX, 0f)
-            pathFoldRegion.quadTo(controlX, thumbY, bottomFoldX, h)
-            pathFoldRegion.lineTo(-w * 0.25f, h)
-            pathFoldRegion.close()
-        } else {
-            pathFoldRegion.moveTo(w * 1.25f, 0f)
-            pathFoldRegion.lineTo(topFoldX, 0f)
-            pathFoldRegion.quadTo(controlX, thumbY, bottomFoldX, h)
-            pathFoldRegion.lineTo(w * 1.25f, h)
-            pathFoldRegion.close()
-        }
-
-        val edgeStillVisible = (activeDirection == PageTurnDirection.FORWARD && maxOf(topFoldX, bottomFoldX, controlX) > 0.5f) ||
-            (activeDirection == PageTurnDirection.BACKWARD && minOf(topFoldX, bottomFoldX, controlX) < w - 0.5f)
-
-        // 1. Outgoing flat page clipped cleanly to the curved fold arc.
-        if (edgeStillVisible) {
-            val frontSave = canvas.save()
-            canvas.clipPath(pathFoldRegion)
-            canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
-            if (lipCenterW > 1f) {
-                val creaseW = (lipCenterW * 0.42f).coerceIn(6f * density, 20f * density)
-                val creaseCenter = (topFoldX + controlX * 2f + bottomFoldX) * 0.25f
-                shaderMatrix.reset()
-                shaderMatrix.setScale(creaseW, 1f)
-                shaderMatrix.postTranslate(creaseCenter - creaseW * 0.5f, 0f)
-                frontCreaseShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-                canvas.drawRect(0f, 0f, w, h, frontCreaseShadowPaint)
+        // 1. Subtle ambient light-occlusion veil over the newly uncovered page underneath
+        //    (brightens smoothly as the top sheet glides away, giving real physical depth).
+        val maxOcclusionAlpha = if (isLightTheme) 0.13f else 0.24f
+        val occlusionAlpha = ((1f - p) * maxOcclusionAlpha * 255f).roundToInt().coerceIn(0, 255)
+        if (occlusionAlpha > 1) {
+            ambientRevealPaint.color = Color.argb(occlusionAlpha, 0, 0, 0)
+            if (activeDirection == PageTurnDirection.FORWARD && edgeX < w) {
+                canvas.drawRect(edgeX.coerceAtLeast(0f), 0f, w, h, ambientRevealPaint)
+            } else if (activeDirection == PageTurnDirection.BACKWARD && edgeX > 0f) {
+                canvas.drawRect(0f, 0f, edgeX.coerceAtMost(w), h, ambientRevealPaint)
             }
-            canvas.restoreToCount(frontSave)
         }
 
-        // 2. Curved drop shadow cast directly onto the live next/previous page underneath.
-        if (shadowW > 0.5f && edgeStillVisible) {
-            val shadowSave = canvas.save()
-            canvas.clipOutPath(pathFoldRegion)
-            val shadowOriginX = (topFoldX + controlX * 2f + bottomFoldX) * 0.25f
-            val leanAngleDeg = Math.toDegrees(atan2((bottomFoldX - topFoldX).toDouble(), h.toDouble())).toFloat()
+        // 2. Soft physical drop shadow cast by the gliding top sheet onto the page below.
+        if (shadowW > 0.5f && edgeX in 0.5f..(w - 0.5f)) {
             shaderMatrix.reset()
             shaderMatrix.setScale(shadowW, 1f)
             if (activeDirection == PageTurnDirection.FORWARD) {
-                shaderMatrix.postRotate(-leanAngleDeg)
+                shaderMatrix.postTranslate(edgeX, 0f)
+                castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
+                canvas.drawRect(edgeX, 0f, (edgeX + shadowW).coerceAtMost(w), h, castShadowPaint)
             } else {
-                shaderMatrix.postRotate(180f - leanAngleDeg)
+                shaderMatrix.postRotate(180f)
+                shaderMatrix.postTranslate(edgeX, 0f)
+                castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
+                canvas.drawRect((edgeX - shadowW).coerceAtLeast(0f), 0f, edgeX, h, castShadowPaint)
             }
-            shaderMatrix.postTranslate(shadowOriginX, thumbY)
-            castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-            canvas.drawRect(0f, 0f, w, h, castShadowPaint)
-            canvas.restoreToCount(shadowSave)
         }
 
-        // 3. Tapered matte turned paper lip: widest right under the thumb, narrower at top/bottom.
-        if (lipCenterW > 0.5f && edgeStillVisible) {
-            val topInnerX = topFoldX + bowDir * lipEdgeW
-            val bottomInnerX = bottomFoldX + bowDir * lipEdgeW
-            val controlInnerX = controlX + bowDir * lipCenterW
-
-            pathBackFace.rewind()
-            pathBackFace.moveTo(topFoldX, 0f)
-            pathBackFace.quadTo(controlX, thumbY, bottomFoldX, h)
-            pathBackFace.lineTo(bottomInnerX, h)
-            pathBackFace.quadTo(controlInnerX, thumbY, topInnerX, 0f)
-            pathBackFace.close()
-
-            val backSave = canvas.save()
-            canvas.clipPath(pathBackFace)
-            canvas.drawRect(0f, 0f, w, h, paperFillPaint)
-
-            // Subtle mirrored reverse-side text aligned to the curved fold.
-            val reflectAxisX = (topFoldX + controlX * 2f + bottomFoldX) * 0.25f
-            bitmapToViewMatrix.reset()
-            bitmapToViewMatrix.setScale(-w / bmp.width.toFloat(), h / bmp.height.toFloat())
-            bitmapToViewMatrix.postTranslate(reflectAxisX * 2f, 0f)
-            canvas.drawBitmap(bmp, bitmapToViewMatrix, gentleGhostBackPaint)
-
-            // Soft matte paper shading following the tapered lip.
-            val leanAngleDeg = Math.toDegrees(atan2((bottomFoldX - topFoldX).toDouble(), h.toDouble())).toFloat()
-            shaderMatrix.reset()
-            shaderMatrix.setScale(lipCenterW.coerceAtLeast(1f), 1f)
-            if (activeDirection == PageTurnDirection.FORWARD) {
-                shaderMatrix.postRotate(180f - leanAngleDeg)
-            } else {
-                shaderMatrix.postRotate(-leanAngleDeg)
-            }
-            shaderMatrix.postTranslate(reflectAxisX, thumbY)
-            gentleBackShadePaint.shader?.setLocalMatrix(shaderMatrix)
-            canvas.drawRect(0f, 0f, w, h, gentleBackShadePaint)
-            canvas.restoreToCount(backSave)
-
-            // Delicate curved edge outline along the lifted sheet border.
-            pathEdgeOutline.rewind()
-            pathEdgeOutline.moveTo(topInnerX, 0f)
-            pathEdgeOutline.quadTo(controlInnerX, thumbY, bottomInnerX, h)
-            canvas.drawPath(pathEdgeOutline, edgeHighlightPaint)
+        // 3. The gliding physical top sheet itself — crisp, upright, with subtle paper-edge rim.
+        val sheetSave = canvas.save()
+        canvas.translate(dx, 0f)
+        canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
+        if (edgeX in 0.5f..(w - 0.5f)) {
+            val rimX = if (activeDirection == PageTurnDirection.FORWARD) w - 0.5f * density else 0.5f * density
+            canvas.drawLine(rimX, 0f, rimX, h, sheetRimPaint)
         }
+        canvas.restoreToCount(sheetSave)
     }
 
     private fun drawBezierBookCurl(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {
