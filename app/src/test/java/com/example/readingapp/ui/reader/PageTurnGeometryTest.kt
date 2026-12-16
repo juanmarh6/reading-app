@@ -98,7 +98,8 @@ class PageTurnGeometryTest {
     fun middleZoneSelectsMiddleEdgeModeAndTracksSmoothlyFromCenter() {
         assertEquals(PageCurlAnchorMode.TOP_CORNER, PageTurnGeometry.anchorModeForY(200f, 2000f))
         assertEquals(PageCurlAnchorMode.MIDDLE_EDGE, PageTurnGeometry.anchorModeForY(900f, 2000f))
-        assertEquals(PageCurlAnchorMode.BOTTOM_CORNER, PageTurnGeometry.anchorModeForY(1200f, 2000f))
+        assertEquals(PageCurlAnchorMode.MIDDLE_EDGE, PageTurnGeometry.anchorModeForY(1200f, 2000f))
+        assertEquals(PageCurlAnchorMode.BOTTOM_CORNER, PageTurnGeometry.anchorModeForY(1500f, 2000f))
         assertEquals(PageCurlAnchorMode.BOTTOM_CORNER, PageTurnGeometry.anchorModeForY(1700f, 2000f))
 
         // Dragging from center (500px on 1000px width) starts cleanly at 0 progress with zero jump

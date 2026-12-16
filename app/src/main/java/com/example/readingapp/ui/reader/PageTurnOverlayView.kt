@@ -108,8 +108,8 @@ internal object PageTurnGeometry {
         if (height <= 0f) return PageCurlAnchorMode.BOTTOM_CORNER
         val fraction = (startY / height).coerceIn(0f, 1f)
         return when {
-            fraction < 0.32f -> PageCurlAnchorMode.TOP_CORNER
-            fraction >= 0.58f -> PageCurlAnchorMode.BOTTOM_CORNER
+            fraction < 0.26f -> PageCurlAnchorMode.TOP_CORNER
+            fraction >= 0.68f -> PageCurlAnchorMode.BOTTOM_CORNER
             else -> PageCurlAnchorMode.MIDDLE_EDGE
         }
     }
@@ -223,9 +223,9 @@ internal object PageTurnGeometry {
         if (abs(fx - ax) < 2f) {
             ax = if (fx > safeW * 0.5f) fx - 2f else fx + 2f
         }
-        // Keep the lifted corner inside the physical paper-lift cone so mid-height drags stay smooth.
+        // Keep the lifted corner inside the physical paper-lift cone with immediate visible pick-up.
         val dxTotal = abs(fx - ax)
-        val maxDy = minOf(safeH * 0.44f, dxTotal * 0.72f + 24f)
+        val maxDy = minOf(safeH * 0.46f, dxTotal * 0.82f + 48f)
         ay = if (fy > safeH * 0.5f) {
             ay.coerceAtLeast(fy - maxDy)
         } else {
@@ -576,9 +576,12 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         currentRawTouchY = touchY
         val dragNorm = PageTurnGeometry.dragProgressFromStart(dragStartX, touchX, w, activeDirection)
         progress = dragNorm.coerceIn(0f, 1f)
+        // Smooth immediate corner pick-up so corner drags never feel dead near the edge.
+        val cornerRamp = (dragNorm / 0.06f).coerceIn(0f, 1f)
+        val cornerSweep = (dragNorm * 1.45f + 0.06f * cornerRamp) * w
         currentTouchX = when (activeDirection) {
-            PageTurnDirection.FORWARD -> w - dragNorm * (w * 1.45f)
-            PageTurnDirection.BACKWARD -> dragNorm * (w * 1.45f)
+            PageTurnDirection.FORWARD -> w - cornerSweep
+            PageTurnDirection.BACKWARD -> cornerSweep
         }
         currentTouchY = touchY.coerceIn(2f, h - 2f)
     }
