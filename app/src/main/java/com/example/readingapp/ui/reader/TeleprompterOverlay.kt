@@ -33,6 +33,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -77,6 +78,7 @@ internal fun TeleprompterOverlayLayer(
     controlsVisible: Boolean,
     panelOpen: Boolean,
     settingsOpen: Boolean,
+    guideYFraction: Float,
     statusHint: String?,
     onTogglePlayPause: () -> Unit,
     onSpeedLiveChange: (Float) -> Unit,
@@ -87,6 +89,7 @@ internal fun TeleprompterOverlayLayer(
     onSwipeToResumeChange: (Boolean) -> Unit,
     onGuideEnabledChange: (Boolean) -> Unit,
     onToggleSettings: (Boolean) -> Unit,
+    onOpenReaderMenu: () -> Unit,
     onExit: () -> Unit,
 ) {
     if (status == TeleprompterStatus.Off) return
@@ -116,7 +119,7 @@ internal fun TeleprompterOverlayLayer(
             enter = enterFade,
             exit = exitFade,
         ) {
-            TeleprompterReadingGuide(chrome = chrome)
+            TeleprompterReadingGuide(chrome = chrome, yFraction = guideYFraction)
         }
 
         // Compact live-preview settings card — leaves upper screen open so user feels speed live.
@@ -200,6 +203,7 @@ internal fun TeleprompterOverlayLayer(
                         onSpeedStep(delta)
                     },
                     onOpenSettings = { onToggleSettings(true) },
+                    onOpenReaderMenu = onOpenReaderMenu,
                     onExit = onExit,
                 )
             }
@@ -251,9 +255,13 @@ internal fun TeleprompterOverlayLayer(
 }
 
 @Composable
-private fun TeleprompterReadingGuide(chrome: ReaderChrome) {
+private fun TeleprompterReadingGuide(chrome: ReaderChrome, yFraction: Float) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val topOffset = maxHeight * 0.30f
+        val clampedFraction = yFraction.coerceIn(
+            TeleprompterMath.GUIDE_REST_FRACTION,
+            TeleprompterMath.GUIDE_END_FRACTION,
+        )
+        val topOffset = (maxHeight * clampedFraction).coerceAtMost((maxHeight - 56.dp).coerceAtLeast(0.dp))
         Box(
             Modifier
                 .fillMaxWidth()
@@ -295,6 +303,7 @@ private fun TeleprompterFloatingBar(
     onTogglePlayPause: () -> Unit,
     onSpeedStep: (Int) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenReaderMenu: () -> Unit,
     onExit: () -> Unit,
 ) {
     val isPlaying = status == TeleprompterStatus.Playing
@@ -389,7 +398,7 @@ private fun TeleprompterFloatingBar(
             // Open full live-preview teleprompter config
             IconButton(
                 onClick = onOpenSettings,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(38.dp),
             ) {
                 Icon(
                     Icons.Filled.Settings,
@@ -399,10 +408,23 @@ private fun TeleprompterFloatingBar(
                 )
             }
 
+            // Explicitly open the full reader menu without tap ambiguity
+            IconButton(
+                onClick = onOpenReaderMenu,
+                modifier = Modifier.size(38.dp),
+            ) {
+                Icon(
+                    Icons.Filled.Menu,
+                    contentDescription = stringResource(R.string.teleprompter_open_reader_menu),
+                    tint = chrome.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+
             // Exit teleprompter mode
             IconButton(
                 onClick = onExit,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(38.dp),
             ) {
                 Icon(
                     Icons.Filled.Close,

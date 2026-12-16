@@ -255,4 +255,24 @@ class TeleprompterControllerTest {
         classifier.onDown(300f, 500f, 1600L, TeleprompterStatus.Paused)
         assertEquals(TeleprompterGestureEffect.None, classifier.onUp(300f, 500f, 1640L, disabledConfig))
     }
+
+    @Test
+    fun guideSweepAdvancesProportionallyAndClampsAtEndOfPage() {
+        val viewportHeight = 1000f
+        var fraction = TeleprompterMath.GUIDE_REST_FRACTION
+        // Moving 200px down a 1000px viewport should move the guide by +0.20 (0.30 -> 0.50)
+        fraction = TeleprompterMath.advanceGuideFraction(fraction, deltaPx = 200f, viewportHeightPx = viewportHeight)
+        assertEquals(0.50f, fraction, 0.001f)
+
+        // Moving another 500px should clamp cleanly at GUIDE_END_FRACTION (0.90)
+        fraction = TeleprompterMath.advanceGuideFraction(fraction, deltaPx = 500f, viewportHeightPx = viewportHeight)
+        assertEquals(TeleprompterMath.GUIDE_END_FRACTION, fraction, 0.001f)
+
+        // Runway height aligns the last line of a chapter with the resting reading guide band (~30-36%)
+        val finalLineViewportPercent = 100 - TeleprompterMath.EPUB_RUNWAY_VH
+        assertTrue(
+            "Expected last line ($finalLineViewportPercent%) to land inside reading guide band (30..36%)",
+            finalLineViewportPercent in 30..36,
+        )
+    }
 }

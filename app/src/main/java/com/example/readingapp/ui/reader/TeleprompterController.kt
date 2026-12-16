@@ -35,6 +35,45 @@ internal object TeleprompterMath {
     const val RESUME_SWIPE_THRESHOLD_DP = 22f
     const val TAP_MAX_DURATION_MS = 450L
     const val DOUBLE_TAP_TIMEOUT_MS = 320L
+    const val GUIDE_REST_FRACTION = 0.30f
+    const val GUIDE_END_FRACTION = 0.90f
+    const val EPUB_RUNWAY_VH = 68
+
+    const val EPUB_INJECT_RUNWAY_JS = """(function(){
+        var id='lectura-teleprompter-runway';
+        var el=document.getElementById(id);
+        if(!el&&document.body){
+            el=document.body.namespaceURI
+                ?document.createElementNS(document.body.namespaceURI,'div')
+                :document.createElement('div');
+            el.id=id;
+            el.setAttribute('aria-hidden','true');
+            el.style.cssText='display:block;width:1px;height:${EPUB_RUNWAY_VH}vh;margin:0;padding:0;border:0;pointer-events:none;visibility:hidden;';
+            document.body.appendChild(el);
+            return 'added';
+        }
+        return el?'present':'no-body';
+    })();"""
+
+    const val EPUB_REMOVE_RUNWAY_JS = """(function(){
+        var el=document.getElementById('lectura-teleprompter-runway');
+        if(el&&el.parentNode){el.parentNode.removeChild(el);}
+    })();"""
+
+    /**
+     * Advances the reading focus guide smoothly downward across remaining unscrollable content
+     * (such as the final page of a PDF or a fixed-layout EPUB) at the exact teleprompter pace.
+     */
+    fun advanceGuideFraction(
+        currentFraction: Float,
+        deltaPx: Float,
+        viewportHeightPx: Float,
+        targetFraction: Float = GUIDE_END_FRACTION,
+    ): Float {
+        if (deltaPx <= 0f || viewportHeightPx <= 0f) return currentFraction.coerceIn(GUIDE_REST_FRACTION, targetFraction)
+        val next = currentFraction + (deltaPx / viewportHeightPx)
+        return next.coerceIn(GUIDE_REST_FRACTION, targetFraction)
+    }
 
     fun clampSpeed(dpPerSec: Float): Float =
         dpPerSec.coerceIn(MIN_SPEED_DP_PER_SEC, MAX_SPEED_DP_PER_SEC)
@@ -361,12 +400,12 @@ internal class TeleprompterScrollDriver(
  * Readium's R2ViewPager preloads neighboring spine items off-screen, so picking the visible
  * WebView closest to the container's horizontal center guarantees we scroll the active chapter.
  */
-internal fun findActiveEpubWebView(root: View?): WebView? {
-    if (root == null) return null
-    val candidates = mutableListOf<WebView>()
+internal fun collectAttachedWebViews(root: View?): List<WebView> {
+    if (root == null) return emptyList()
+    val result = mutableListOf<WebView>()
     fun collect(view: View) {
-        if (view is WebView && view.isShown && view.width > 0 && view.height > 0) {
-            candidates += view
+        if (view is WebView) {
+            result += view
         } else if (view is ViewGroup) {
             for (i in 0 until view.childCount) {
                 collect(view.getChildAt(i))
@@ -374,6 +413,12 @@ internal fun findActiveEpubWebView(root: View?): WebView? {
         }
     }
     collect(root)
+    return result
+}
+
+internal fun findActiveEpubWebView(root: View?): WebView? {
+    if (root == null) return null
+    val candidates = collectAttachedWebViews(root).filter { it.isShown && it.width > 0 && it.height > 0 }
     if (candidates.isEmpty()) return null
     if (candidates.size == 1) return candidates.first()
 
