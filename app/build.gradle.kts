@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.readingapp"
         minSdk = 26
         targetSdk = 35
-        versionCode = 502
-        versionName = "0.5.2"
+        versionCode = 600
+        versionName = "0.6.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures {
