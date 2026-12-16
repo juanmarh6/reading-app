@@ -189,8 +189,10 @@ class BookReaderActivity : FragmentActivity() {
             )
             setInteractivePageTurnCallbacks(
                 isEnabled = {
+                    val isPdfZoomed = book?.format.equals("pdf", ignoreCase = true) && (pdfView?.zoom ?: 1f) > 1.05f
                     status == ReaderStatus.Ready &&
                         isPagedMode &&
+                        !isPdfZoomed &&
                         !reduceMotion &&
                         !controlsVisible &&
                         panel == ReaderPanel.None &&
@@ -1657,6 +1659,7 @@ class BookReaderActivity : FragmentActivity() {
 
 internal class PinchGestureContainer(context: android.content.Context) : FrameLayout(context) {
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val pageDragTriggerSlop = (touchSlop * 0.55f).coerceAtLeast(8f)
     private val density = context.resources.displayMetrics.density
     private var pinchEnabled: (() -> Boolean)? = null
     private var onScale: ((Float) -> Unit)? = null
@@ -1738,7 +1741,9 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
                     if (!dragCaptured && event.pointerCount == 1) {
                         val dx = event.x - dragDownX
                         val dy = event.y - dragDownY
-                        if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.15f) {
+                        // Trigger before Readium/PDFView's own touchSlop and allow diagonal corner drags
+                        // so paged mode never accidentally falls back to a flat native swipe.
+                        if (abs(dx) > pageDragTriggerSlop && abs(dx) > abs(dy) * 0.55f) {
                             val dir = if (dx < 0f) PageTurnDirection.FORWARD else PageTurnDirection.BACKWARD
                             if (onPageTurnBegin?.invoke(dir, dragDownX, dragDownY, event.x, event.y) == true) {
                                 dragCaptured = true
@@ -1750,6 +1755,9 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
                                 return true
                             } else {
                                 dragTracking = false
+                                val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                                try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+                                return true
                             }
                         }
                     } else if (dragCaptured) {

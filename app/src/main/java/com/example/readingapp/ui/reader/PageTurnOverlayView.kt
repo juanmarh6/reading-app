@@ -272,9 +272,10 @@ internal object PageTurnGeometry {
 internal class PageTurnOverlayView(context: Context) : View(context) {
     private val density = context.resources.displayMetrics.density
     private val maxCastShadowPx = 46f * density
-    private val maxMiddleCurlPx = 44f * density
-    private val maxMiddleShadowPx = 30f * density
-    private val maxMiddleBowPx = 10f * density
+    private val maxMiddleCurlPx = 54f * density
+    private val maxMiddleShadowPx = 34f * density
+    private val maxMiddleBowPx = 38f * density
+    private val maxMiddleLeanPx = 32f * density
     private val slideShadowPx = 28f * density
 
     private var snapshot: Bitmap? = null
@@ -667,9 +668,9 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
     }
 
     /**
-     * Gentle, natural paper-lift turn when dragging from the middle vertical band of the page.
-     * Keeps flat text upright and crisp while flexing a slender matte paper lip right where the
-     * thumb pulls — avoiding the heavy rolled-scroll look while keeping authentic book depth.
+     * Natural, gracefully curved paperback turn when dragging from the middle vertical band.
+     * Curves forward around the thumb's vertical position with a subtle diagonal lean and a
+     * tapered matte paper lip — never a straight vertical bar and never a heavy rolled tube.
      */
     private fun drawMiddleEdgeCurl(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {
         val p = progress.coerceIn(0f, 1f)
@@ -678,105 +679,119 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
             PageTurnDirection.BACKWARD -> w * p
         }
         val arch = sin(p * Math.PI).toFloat().coerceIn(0f, 1f)
-        val lipW = minOf(w * 0.085f, maxMiddleCurlPx) * arch
-        val shadowW = minOf(w * 0.08f, maxMiddleShadowPx) * arch
-        val bowPx = maxMiddleBowPx * arch
-        val thumbY = currentRawTouchY.coerceIn(h * 0.20f, h * 0.80f)
+        val lipCenterW = minOf(w * 0.105f, maxMiddleCurlPx) * arch
+        val lipEdgeW = lipCenterW * 0.56f
+        val shadowW = minOf(w * 0.09f, maxMiddleShadowPx) * arch
+        val bowPx = minOf(w * 0.10f, maxMiddleBowPx) * arch
+
+        // Subtle natural diagonal lean based on whether the thumb is slightly above or below center.
+        val thumbY = currentRawTouchY.coerceIn(h * 0.18f, h * 0.82f)
+        val verticalBias = ((thumbY - h * 0.5f) / (h * 0.35f)).coerceIn(-1f, 1f)
         val bowDir = if (activeDirection == PageTurnDirection.FORWARD) -1f else 1f
+        val leanPx = verticalBias * maxMiddleLeanPx * arch
+
+        // Top and bottom endpoints of the curved fold line (leaning smoothly toward the active side).
+        val topFoldX = foldX - bowDir * leanPx
+        val bottomFoldX = foldX + bowDir * leanPx
         val controlX = foldX + bowDir * bowPx
 
-        // Curved edge path following a subtle organic paper flex at the thumb's vertical height.
+        // Curved front-page clip path (text stays 100% straight and readable).
         pathFoldRegion.rewind()
         if (activeDirection == PageTurnDirection.FORWARD) {
-            pathFoldRegion.moveTo(0f, 0f)
-            pathFoldRegion.lineTo(foldX, 0f)
-            pathFoldRegion.quadTo(controlX, thumbY, foldX, h)
-            pathFoldRegion.lineTo(0f, h)
+            pathFoldRegion.moveTo(-w * 0.25f, 0f)
+            pathFoldRegion.lineTo(topFoldX, 0f)
+            pathFoldRegion.quadTo(controlX, thumbY, bottomFoldX, h)
+            pathFoldRegion.lineTo(-w * 0.25f, h)
             pathFoldRegion.close()
         } else {
-            pathFoldRegion.moveTo(w, 0f)
-            pathFoldRegion.lineTo(foldX, 0f)
-            pathFoldRegion.quadTo(controlX, thumbY, foldX, h)
-            pathFoldRegion.lineTo(w, h)
+            pathFoldRegion.moveTo(w * 1.25f, 0f)
+            pathFoldRegion.lineTo(topFoldX, 0f)
+            pathFoldRegion.quadTo(controlX, thumbY, bottomFoldX, h)
+            pathFoldRegion.lineTo(w * 1.25f, h)
             pathFoldRegion.close()
         }
 
-        // 1. Outgoing flat page clipped cleanly to the gently flexing edge (text stays 100% upright).
-        if ((activeDirection == PageTurnDirection.FORWARD && foldX > 0.5f) ||
-            (activeDirection == PageTurnDirection.BACKWARD && foldX < w - 0.5f)
-        ) {
+        val edgeStillVisible = (activeDirection == PageTurnDirection.FORWARD && maxOf(topFoldX, bottomFoldX, controlX) > 0.5f) ||
+            (activeDirection == PageTurnDirection.BACKWARD && minOf(topFoldX, bottomFoldX, controlX) < w - 0.5f)
+
+        // 1. Outgoing flat page clipped cleanly to the curved fold arc.
+        if (edgeStillVisible) {
             val frontSave = canvas.save()
             canvas.clipPath(pathFoldRegion)
             canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
-            if (lipW > 1f) {
-                val creaseW = (lipW * 0.45f).coerceIn(6f * density, 18f * density)
+            if (lipCenterW > 1f) {
+                val creaseW = (lipCenterW * 0.42f).coerceIn(6f * density, 20f * density)
+                val creaseCenter = (topFoldX + controlX * 2f + bottomFoldX) * 0.25f
                 shaderMatrix.reset()
                 shaderMatrix.setScale(creaseW, 1f)
-                shaderMatrix.postTranslate(foldX - creaseW * 0.5f, 0f)
+                shaderMatrix.postTranslate(creaseCenter - creaseW * 0.5f, 0f)
                 frontCreaseShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-                canvas.drawRect(foldX - creaseW, 0f, foldX + creaseW, h, frontCreaseShadowPaint)
+                canvas.drawRect(0f, 0f, w, h, frontCreaseShadowPaint)
             }
             canvas.restoreToCount(frontSave)
         }
 
-        // 2. Soft drop shadow cast onto the live next/previous page underneath.
-        if (shadowW > 0.5f && foldX in 0.5f..(w - 0.5f)) {
+        // 2. Curved drop shadow cast directly onto the live next/previous page underneath.
+        if (shadowW > 0.5f && edgeStillVisible) {
             val shadowSave = canvas.save()
             canvas.clipOutPath(pathFoldRegion)
-            val shadowOriginX = foldX + bowDir * (bowPx * 0.5f)
+            val shadowOriginX = (topFoldX + controlX * 2f + bottomFoldX) * 0.25f
+            val leanAngleDeg = Math.toDegrees(atan2((bottomFoldX - topFoldX).toDouble(), h.toDouble())).toFloat()
+            shaderMatrix.reset()
+            shaderMatrix.setScale(shadowW, 1f)
             if (activeDirection == PageTurnDirection.FORWARD) {
-                shaderMatrix.reset()
-                shaderMatrix.setScale(shadowW, 1f)
-                shaderMatrix.postTranslate(shadowOriginX, 0f)
-                castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-                canvas.drawRect(shadowOriginX - bowPx, 0f, (foldX + shadowW).coerceAtMost(w), h, castShadowPaint)
+                shaderMatrix.postRotate(-leanAngleDeg)
             } else {
-                shaderMatrix.reset()
-                shaderMatrix.setScale(shadowW, 1f)
-                shaderMatrix.postRotate(180f)
-                shaderMatrix.postTranslate(shadowOriginX, 0f)
-                castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-                canvas.drawRect((foldX - shadowW).coerceAtLeast(0f), 0f, shadowOriginX + bowPx, h, castShadowPaint)
+                shaderMatrix.postRotate(180f - leanAngleDeg)
             }
+            shaderMatrix.postTranslate(shadowOriginX, thumbY)
+            castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
+            canvas.drawRect(0f, 0f, w, h, castShadowPaint)
             canvas.restoreToCount(shadowSave)
         }
 
-        // 3. Slender, matte lifted paper lip with subtle reverse-side ink (no heavy cylinder roll).
-        if (lipW > 0.5f && foldX in 0.5f..(w - 0.5f)) {
-            val lipInnerX = foldX + bowDir * lipW
-            val lipInnerControlX = controlX + bowDir * lipW
+        // 3. Tapered matte turned paper lip: widest right under the thumb, narrower at top/bottom.
+        if (lipCenterW > 0.5f && edgeStillVisible) {
+            val topInnerX = topFoldX + bowDir * lipEdgeW
+            val bottomInnerX = bottomFoldX + bowDir * lipEdgeW
+            val controlInnerX = controlX + bowDir * lipCenterW
+
             pathBackFace.rewind()
-            pathBackFace.moveTo(foldX, 0f)
-            pathBackFace.quadTo(controlX, thumbY, foldX, h)
-            pathBackFace.lineTo(lipInnerX, h)
-            pathBackFace.quadTo(lipInnerControlX, thumbY, lipInnerX, 0f)
+            pathBackFace.moveTo(topFoldX, 0f)
+            pathBackFace.quadTo(controlX, thumbY, bottomFoldX, h)
+            pathBackFace.lineTo(bottomInnerX, h)
+            pathBackFace.quadTo(controlInnerX, thumbY, topInnerX, 0f)
             pathBackFace.close()
 
             val backSave = canvas.save()
             canvas.clipPath(pathBackFace)
             canvas.drawRect(0f, 0f, w, h, paperFillPaint)
 
-            // Faint mirrored reverse-side ink along the slender turned lip.
+            // Subtle mirrored reverse-side text aligned to the curved fold.
+            val reflectAxisX = (topFoldX + controlX * 2f + bottomFoldX) * 0.25f
             bitmapToViewMatrix.reset()
             bitmapToViewMatrix.setScale(-w / bmp.width.toFloat(), h / bmp.height.toFloat())
-            bitmapToViewMatrix.postTranslate(foldX * 2f, 0f)
+            bitmapToViewMatrix.postTranslate(reflectAxisX * 2f, 0f)
             canvas.drawBitmap(bmp, bitmapToViewMatrix, gentleGhostBackPaint)
 
-            // Matte paper gradient from fold ridge to lifted lip edge.
+            // Soft matte paper shading following the tapered lip.
+            val leanAngleDeg = Math.toDegrees(atan2((bottomFoldX - topFoldX).toDouble(), h.toDouble())).toFloat()
             shaderMatrix.reset()
-            shaderMatrix.setScale(lipW.coerceAtLeast(1f), 1f)
+            shaderMatrix.setScale(lipCenterW.coerceAtLeast(1f), 1f)
             if (activeDirection == PageTurnDirection.FORWARD) {
-                shaderMatrix.postRotate(180f)
+                shaderMatrix.postRotate(180f - leanAngleDeg)
+            } else {
+                shaderMatrix.postRotate(-leanAngleDeg)
             }
-            shaderMatrix.postTranslate(foldX, 0f)
+            shaderMatrix.postTranslate(reflectAxisX, thumbY)
             gentleBackShadePaint.shader?.setLocalMatrix(shaderMatrix)
             canvas.drawRect(0f, 0f, w, h, gentleBackShadePaint)
             canvas.restoreToCount(backSave)
 
-            // Subtle lifted paper edge curve.
+            // Delicate curved edge outline along the lifted sheet border.
             pathEdgeOutline.rewind()
-            pathEdgeOutline.moveTo(lipInnerX, 0f)
-            pathEdgeOutline.quadTo(lipInnerControlX, thumbY, lipInnerX, h)
+            pathEdgeOutline.moveTo(topInnerX, 0f)
+            pathEdgeOutline.quadTo(controlInnerX, thumbY, bottomInnerX, h)
             canvas.drawPath(pathEdgeOutline, edgeHighlightPaint)
         }
     }
