@@ -34,7 +34,7 @@ internal object TeleprompterMath {
     const val DEFAULT_RAMP_MS = 350L
     const val RESUME_SWIPE_THRESHOLD_DP = 22f
     const val TAP_MAX_DURATION_MS = 450L
-    const val DOUBLE_TAP_TIMEOUT_MS = 320L
+    const val DOUBLE_TAP_TIMEOUT_MS = 380L
     const val GUIDE_REST_FRACTION = 0.30f
     const val GUIDE_END_FRACTION = 0.90f
     const val EPUB_RUNWAY_VH = 68

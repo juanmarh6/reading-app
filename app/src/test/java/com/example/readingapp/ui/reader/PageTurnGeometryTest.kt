@@ -93,4 +93,21 @@ class PageTurnGeometryTest {
         assertEquals(PageTurnAnimationStyle.SLIDE, PageTurnAnimationStyle.fromPref("slide"))
         assertEquals(PageTurnAnimationStyle.NONE, PageTurnAnimationStyle.fromPref("none"))
     }
+
+    @Test
+    fun middleZoneSelectsMiddleEdgeModeAndTracksSmoothlyFromCenter() {
+        assertEquals(PageCurlAnchorMode.TOP_CORNER, PageTurnGeometry.anchorModeForY(200f, 2000f))
+        assertEquals(PageCurlAnchorMode.MIDDLE_EDGE, PageTurnGeometry.anchorModeForY(1000f, 2000f))
+        assertEquals(PageCurlAnchorMode.BOTTOM_CORNER, PageTurnGeometry.anchorModeForY(1700f, 2000f))
+
+        // Dragging from center (500px on 1000px width) starts cleanly at 0 progress with zero jump
+        assertEquals(0f, PageTurnGeometry.dragProgressFromStart(500f, 500f, 1000f, PageTurnDirection.FORWARD), 0.001f)
+        val slightDrag = PageTurnGeometry.dragProgressFromStart(500f, 450f, 1000f, PageTurnDirection.FORWARD)
+        assertTrue("Expected smooth slight progress (was $slightDrag)", slightDrag in 0.05f..0.15f)
+        assertEquals(1f, PageTurnGeometry.dragProgressFromStart(500f, 0f, 1000f, PageTurnDirection.FORWARD), 0.001f)
+
+        // Corner fold dragged up toward middle stays well-behaved (ex never shoots to -2000)
+        val fold = PageTurnGeometry.computeBezierFold(1000f, 2000f, 850f, 1000f, 1000f, 2000f)
+        assertTrue("Expected ex to stay inside reasonable page bounds (was ${fold.ex})", fold.ex > 500f)
+    }
 }

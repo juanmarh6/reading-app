@@ -467,9 +467,7 @@ class BookReaderActivityInstrumentedTest {
                     kotlin.math.abs(settledScrollY - pausedScrollY) <= 4)
 
                 // Double-tap -> should resume auto-scrolling immediately
-                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
-                Thread.sleep(80)
-                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                dispatchDoubleTapThroughWindow(scenario, webView, .5f, .5f)
                 val afterDoubleTapScrollY = viewValue { webView.scrollY }
                 waitFor { viewValue { webView.scrollY } > afterDoubleTapScrollY + 40 }
 
@@ -705,6 +703,34 @@ class BookReaderActivityInstrumentedTest {
             dispatchGestureThroughWindow(scenario, pdf, .5f, if (up) .78f else .22f,
                 .5f, if (up) .22f else .78f)
             waitBriefly { viewValue { pdf.currentPage } == targetPage }
+        }
+    }
+
+    private fun dispatchDoubleTapThroughWindow(
+        scenario: ActivityScenario<BookReaderActivity>,
+        target: View,
+        xFraction: Float,
+        yFraction: Float,
+    ) {
+        scenario.onActivity { activity ->
+            val decor = activity.window.decorView
+            val targetLocation = IntArray(2)
+            val decorLocation = IntArray(2)
+            target.getLocationOnScreen(targetLocation)
+            decor.getLocationOnScreen(decorLocation)
+            val x = targetLocation[0] - decorLocation[0] + target.width * xFraction
+            val y = targetLocation[1] - decorLocation[1] + target.height * yFraction
+            fun sendTap() {
+                val downTime = android.os.SystemClock.uptimeMillis()
+                val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
+                try { decor.dispatchTouchEvent(down) } finally { down.recycle() }
+                Thread.sleep(20)
+                val up = MotionEvent.obtain(downTime, android.os.SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0)
+                try { decor.dispatchTouchEvent(up) } finally { up.recycle() }
+            }
+            sendTap()
+            Thread.sleep(80)
+            sendTap()
         }
     }
 
