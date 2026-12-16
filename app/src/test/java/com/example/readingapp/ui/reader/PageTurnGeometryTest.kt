@@ -8,81 +8,109 @@ import kotlin.math.abs
 class PageTurnGeometryTest {
 
     @Test
-    fun bezierFoldPerpendicularBisectorHoldsForBottomRightCorner() {
-        val fold = PageTurnGeometry.computeBezierFold(
-            width = 1000f,
-            height = 2000f,
-            rawAx = 600f,
-            rawAy = 1700f,
-            fx = 1000f,
-            fy = 2000f,
-        )
-        // Vector a -> f = (400, 300); vector g -> e and g -> h must be perpendicular to a -> f.
-        val afX = fold.fx - fold.ax
-        val afY = fold.fy - fold.ay
-        val dotE = afX * (fold.ex - fold.gx) + afY * (fold.ey - fold.gy)
-        val dotH = afX * (fold.hx - fold.gx) + afY * (fold.hy - fold.gy)
-        assertEquals(0f, dotE, 0.5f)
-        assertEquals(0f, dotH, 0.5f)
-        assertEquals(687.5f, fold.ex, 0.5f)
-        assertEquals(2000f, fold.ey, 0.01f)
-        assertEquals(1000f, fold.hx, 0.01f)
-        assertTrue(fold.hy < fold.fy)
-        assertTrue(fold.cx < fold.ex)
-        assertTrue(fold.dx.isFinite() && fold.dy.isFinite() && fold.ix.isFinite() && fold.iy.isFinite())
+    fun foldAngleIsContinuousFromTopCornerThroughMiddleToBottomCorner() {
+        var prevAngle = PageTurnGeometry.computeFoldAngleDeg(0f, 0f, 0.25f)
+        assertTrue("Top corner should tilt strongly negative (was $prevAngle)", prevAngle < -18f)
+        // Step smoothly in 2% increments from top to bottom: zero abrupt jumps anywhere!
+        for (i in 1..50) {
+            val yFrac = i / 50f
+            val angle = PageTurnGeometry.computeFoldAngleDeg(yFrac, 0f, 0.25f)
+            assertTrue("Non-finite angle at y=$yFrac", angle.isFinite())
+            val delta = abs(angle - prevAngle)
+            assertTrue("Abrupt angle jump of $delta° near y=$yFrac", delta < 3.0f)
+            prevAngle = angle
+        }
+        assertTrue("Bottom corner should tilt strongly positive (was $prevAngle)", prevAngle > 18f)
+
+        // Middle drag has subtle organic cant (not rigid 0° ruler, not extreme corner diagonal)
+        val middleAngle = PageTurnGeometry.computeFoldAngleDeg(0.50f, 0f, 0.25f)
+        assertTrue("Middle angle should be gently canted (was $middleAngle)", middleAngle in 2.5f..6.5f)
     }
 
     @Test
-    fun bezierFoldIsSymmetricForBackwardLeftCorner() {
-        val fold = PageTurnGeometry.computeBezierFold(
-            width = 1000f,
-            height = 2000f,
-            rawAx = 400f,
-            rawAy = 1700f,
-            fx = 0f,
-            fy = 2000f,
-        )
-        assertEquals(312.5f, fold.ex, 0.5f)
-        assertTrue(fold.cx > fold.ex)
-        assertTrue(fold.hy < fold.fy)
-        assertTrue(fold.bx.isFinite() && fold.kx.isFinite())
+    fun boundSpineStraightensFoldAngleAsTurnApproachesLeftSpine() {
+        val earlyAngle = abs(PageTurnGeometry.computeFoldAngleDeg(0.90f, 0f, 0.20f))
+        val midAngle = abs(PageTurnGeometry.computeFoldAngleDeg(0.90f, 0f, 0.65f))
+        val lateAngle = abs(PageTurnGeometry.computeFoldAngleDeg(0.90f, 0f, 0.96f))
+        assertTrue("Expected early > mid > late: $earlyAngle, $midAngle, $lateAngle", earlyAngle > midAngle && midAngle > lateAngle)
+        assertTrue("Near spine, fold should be nearly vertical (was $lateAngle°)", lateAngle < 6f)
     }
 
     @Test
-    fun bezierFoldHandlesDegenerateEdgeTouchesWithoutNaN() {
-        val degenerateCases = listOf(
-            Triple(1000f, 2000f, 1000f to 2000f),
-            Triple(500f, 2000f, 1000f to 2000f),
-            Triple(1000f, 1000f, 1000f to 2000f),
-            Triple(-900f, 1999f, 1000f to 2000f),
-            Triple(0f, 0f, 0f to 0f),
-        )
-        for ((ax, ay, corner) in degenerateCases) {
-            val fold = PageTurnGeometry.computeBezierFold(1000f, 2000f, ax, ay, corner.first, corner.second)
-            val allFinite = listOf(
-                fold.ax, fold.ay, fold.ex, fold.ey, fold.hx, fold.hy,
-                fold.cx, fold.cy, fold.jx, fold.jy, fold.bx, fold.by,
-                fold.kx, fold.ky, fold.dx, fold.dy, fold.ix, fold.iy,
-                fold.foldAngleDeg, fold.foldSpanPx,
-            ).all { it.isFinite() }
-            assertTrue("Non-finite Bezier fold for ($ax, $ay) -> $corner: $fold", allFinite)
+    fun unifiedFoldProducesValidPolygonsAndExactFlapReflectionAcrossAllStates() {
+        val frontPts = FloatArray(PageTurnGeometry.MAX_POLY_FLOATS)
+        val liftedPts = FloatArray(PageTurnGeometry.MAX_POLY_FLOATS)
+        val backPts = FloatArray(PageTurnGeometry.MAX_POLY_FLOATS)
+
+        val progressSamples = floatArrayOf(0f, 0.05f, 0.20f, 0.50f, 0.80f, 0.98f, 1f)
+        val ySamples = floatArrayOf(0.05f, 0.25f, 0.50f, 0.72f, 0.95f)
+        for (t in progressSamples) {
+            for (y in ySamples) {
+                val fold = PageTurnGeometry.computeUnifiedFold(
+                    width = 1080f,
+                    height = 2400f,
+                    curlT = t,
+                    touchYFraction = y,
+                    dragDeltaYFraction = 0f,
+                    outFrontPts = frontPts,
+                    outLiftedPts = liftedPts,
+                    outBackFlapPts = backPts,
+                )
+                assertTrue("Normal must be unit-length", abs(fold.nx * fold.nx + fold.ny * fold.ny - 1f) < 1e-4f)
+                assertTrue("All fold scalars must be finite", fold.lineOffset.isFinite() && fold.ridgeMidX.isFinite() && fold.ridgeMidY.isFinite())
+                assertTrue("Front vertex count in [0..5]", fold.frontVertexCount in 0..5)
+                assertTrue("Lifted vertex count in [0..5]", fold.liftedVertexCount in 0..5)
+                if (t in 0.1f..0.9f) {
+                    assertTrue("Mid-turn must have both front and lifted polygons at t=$t, y=$y", fold.frontVertexCount >= 3 && fold.liftedVertexCount >= 3)
+                    assertTrue("Mid-turn back flap must have positive depth at t=$t, y=$y", fold.maxFlapDepthPx > 20f)
+                }
+                for (i in 0 until fold.backFlapVertexCount * 2) {
+                    assertTrue("Reflected back-flap coordinate must be finite", backPts[i].isFinite())
+                }
+            }
         }
     }
 
     @Test
-    fun tapArcSweepsCleanlyAcrossFullPageInBothDirections() {
-        val (fwdStartX, fwdStartY) = PageTurnGeometry.tapArcTouchPoint(1000f, 2000f, 0f, PageTurnDirection.FORWARD, fromTopCorner = false)
-        val (fwdMidX, fwdMidY) = PageTurnGeometry.tapArcTouchPoint(1000f, 2000f, 0.5f, PageTurnDirection.FORWARD, fromTopCorner = false)
-        val (fwdEndX, _) = PageTurnGeometry.tapArcTouchPoint(1000f, 2000f, 1f, PageTurnDirection.FORWARD, fromTopCorner = false)
-        assertTrue(fwdStartX > 900f)
-        assertTrue(fwdMidY < fwdStartY) // Lifts upward in a natural thumb arc mid-turn
-        assertTrue(fwdEndX < -900f)     // Clears completely off the left spine
+    fun foreshortenedReflectionMatchesPolygonVerticesExactly() {
+        val frontPts = FloatArray(PageTurnGeometry.MAX_POLY_FLOATS)
+        val liftedPts = FloatArray(PageTurnGeometry.MAX_POLY_FLOATS)
+        val backPts = FloatArray(PageTurnGeometry.MAX_POLY_FLOATS)
+        val fold = PageTurnGeometry.computeUnifiedFold(
+            width = 1000f,
+            height = 2000f,
+            curlT = 0.35f,
+            touchYFraction = 0.85f,
+            dragDeltaYFraction = -0.05f,
+            outFrontPts = frontPts,
+            outLiftedPts = liftedPts,
+            outBackFlapPts = backPts,
+        )
+        // Verify algebraic reflection formula V' = V - (1 + k) * (V·N - c) * N maps every lifted vertex onto backPts.
+        val s = 1f + fold.foreshortenK
+        for (i in 0 until fold.liftedVertexCount) {
+            val vx = liftedPts[i * 2]
+            val vy = liftedPts[i * 2 + 1]
+            val d = vx * fold.nx + vy * fold.ny - fold.lineOffset
+            val expectedX = vx - s * d * fold.nx
+            val expectedY = vy - s * d * fold.ny
+            assertEquals(expectedX, backPts[i * 2], 0.05f)
+            assertEquals(expectedY, backPts[i * 2 + 1], 0.05f)
+        }
+    }
 
-        val (bwdStartX, _) = PageTurnGeometry.tapArcTouchPoint(1000f, 2000f, 0f, PageTurnDirection.BACKWARD, fromTopCorner = true)
-        val (bwdEndX, _) = PageTurnGeometry.tapArcTouchPoint(1000f, 2000f, 1f, PageTurnDirection.BACKWARD, fromTopCorner = true)
-        assertTrue(bwdStartX < 100f)
-        assertTrue(bwdEndX > 1900f)
-        assertTrue(abs(fwdMidX) < 100f)
+    @Test
+    fun dragProgressTracksSmoothlyFromAnyHorizontalStartWithZeroJump() {
+        assertEquals(0f, PageTurnGeometry.dragProgressFromStart(540f, 540f, 1080f, PageTurnDirection.FORWARD), 0.001f)
+        assertEquals(0f, PageTurnGeometry.dragProgressFromStart(980f, 980f, 1080f, PageTurnDirection.FORWARD), 0.001f)
+        val slightFwd = PageTurnGeometry.dragProgressFromStart(980f, 920f, 1080f, PageTurnDirection.FORWARD)
+        assertTrue("Slight forward drag should start cleanly (was $slightFwd)", slightFwd in 0.04f..0.10f)
+        assertEquals(1f, PageTurnGeometry.dragProgressFromStart(980f, 0f, 1080f, PageTurnDirection.FORWARD), 0.001f)
+
+        assertEquals(0f, PageTurnGeometry.dragProgressFromStart(100f, 100f, 1080f, PageTurnDirection.BACKWARD), 0.001f)
+        val slightBwd = PageTurnGeometry.dragProgressFromStart(100f, 160f, 1080f, PageTurnDirection.BACKWARD)
+        assertTrue("Slight backward drag should start cleanly (was $slightBwd)", slightBwd in 0.04f..0.10f)
+        assertEquals(1f, PageTurnGeometry.dragProgressFromStart(100f, 1080f, 1080f, PageTurnDirection.BACKWARD), 0.001f)
     }
 
     @Test
@@ -92,34 +120,5 @@ class PageTurnGeometryTest {
         assertEquals(PageTurnAnimationStyle.CURL, PageTurnAnimationStyle.fromPref("curl"))
         assertEquals(PageTurnAnimationStyle.SLIDE, PageTurnAnimationStyle.fromPref("slide"))
         assertEquals(PageTurnAnimationStyle.NONE, PageTurnAnimationStyle.fromPref("none"))
-    }
-
-    @Test
-    fun middleZoneSelectsMiddleEdgeModeAndTracksSmoothlyFromCenter() {
-        assertEquals(PageCurlAnchorMode.TOP_CORNER, PageTurnGeometry.anchorModeForY(200f, 2000f))
-        assertEquals(PageCurlAnchorMode.MIDDLE_EDGE, PageTurnGeometry.anchorModeForY(900f, 2000f))
-        assertEquals(PageCurlAnchorMode.MIDDLE_EDGE, PageTurnGeometry.anchorModeForY(1200f, 2000f))
-        assertEquals(PageCurlAnchorMode.BOTTOM_CORNER, PageTurnGeometry.anchorModeForY(1500f, 2000f))
-        assertEquals(PageCurlAnchorMode.BOTTOM_CORNER, PageTurnGeometry.anchorModeForY(1700f, 2000f))
-
-        // Dragging from center (500px on 1000px width) starts cleanly at 0 progress with zero jump
-        assertEquals(0f, PageTurnGeometry.dragProgressFromStart(500f, 500f, 1000f, PageTurnDirection.FORWARD), 0.001f)
-        val slightDrag = PageTurnGeometry.dragProgressFromStart(500f, 450f, 1000f, PageTurnDirection.FORWARD)
-        assertTrue("Expected smooth slight progress (was $slightDrag)", slightDrag in 0.05f..0.15f)
-        assertEquals(1f, PageTurnGeometry.dragProgressFromStart(500f, 0f, 1000f, PageTurnDirection.FORWARD), 0.001f)
-
-        // Corner fold dragged up toward middle stays well-behaved (ex never shoots to -2000)
-        val fold = PageTurnGeometry.computeBezierFold(1000f, 2000f, 850f, 1000f, 1000f, 2000f)
-        assertTrue("Expected ex to stay inside reasonable page bounds (was ${fold.ex})", fold.ex > 500f)
-
-        // 3D hinged book-page mesh produces finite, monotonically sweeping vertices with perspective lift
-        val verts = FloatArray((PageTurnGeometry.HINGE_MESH_COLS + 1) * (PageTurnGeometry.HINGE_MESH_ROWS + 1) * 2)
-        val edgeMid = PageTurnGeometry.fillHingedPageMesh(1000f, 2000f, 0.5f, PageTurnDirection.FORWARD, 0.5f, verts)
-        assertEquals(500f, edgeMid, 0.01f)
-        assertTrue(verts.all { it.isFinite() })
-        // Spine stays anchored at x = 0 while outer right edge lifts slightly in 3D perspective
-        assertEquals(0f, verts[0], 0.01f)
-        val outerTopY = verts[PageTurnGeometry.HINGE_MESH_COLS * 2 + 1]
-        assertTrue("Expected outer top corner to lift slightly upward in 3D perspective (was $outerTopY)", outerTopY < 0f)
     }
 }
