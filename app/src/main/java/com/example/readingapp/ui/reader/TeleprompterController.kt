@@ -35,6 +35,7 @@ internal object TeleprompterMath {
     const val RESUME_SWIPE_THRESHOLD_DP = 22f
     const val TAP_MAX_DURATION_MS = 450L
     const val DOUBLE_TAP_TIMEOUT_MS = 380L
+    const val GUIDE_START_FRACTION = 0.045f
     const val GUIDE_REST_FRACTION = 0.30f
     const val GUIDE_END_FRACTION = 0.90f
     const val EPUB_RUNWAY_VH = 68
@@ -61,19 +62,31 @@ internal object TeleprompterMath {
     })();"""
 
     /**
-     * Advances the reading focus guide smoothly downward across remaining unscrollable content
-     * (such as the final page of a PDF or a fixed-layout EPUB) at the exact teleprompter pace.
+     * Advances the reading focus guide smoothly downward at the exact teleprompter pace —
+     * used both for top-of-page lead-in ([GUIDE_START_FRACTION] -> [GUIDE_REST_FRACTION])
+     * so every new page begins on line 1, and for end-of-page sweep ([GUIDE_REST_FRACTION] ->
+     * [GUIDE_END_FRACTION]) across remaining unscrollable content.
      */
     fun advanceGuideFraction(
         currentFraction: Float,
         deltaPx: Float,
         viewportHeightPx: Float,
+        minFraction: Float = GUIDE_START_FRACTION,
         targetFraction: Float = GUIDE_END_FRACTION,
     ): Float {
-        if (deltaPx <= 0f || viewportHeightPx <= 0f) return currentFraction.coerceIn(GUIDE_REST_FRACTION, targetFraction)
+        val low = minFraction.coerceAtMost(targetFraction)
+        val high = targetFraction.coerceAtLeast(low)
+        if (deltaPx <= 0f || viewportHeightPx <= 0f) return currentFraction.coerceIn(low, high)
         val next = currentFraction + (deltaPx / viewportHeightPx)
-        return next.coerceIn(GUIDE_REST_FRACTION, targetFraction)
+        return next.coerceIn(low, high)
     }
+
+    /**
+     * Picks the natural starting guide position: line 1 ([GUIDE_START_FRACTION]) when positioned
+     * at the top of a chapter/page, or resting mid-upper focus ([GUIDE_REST_FRACTION]) once scrolled.
+     */
+    fun initialGuideFraction(atPageTop: Boolean): Float =
+        if (atPageTop) GUIDE_START_FRACTION else GUIDE_REST_FRACTION
 
     fun clampSpeed(dpPerSec: Float): Float =
         dpPerSec.coerceIn(MIN_SPEED_DP_PER_SEC, MAX_SPEED_DP_PER_SEC)

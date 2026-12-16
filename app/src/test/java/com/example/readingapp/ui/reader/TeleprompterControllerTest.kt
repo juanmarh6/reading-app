@@ -275,4 +275,36 @@ class TeleprompterControllerTest {
             finalLineViewportPercent in 30..36,
         )
     }
+
+    @Test
+    fun topOfPageGuideLeadInStartsAtFirstLineAndClampsAtRestingBand() {
+        assertEquals(TeleprompterMath.GUIDE_START_FRACTION, TeleprompterMath.initialGuideFraction(atPageTop = true), 0.0001f)
+        assertEquals(TeleprompterMath.GUIDE_REST_FRACTION, TeleprompterMath.initialGuideFraction(atPageTop = false), 0.0001f)
+        assertTrue(
+            "Start guide should sit near the first line below top margin",
+            TeleprompterMath.GUIDE_START_FRACTION in 0.03f..0.08f,
+        )
+
+        val viewportHeight = 1000f
+        var fraction = TeleprompterMath.GUIDE_START_FRACTION
+        // Moving 100px down should glide the guide smoothly by +0.10
+        fraction = TeleprompterMath.advanceGuideFraction(
+            currentFraction = fraction,
+            deltaPx = 100f,
+            viewportHeightPx = viewportHeight,
+            minFraction = TeleprompterMath.GUIDE_START_FRACTION,
+            targetFraction = TeleprompterMath.GUIDE_REST_FRACTION,
+        )
+        assertEquals(TeleprompterMath.GUIDE_START_FRACTION + 0.10f, fraction, 0.001f)
+
+        // Further lead-in clamps cleanly at GUIDE_REST_FRACTION (0.30) ready for scroll handoff
+        fraction = TeleprompterMath.advanceGuideFraction(
+            currentFraction = fraction,
+            deltaPx = 400f,
+            viewportHeightPx = viewportHeight,
+            minFraction = TeleprompterMath.GUIDE_START_FRACTION,
+            targetFraction = TeleprompterMath.GUIDE_REST_FRACTION,
+        )
+        assertEquals(TeleprompterMath.GUIDE_REST_FRACTION, fraction, 0.001f)
+    }
 }
