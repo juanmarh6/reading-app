@@ -42,6 +42,7 @@ import com.example.readingapp.data.catalog.DefaultCatalogRepository
 import com.example.readingapp.data.catalog.IdentifierScheme
 import com.example.readingapp.data.catalog.LibgenCatalog
 import com.example.readingapp.data.catalog.LibgenDisclaimer
+import com.example.readingapp.ui.catalog.CatalogSearchStateHolder
 import com.example.readingapp.ui.catalog.DiscoverScreen
 import com.example.readingapp.R
 import com.example.readingapp.CatalogScreen
@@ -101,6 +102,14 @@ private fun AppRoot(preferences: ReaderPreferences) {
         )
     }
     val scope = rememberCoroutineScope()
+    val discoverSearchHolder = remember(catalogRepository) {
+        CatalogSearchStateHolder(
+            repository = catalogRepository,
+            scope = scope,
+            sourceId = CatalogSourceId.LIBGEN,
+            initialLanguage = "es",
+        )
+    }
     val snackbar = remember { SnackbarHostState() }
     val metadataStates = remember { mutableStateMapOf<String, MetadataUiState>() }
     val metadataJobs = remember { mutableMapOf<String, kotlinx.coroutines.Job>() }
@@ -227,6 +236,9 @@ private fun AppRoot(preferences: ReaderPreferences) {
                         destination = Destination.LIBRARY
                         selected = book
                     },
+                    onReadNow = { book -> openReader(book) },
+                    libraryBooks = books,
+                    sharedSearchHolder = discoverSearchHolder,
                     onImport = { acquired, edition ->
                         try {
                             val imported = importDownloadedBook(
@@ -249,12 +261,11 @@ private fun AppRoot(preferences: ReaderPreferences) {
                             scope.launch {
                                 val res = snackbar.showSnackbar(
                                     message = context.getString(R.string.catalog_import_success),
-                                    actionLabel = context.getString(R.string.catalog_open_action),
+                                    actionLabel = context.getString(R.string.catalog_read_now),
                                     duration = SnackbarDuration.Long,
                                 )
                                 if (res == SnackbarResult.ActionPerformed) {
-                                    destination = Destination.LIBRARY
-                                    selected = imported
+                                    openReader(imported)
                                 }
                             }
                             imported

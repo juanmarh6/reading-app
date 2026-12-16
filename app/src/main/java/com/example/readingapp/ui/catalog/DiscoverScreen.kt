@@ -21,9 +21,11 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -34,6 +36,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -70,6 +74,9 @@ fun DiscoverScreen(
     libgenDisclaimerAccepted: Boolean = false,
     onAcceptLibgenDisclaimer: () -> Unit = {},
     onOpenBook: (Book) -> Unit = {},
+    onReadNow: (Book) -> Unit = onOpenBook,
+    libraryBooks: List<Book> = emptyList(),
+    sharedSearchHolder: CatalogSearchStateHolder? = null,
 ) {
     val source = remember(repository) {
         repository.sources().firstOrNull { it.id == CatalogSourceId.LIBGEN }
@@ -78,10 +85,9 @@ fun DiscoverScreen(
 
     var showLibgenDisclaimer by remember { mutableStateOf(false) }
     var showFiltersSheet by remember { mutableStateOf(false) }
-    var query by rememberSaveable { mutableStateOf("") }
     val scope = rememberCoroutineScope()
-    val holder = remember(repository, source?.id) {
-        CatalogSearchStateHolder(
+    val holder = remember(sharedSearchHolder, repository, source?.id) {
+        sharedSearchHolder ?: CatalogSearchStateHolder(
             repository = repository,
             scope = scope,
             sourceId = source?.id ?: CatalogSourceId.LIBGEN,
@@ -89,7 +95,19 @@ fun DiscoverScreen(
         )
     }
     val state by holder.state.collectAsState()
+    var query by rememberSaveable { mutableStateOf(state.submittedQuery) }
     var selectedWork by remember { mutableStateOf<CatalogWork?>(null) }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    val libraryIndex = remember(libraryBooks) {
+        libraryBooks.associateBy { normalizeLibraryMatchKey(it.title) }
+    }
+
+    fun dismissKeyboard() {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+    }
 
     BackHandler(enabled = selectedWork != null) { selectedWork = null }
 
@@ -107,12 +125,17 @@ fun DiscoverScreen(
 
     val current = selectedWork
     if (current != null) {
+        val existingMatch = remember(current.title, libraryIndex) {
+            libraryIndex[normalizeLibraryMatchKey(current.title)]
+        }
         CatalogWorkDetailScreen(
             work = current,
             repository = repository,
             libgenDisclaimerAccepted = libgenDisclaimerAccepted,
+            existingLibraryBook = existingMatch,
             onImport = onImport,
             onOpenBook = onOpenBook,
+            onReadNow = onReadNow,
             onBack = { selectedWork = null },
             modifier = modifier,
         )
@@ -135,6 +158,7 @@ fun DiscoverScreen(
                 }
             },
             onSelectGenre = { label ->
+                dismissKeyboard()
                 query = label
                 showFiltersSheet = false
                 holder.submitInField(CatalogSearchField.GENRE, label)
@@ -270,11 +294,17 @@ fun DiscoverScreen(
                             } else null,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(onSearch = {
-                                if (query.isNotBlank()) holder.submit(query)
+                                if (query.isNotBlank()) {
+                                    dismissKeyboard()
+                                    holder.submit(query)
+                                }
                             }),
                         )
                         FilledIconButton(
-                            onClick = { holder.submit(query) },
+                            onClick = {
+                                dismissKeyboard()
+                                holder.submit(query)
+                            },
                             enabled = query.isNotBlank(),
                             shape = CircleShape,
                             modifier = Modifier.size(44.dp),
@@ -372,14 +402,24 @@ fun DiscoverScreen(
                 Spacer(Modifier.height(6.dp))
 
                 when {
-                    state.loading -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    state.loading -> Column(
+                        Modifier.fillMaxWidth().weight(1f),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
                         CircularProgressIndicator()
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            stringResource(R.string.catalog_searching),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     state.works.isEmpty() && state.errorKind != null -> Column(
                         Modifier.fillMaxWidth().weight(1f).padding(top = 24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Text(catalogErrorMessage(state.errorKind!!), color = MaterialTheme.colorScheme.onBackground)
+                        Text(catalogErrorMessage(state.errorKind!!), color = MaterialTheme.colorScheme.onBackground, textAlign = TextAlign.Center)
                         TextButton(onClick = { holder.retry() }, modifier = Modifier.heightIn(min = 48.dp)) {
                             Text(stringResource(R.string.retry))
                         }
@@ -413,13 +453,15 @@ fun DiscoverScreen(
                         selectedLanguage = state.selectedLanguage,
                         modifier = Modifier.weight(1f),
                         onSelectGenre = { label ->
+                            dismissKeyboard()
                             query = label
                             holder.submitInField(CatalogSearchField.GENRE, label)
                         },
                     )
-                    else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(vertical = 6.dp)) {
+                    else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp)) {
                         items(state.works, key = { it.identityKey }) { work ->
-                            CatalogWorkRow(work, repository) { selectedWork = work }
+                            val inLibrary = libraryIndex.containsKey(normalizeLibraryMatchKey(work.title))
+                            CatalogWorkRow(work, repository, inLibrary = inLibrary) { selectedWork = work }
                         }
                         if (state.loadingMore) {
                             item(key = "loading-more") {
@@ -800,12 +842,14 @@ private fun CatalogCover(
 private fun CatalogWorkRow(
     work: CatalogWork,
     repository: CatalogRepository,
+    inLibrary: Boolean,
     onSelect: () -> Unit,
 ) {
     val displayTitle = work.title.ifBlank { stringResource(R.string.untitled_book) }
     val author = work.authors.joinToString(", ") { it.name }.ifBlank { stringResource(R.string.unknown_author) }
     val isSupported = work.formatLabel.equals("EPUB", ignoreCase = true) ||
         work.formatLabel.equals("PDF", ignoreCase = true)
+    val localizedLang = localizeRawLanguage(work.language)
     Column(Modifier.fillMaxWidth().clickable(onClick = onSelect)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
@@ -818,7 +862,7 @@ private fun CatalogWorkRow(
                 title = displayTitle,
                 author = author,
                 repository = repository,
-                modifier = Modifier.size(width = 52.dp, height = 76.dp),
+                modifier = Modifier.size(width = 54.dp, height = 80.dp),
                 compact = true,
             )
             Column(Modifier.weight(1f)) {
@@ -836,7 +880,7 @@ private fun CatalogWorkRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(5.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -857,13 +901,34 @@ private fun CatalogWorkRow(
                             )
                         }
                     }
-                    val details = listOfNotNull(work.sizeLabel, work.language, work.year)
+                    if (!isSupported && !work.formatLabel.isNullOrBlank()) {
+                        Text(
+                            text = stringResource(R.string.catalog_format_incompatible_badge),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        )
+                    }
+                    if (inLibrary) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.catalog_in_library_badge),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    val details = listOfNotNull(work.sizeLabel, localizedLang, work.year)
                         .filter { it.isNotBlank() }
                         .joinToString(" · ")
                     if (details.isNotEmpty()) {
                         Text(
                             details,
-                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = .65f),
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = .68f),
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -872,7 +937,7 @@ private fun CatalogWorkRow(
                 }
             }
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
     }
 }
 
@@ -882,8 +947,10 @@ private fun CatalogWorkDetailScreen(
     work: CatalogWork,
     repository: CatalogRepository,
     libgenDisclaimerAccepted: Boolean,
+    existingLibraryBook: Book?,
     onImport: suspend (AcquiredFile, CatalogEdition) -> Book?,
     onOpenBook: (Book) -> Unit,
+    onReadNow: (Book) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -903,68 +970,144 @@ private fun CatalogWorkDetailScreen(
         color = MaterialTheme.colorScheme.background,
         contentColor = MaterialTheme.colorScheme.onBackground,
     ) {
-        Column(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(22.dp),
-        ) {
-            Text(
-                stringResource(R.string.back),
-                Modifier.clickable(onClick = onBack).padding(vertical = 12.dp).heightIn(min = 48.dp),
-                color = MaterialTheme.colorScheme.primary,
-            )
-            Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                CatalogCover(
-                    sourceId = work.sourceId,
-                    coverId = activeCoverId,
-                    title = displayTitle,
-                    author = authorsText,
-                    repository = repository,
-                    modifier = Modifier.size(width = 160.dp, height = 232.dp),
-                    compact = false,
-                )
-            }
-            Spacer(Modifier.height(12.dp))
-            Text(
-                displayTitle,
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onBackground,
-            )
-            if (authorsText.isNotBlank()) {
-                Text(
-                    authorsText,
-                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = .75f),
-                    style = MaterialTheme.typography.titleMedium,
-                )
-            }
-
-            when {
-                state.loading -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
+        Column(Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = stringResource(R.string.back),
+                        tint = MaterialTheme.colorScheme.onBackground,
+                    )
                 }
-                state.errorKind != null -> Column(
-                    Modifier.fillMaxWidth().padding(top = 16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(catalogErrorMessage(state.errorKind!!), color = MaterialTheme.colorScheme.onBackground)
-                    TextButton(onClick = { holder.retry() }, modifier = Modifier.heightIn(min = 48.dp)) {
-                        Text(stringResource(R.string.retry))
+                Text(
+                    text = displayTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 12.dp),
+                )
+            }
+            Column(
+                Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 22.dp)
+                    .padding(bottom = 28.dp),
+            ) {
+                Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        shadowElevation = 5.dp,
+                        modifier = Modifier.size(width = 156.dp, height = 228.dp),
+                    ) {
+                        CatalogCover(
+                            sourceId = work.sourceId,
+                            coverId = activeCoverId,
+                            title = displayTitle,
+                            author = authorsText,
+                            repository = repository,
+                            modifier = Modifier.fillMaxSize(),
+                            compact = false,
+                        )
                     }
                 }
-                state.editions.isEmpty() -> Text(
-                    stringResource(R.string.catalog_no_formats),
-                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = .7f),
-                    modifier = Modifier.padding(top = 16.dp),
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    displayTitle,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                else -> state.editions.forEach { edition ->
-                    CatalogEditionDetail(
-                        edition = edition,
-                        repository = repository,
-                        libgenDisclaimerAccepted = libgenDisclaimerAccepted,
-                        onImport = onImport,
-                        onOpenBook = onOpenBook,
+                if (authorsText.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        authorsText,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = .75f),
+                        style = MaterialTheme.typography.titleMedium,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
                     )
+                }
+
+                if (existingLibraryBook != null) {
+                    Spacer(Modifier.height(16.dp))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    ) {
+                        Column(Modifier.padding(14.dp)) {
+                            Text(
+                                stringResource(R.string.catalog_already_in_library_note),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = { onReadNow(existingLibraryBook) },
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                ) {
+                                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(R.string.catalog_read_now))
+                                }
+                                OutlinedButton(
+                                    onClick = { onOpenBook(existingLibraryBook) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(stringResource(R.string.catalog_view_details))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                when {
+                    state.loading -> Column(
+                        Modifier.fillMaxWidth().padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        CircularProgressIndicator()
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            stringResource(R.string.catalog_loading_details),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    state.errorKind != null -> Column(
+                        Modifier.fillMaxWidth().padding(top = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(catalogErrorMessage(state.errorKind!!), color = MaterialTheme.colorScheme.onBackground, textAlign = TextAlign.Center)
+                        TextButton(onClick = { holder.retry() }, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text(stringResource(R.string.retry))
+                        }
+                    }
+                    state.editions.isEmpty() -> Text(
+                        stringResource(R.string.catalog_no_formats),
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = .7f),
+                        modifier = Modifier.padding(top = 16.dp),
+                    )
+                    else -> state.editions.forEach { edition ->
+                        CatalogEditionDetail(
+                            edition = edition,
+                            repository = repository,
+                            libgenDisclaimerAccepted = libgenDisclaimerAccepted,
+                            onImport = onImport,
+                            onOpenBook = onOpenBook,
+                            onReadNow = onReadNow,
+                        )
+                    }
                 }
             }
         }
@@ -978,6 +1121,7 @@ private fun CatalogEditionDetail(
     libgenDisclaimerAccepted: Boolean,
     onImport: suspend (AcquiredFile, CatalogEdition) -> Book?,
     onOpenBook: (Book) -> Unit,
+    onReadNow: (Book) -> Unit,
 ) {
     val importable = edition.acquirableFiles(userOwnershipAttested = libgenDisclaimerAccepted)
     var importing by remember { mutableStateOf(false) }
@@ -1011,66 +1155,32 @@ private fun CatalogEditionDetail(
     }
 
     Column(Modifier.fillMaxWidth()) {
-        edition.publisher?.takeIf(String::isNotBlank)?.let {
-            Text(
-                stringResource(R.string.publisher_value, it),
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = .75f),
-                modifier = Modifier.padding(top = 6.dp),
-            )
-        }
-        edition.year?.takeIf(String::isNotBlank)?.let {
-            Text(
-                stringResource(R.string.year_value, it),
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = .75f),
-                modifier = Modifier.padding(top = 2.dp),
-            )
-        }
-        if (edition.languages.isNotEmpty()) {
-            Text(
-                stringResource(R.string.catalog_languages, edition.languages.joinToString(", ")),
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = .75f),
-                modifier = Modifier.padding(top = 4.dp),
-            )
-        }
-        val firstIsbn = edition.identifiers.firstOrNull {
-            it.scheme == IdentifierScheme.ISBN_13 || it.scheme == IdentifierScheme.ISBN_10 || it.scheme == IdentifierScheme.ISBN
-        }?.value
-        firstIsbn?.let {
-            Text(
-                stringResource(R.string.isbn_value, it),
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = .75f),
-                modifier = Modifier.padding(top = 2.dp),
-            )
-        }
-        edition.description?.let {
-            Text(
-                it,
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = .9f),
-                modifier = Modifier.padding(top = 14.dp),
-            )
-        }
-
         Spacer(Modifier.height(16.dp))
-        Text(
-            stringResource(R.string.catalog_formats),
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onBackground,
-        )
         when {
             importedBook != null -> {
                 val saved = importedBook!!
                 Card(
-                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                 ) {
                     Column(Modifier.padding(16.dp)) {
                         Text(
                             stringResource(R.string.catalog_import_success),
                             style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(Modifier.height(12.dp))
                         Button(
+                            onClick = { onReadNow(saved) },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                        ) {
+                            Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.catalog_read_now))
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
                             onClick = { onOpenBook(saved) },
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         ) {
@@ -1085,11 +1195,18 @@ private fun CatalogEditionDetail(
                 } else {
                     stringResource(R.string.catalog_no_formats)
                 }
-                Text(
-                    emptyText,
-                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = .7f),
-                    modifier = Modifier.padding(top = 8.dp),
-                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        emptyText,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
             }
             else -> {
                 val formatDisplay = location.displayLabel?.takeIf(String::isNotBlank)
@@ -1097,32 +1214,135 @@ private fun CatalogEditionDetail(
                         CatalogFormats.PDF -> stringResource(R.string.catalog_pdf_format)
                         else -> stringResource(R.string.catalog_epub_format)
                     }
-                Text(formatDisplay, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
-                Text(
-                    stringResource(R.string.libgen_download_reminder),
-                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = .8f),
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(top = 10.dp),
-                )
+                val formatHint = if (file?.mediaType == CatalogFormats.PDF) {
+                    stringResource(R.string.detail_format_pdf_hint)
+                } else {
+                    stringResource(R.string.detail_format_epub_hint)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                    ) {
+                        Text(
+                            formatDisplay,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    Text(
+                        formatHint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
+                val p = progress
+                val buttonText = when {
+                    importing && p != null && p > 0f -> stringResource(R.string.catalog_importing_percent, (p * 100f).toInt().coerceIn(1, 99))
+                    importing -> stringResource(R.string.catalog_importing)
+                    else -> stringResource(R.string.catalog_import)
+                }
                 Button(
                     onClick = { startImport() },
                     enabled = canImport,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                 ) {
-                    Text(if (importing) stringResource(R.string.catalog_importing) else stringResource(R.string.catalog_import))
+                    Text(buttonText, style = MaterialTheme.typography.titleSmall)
                 }
                 if (importing) {
-                    val p = progress
                     if (p != null && p > 0f) {
-                        LinearProgressIndicator({ p }, Modifier.fillMaxWidth().padding(top = 12.dp))
+                        LinearProgressIndicator({ p }, Modifier.fillMaxWidth().padding(top = 10.dp).clip(CircleShape))
                     } else {
-                        LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 12.dp))
+                        LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 10.dp).clip(CircleShape))
+                    }
+                }
+                Text(
+                    stringResource(R.string.libgen_download_reminder),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            }
+        }
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 12.dp)) }
+
+        val firstIsbn = edition.identifiers.firstOrNull {
+            it.scheme == IdentifierScheme.ISBN_13 || it.scheme == IdentifierScheme.ISBN_10 || it.scheme == IdentifierScheme.ISBN
+        }?.value
+        val hasMetadataCard = !edition.publisher.isNullOrBlank() ||
+            !edition.year.isNullOrBlank() ||
+            edition.languages.isNotEmpty() ||
+            firstIsbn != null ||
+            !edition.description.isNullOrBlank()
+
+        if (hasMetadataCard) {
+            Spacer(Modifier.height(18.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(
+                        stringResource(R.string.detail_book_info),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    edition.description?.let {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            it,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = .9f),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    edition.publisher?.takeIf(String::isNotBlank)?.let {
+                        Text(
+                            stringResource(R.string.publisher_value, it),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                    edition.year?.takeIf(String::isNotBlank)?.let {
+                        Text(
+                            stringResource(R.string.year_value, it),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                    if (edition.languages.isNotEmpty()) {
+                        val localizedLangs = edition.languages.mapNotNull { localizeRawLanguage(it) }.distinct()
+                        if (localizedLangs.isNotEmpty()) {
+                            Text(
+                                stringResource(R.string.catalog_languages, localizedLangs.joinToString(", ")),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                    }
+                    firstIsbn?.let {
+                        Text(
+                            stringResource(R.string.isbn_value, it),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
                     }
                 }
             }
         }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 12.dp)) }
     }
 }
 
@@ -1202,3 +1422,25 @@ private fun validationErrorMessage(error: CatalogSearchFieldError): String = whe
     is CatalogSearchFieldError.InvalidLanguage -> stringResource(R.string.catalog_field_error_language)
     is CatalogSearchFieldError.InvalidYear -> stringResource(R.string.catalog_field_error_year)
 }
+
+@Composable
+private fun localizeRawLanguage(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    val normalized = LibgenHtmlParser.normalizeLanguages(trimmed).firstOrNull()
+    return when (normalized) {
+        "es" -> stringResource(R.string.catalog_language_es)
+        "en" -> stringResource(R.string.catalog_language_en)
+        "fr" -> stringResource(R.string.catalog_language_fr)
+        "de" -> stringResource(R.string.catalog_language_de)
+        "it" -> stringResource(R.string.catalog_language_it)
+        "pt" -> stringResource(R.string.catalog_language_pt)
+        else -> trimmed
+    }
+}
+
+private fun normalizeLibraryMatchKey(title: String): String =
+    java.text.Normalizer.normalize(title, java.text.Normalizer.Form.NFD)
+        .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+        .lowercase(java.util.Locale.ROOT)
+        .replace(Regex("[^a-z0-9]+"), " ")
+        .trim()

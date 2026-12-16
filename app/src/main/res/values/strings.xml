@@ -352,4 +352,12 @@
     <string name="settings_justified_desc">Alinea el texto en ambos márgenes.</string>
     <string name="settings_about_local_note">Todos tus libros, marcadores y progreso se guardan únicamente en este dispositivo.</string>
     <string name="settings_version_label">Versión 1.0</string>
+    <string name="catalog_searching">Buscando libros…</string>
+    <string name="catalog_loading_details">Cargando detalles…</string>
+    <string name="catalog_importing_percent">Descargando… %1$d%%</string>
+    <string name="catalog_read_now">Leer ahora</string>
+    <string name="catalog_in_library_badge">En tu biblioteca</string>
+    <string name="catalog_format_incompatible_badge">No compatible</string>
+    <string name="catalog_already_in_library_note">Ya tienes este libro guardado en tu biblioteca.</string>
+    <string name="catalog_view_details">Ver ficha</string>
 </resources>

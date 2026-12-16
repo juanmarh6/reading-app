@@ -143,4 +143,45 @@ class CatalogProviderPersistenceTest {
         assertEquals(setOf(CatalogSourceId.LIBGEN), selection.desired)
         assertEquals(setOf(CatalogSourceId.LIBGEN), selection.operational)
     }
+
+    @Test
+    fun `readerSettings snapshot reflects PDF preferences and typography reset`() = runBlocking {
+        val file = File(folder.root, "reader-snapshot.preferences_pb")
+
+        withStore(file) { _, prefs ->
+            prefs.setFontSize(26f)
+            prefs.setFontFamily("serif")
+            prefs.setLineHeight(1.9f)
+            prefs.setPageMargin(32f)
+            prefs.setJustified(true)
+            prefs.setContinuousScroll(false)
+            prefs.setPdfNightMode(true)
+            prefs.setPdfHorizontal(true)
+            prefs.setReaderTheme(ReaderPalette.SEPIA)
+        }
+
+        val modified = withStore(file) { _, prefs -> prefs.readerSettings.first() }
+        assertEquals(26f, modified.fontSize)
+        assertEquals("serif", modified.fontFamily)
+        assertEquals(1.9f, modified.lineHeightMultiplier)
+        assertEquals(32f, modified.pageMarginDp)
+        assertTrue(modified.justifiedText)
+        assertFalse(modified.continuousScroll)
+        assertTrue(modified.pdfNightMode)
+        assertTrue(modified.pdfHorizontal)
+        assertEquals(ReaderPalette.SEPIA, modified.palette)
+
+        withStore(file) { _, prefs -> prefs.resetReadingTypography() }
+
+        val reset = withStore(file) { _, prefs -> prefs.readerSettings.first() }
+        assertEquals(18f, reset.fontSize)
+        assertEquals("system", reset.fontFamily)
+        assertEquals(1.55f, reset.lineHeightMultiplier)
+        assertEquals(18f, reset.pageMarginDp)
+        assertFalse(reset.justifiedText)
+        assertTrue(reset.continuousScroll)
+        // Non-typography settings remain intact on typography reset.
+        assertTrue(reset.pdfNightMode)
+        assertEquals(ReaderPalette.SEPIA, reset.palette)
+    }
 }
