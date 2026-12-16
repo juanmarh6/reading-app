@@ -107,6 +107,8 @@ class BookReaderActivity : FragmentActivity() {
     private var selectedPageTurnAnimation by mutableStateOf(PageTurnAnimationStyle.CURL.prefValue)
     private var selectedVolumeKeyPageTurn by mutableStateOf(false)
     private var appliedPdfHorizontal: Boolean? = null
+    private var interactiveDragDirection: PageTurnDirection? = null
+    private var interactiveOriginPdfPage: Int = -1
 
     private val isPagedMode: Boolean
         get() = if (book?.format.equals("pdf", ignoreCase = true)) {
@@ -183,6 +185,20 @@ class BookReaderActivity : FragmentActivity() {
             setTeleprompterTouchListener(
                 listener = ::handleTeleprompterTouchEvent,
                 shouldCaptureDoubleTap = ::shouldCaptureTeleprompterDoubleTap,
+            )
+            setInteractivePageTurnCallbacks(
+                isEnabled = {
+                    status == ReaderStatus.Ready &&
+                        isPagedMode &&
+                        !reduceMotion &&
+                        !controlsVisible &&
+                        panel == ReaderPanel.None &&
+                        teleprompterStatus == TeleprompterStatus.Off &&
+                        PageTurnAnimationStyle.fromPref(selectedPageTurnAnimation) != PageTurnAnimationStyle.NONE
+                },
+                onBegin = ::beginInteractivePageTurn,
+                onMove = { x, y -> pageTurnOverlay.updateInteractiveTouch(x, y) },
+                onEnd = ::finishInteractivePageTurn,
             )
         }
         host.addView(navigatorContainer, FrameLayout.LayoutParams(-1, -1))
@@ -830,8 +846,8 @@ class BookReaderActivity : FragmentActivity() {
 
         val edgeThreshold = if (isPagedMode) 0.24f else 0.20f
         when {
-            xFraction < edgeThreshold -> turnPage(PageTurnDirection.BACKWARD)
-            xFraction > 1f - edgeThreshold -> turnPage(PageTurnDirection.FORWARD)
+            xFraction < edgeThreshold -> turnPage(PageTurnDirection.BACKWARD, touchYFraction = yFraction)
+            xFraction > 1f - edgeThreshold -> turnPage(PageTurnDirection.FORWARD, touchYFraction = yFraction)
             else -> {
                 controlsVisible = true
                 syncOverlayVisibility()
@@ -840,7 +856,81 @@ class BookReaderActivity : FragmentActivity() {
         }
     }
 
-    private fun turnPage(direction: PageTurnDirection) {
+    private fun canTurnPageInDirection(direction: PageTurnDirection): Boolean {
+        val isPdf = book?.format.equals("pdf", ignoreCase = true)
+        if (isPdf) {
+            val view = pdfView ?: return false
+            if (view.pageCount <= 1) return false
+            return when (direction) {
+                PageTurnDirection.BACKWARD -> view.currentPage > 0
+                PageTurnDirection.FORWARD -> view.currentPage < view.pageCount - 1
+            }
+        }
+        if (navigator == null) return false
+        return when (direction) {
+            PageTurnDirection.BACKWARD -> {
+                val atStart = (currentLocator?.locations?.totalProgression ?: 1.0) <= 0.0001 &&
+                    (currentLocator?.locations?.progression ?: 1.0) <= 0.0001
+                !atStart
+            }
+            PageTurnDirection.FORWARD -> (currentLocator?.locations?.totalProgression ?: 0.0) < 0.999
+        }
+    }
+
+    private fun beginInteractivePageTurn(direction: PageTurnDirection, x: Float, y: Float): Boolean {
+        if (!canTurnPageInDirection(direction)) return false
+        val isPdf = book?.format.equals("pdf", ignoreCase = true)
+        val effectivePalette = if (isPdf && selectedPdfNightMode) ReaderPalette.DARK else selectedPalette
+        val paper = readerPaper(effectivePalette, highContrast)
+        val chrome = readerChrome(effectivePalette, highContrast)
+        val started = pageTurnOverlay.beginInteractiveTurn(
+            sourceView = navigatorContainer,
+            style = PageTurnAnimationStyle.fromPref(selectedPageTurnAnimation),
+            direction = direction,
+            touchX = x,
+            touchY = y,
+            paperBgArgb = paper.background.toArgb(),
+            lightTheme = chrome.isLight,
+        ) {
+            if (isPdf) {
+                val view = pdfView ?: return@beginInteractiveTurn
+                interactiveOriginPdfPage = view.currentPage
+                val target = when (direction) {
+                    PageTurnDirection.BACKWARD -> (view.currentPage - 1).coerceAtLeast(0)
+                    PageTurnDirection.FORWARD -> (view.currentPage + 1).coerceAtMost((view.pageCount - 1).coerceAtLeast(0))
+                }
+                view.jumpTo(target, false)
+            } else {
+                when (direction) {
+                    PageTurnDirection.BACKWARD -> navigator?.goBackward(animated = false) {}
+                    PageTurnDirection.FORWARD -> navigator?.goForward(animated = false) {}
+                }
+            }
+        }
+        if (started) {
+            interactiveDragDirection = direction
+        }
+        return started
+    }
+
+    private fun finishInteractivePageTurn(commit: Boolean) {
+        val direction = interactiveDragDirection ?: return
+        interactiveDragDirection = null
+        val originPdf = interactiveOriginPdfPage
+        interactiveOriginPdfPage = -1
+        pageTurnOverlay.finishInteractiveTurn(commit = commit) {
+            if (book?.format.equals("pdf", ignoreCase = true)) {
+                if (originPdf >= 0) pdfView?.jumpTo(originPdf, false)
+            } else {
+                when (direction) {
+                    PageTurnDirection.BACKWARD -> navigator?.goForward(animated = false) {}
+                    PageTurnDirection.FORWARD -> navigator?.goBackward(animated = false) {}
+                }
+            }
+        }
+    }
+
+    private fun turnPage(direction: PageTurnDirection, touchYFraction: Float = 0.78f) {
         val isPdf = book?.format.equals("pdf", ignoreCase = true)
         if (isPdf) {
             val view = pdfView ?: return
@@ -850,7 +940,7 @@ class BookReaderActivity : FragmentActivity() {
             }
             if (targetPage == view.currentPage) return
             if (isPagedMode) {
-                runPageTurnAnimation(direction) { view.jumpTo(targetPage, false) }
+                runPageTurnAnimation(direction, touchYFraction) { view.jumpTo(targetPage, false) }
             } else {
                 view.jumpTo(targetPage)
             }
@@ -859,11 +949,8 @@ class BookReaderActivity : FragmentActivity() {
 
         val nav = navigator ?: return
         if (isPagedMode) {
-            val isAtVeryStart = direction == PageTurnDirection.BACKWARD &&
-                (currentLocator?.locations?.totalProgression ?: 1.0) <= 0.0001 &&
-                (currentLocator?.locations?.progression ?: 1.0) <= 0.0001
-            if (isAtVeryStart) return
-            runPageTurnAnimation(direction) {
+            if (!canTurnPageInDirection(direction)) return
+            runPageTurnAnimation(direction, touchYFraction) {
                 when (direction) {
                     PageTurnDirection.BACKWARD -> nav.goBackward(animated = false) {}
                     PageTurnDirection.FORWARD -> nav.goForward(animated = false) {}
@@ -877,7 +964,11 @@ class BookReaderActivity : FragmentActivity() {
         }
     }
 
-    private fun runPageTurnAnimation(direction: PageTurnDirection, commitPageChange: () -> Unit) {
+    private fun runPageTurnAnimation(
+        direction: PageTurnDirection,
+        touchYFraction: Float = 0.78f,
+        commitPageChange: () -> Unit,
+    ) {
         val isPdf = book?.format.equals("pdf", ignoreCase = true)
         val effectivePalette = if (isPdf && selectedPdfNightMode) ReaderPalette.DARK else selectedPalette
         val paper = readerPaper(effectivePalette, highContrast)
@@ -889,6 +980,7 @@ class BookReaderActivity : FragmentActivity() {
             paperBgArgb = paper.background.toArgb(),
             lightTheme = chrome.isLight,
             reduceMotion = reduceMotion,
+            touchYFraction = touchYFraction,
             onCommitPageChange = commitPageChange,
         )
     }
@@ -1516,14 +1608,28 @@ class BookReaderActivity : FragmentActivity() {
 }
 
 internal class PinchGestureContainer(context: android.content.Context) : FrameLayout(context) {
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val density = context.resources.displayMetrics.density
     private var pinchEnabled: (() -> Boolean)? = null
     private var onScale: ((Float) -> Unit)? = null
     private var onScaleEnd: (() -> Unit)? = null
     private var teleprompterTouchListener: ((MotionEvent) -> Unit)? = null
     private var shouldCaptureTeleprompterDoubleTap: ((MotionEvent) -> Boolean)? = null
+    private var pageTurnEnabled: (() -> Boolean)? = null
+    private var onPageTurnBegin: ((PageTurnDirection, Float, Float) -> Boolean)? = null
+    private var onPageTurnMove: ((Float, Float) -> Unit)? = null
+    private var onPageTurnEnd: ((Boolean) -> Unit)? = null
     private var doubleTapCaptured = false
     private var pinchCaptured = false
     private var previousSpan = 0f
+    private var dragTracking = false
+    private var dragCaptured = false
+    private var dragDirection = PageTurnDirection.FORWARD
+    private var dragDownX = 0f
+    private var dragDownY = 0f
+    private var dragLastX = 0f
+    private var dragLastTimeMs = 0L
+    private var dragVelocityPxPerSec = 0f
 
     fun enablePinch(enabled: () -> Boolean, onScale: (Float) -> Unit, onScaleEnd: () -> Unit = {}) {
         pinchEnabled = enabled
@@ -1539,9 +1645,28 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
         shouldCaptureTeleprompterDoubleTap = shouldCaptureDoubleTap
     }
 
+    fun setInteractivePageTurnCallbacks(
+        isEnabled: () -> Boolean,
+        onBegin: (PageTurnDirection, Float, Float) -> Boolean,
+        onMove: (Float, Float) -> Unit,
+        onEnd: (Boolean) -> Unit,
+    ) {
+        pageTurnEnabled = isEnabled
+        onPageTurnBegin = onBegin
+        onPageTurnMove = onMove
+        onPageTurnEnd = onEnd
+    }
+
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             doubleTapCaptured = shouldCaptureTeleprompterDoubleTap?.invoke(event) == true
+            dragCaptured = false
+            dragTracking = !doubleTapCaptured && pageTurnEnabled?.invoke() == true
+            dragDownX = event.x
+            dragDownY = event.y
+            dragLastX = event.x
+            dragLastTimeMs = event.eventTime
+            dragVelocityPxPerSec = 0f
         }
         teleprompterTouchListener?.invoke(event)
         if (doubleTapCaptured) {
@@ -1549,6 +1674,61 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
                 doubleTapCaptured = false
             }
             return true
+        }
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
+            if (dragCaptured) {
+                dragCaptured = false
+                dragTracking = false
+                onPageTurnEnd?.invoke(false)
+            } else {
+                dragTracking = false
+            }
+        }
+        if (dragTracking && !pinchCaptured) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragCaptured && event.pointerCount == 1) {
+                        val dx = event.x - dragDownX
+                        val dy = event.y - dragDownY
+                        if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.25f) {
+                            val dir = if (dx < 0f) PageTurnDirection.FORWARD else PageTurnDirection.BACKWARD
+                            if (onPageTurnBegin?.invoke(dir, event.x, event.y) == true) {
+                                dragCaptured = true
+                                dragDirection = dir
+                                dragLastX = event.x
+                                dragLastTimeMs = event.eventTime
+                                val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                                try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+                                return true
+                            } else {
+                                dragTracking = false
+                            }
+                        }
+                    } else if (dragCaptured) {
+                        val dtMs = (event.eventTime - dragLastTimeMs).coerceAtLeast(1L)
+                        dragVelocityPxPerSec = (event.x - dragLastX) * 1000f / dtMs
+                        dragLastX = event.x
+                        dragLastTimeMs = event.eventTime
+                        onPageTurnMove?.invoke(event.x, event.y)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    dragTracking = false
+                    if (dragCaptured) {
+                        dragCaptured = false
+                        val totalDx = event.x - dragDownX
+                        val viewW = width.coerceAtLeast(1).toFloat()
+                        val minFlingVelocity = 320f * density
+                        val commit = event.actionMasked == MotionEvent.ACTION_UP && when (dragDirection) {
+                            PageTurnDirection.FORWARD -> totalDx < -viewW * 0.18f || dragVelocityPxPerSec < -minFlingVelocity
+                            PageTurnDirection.BACKWARD -> totalDx > viewW * 0.18f || dragVelocityPxPerSec > minFlingVelocity
+                        }
+                        onPageTurnEnd?.invoke(commit)
+                        return true
+                    }
+                }
+            }
         }
         if (pinchEnabled?.invoke() == true && onScale != null) {
             if (event.actionMasked == android.view.MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
