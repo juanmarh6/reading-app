@@ -97,7 +97,8 @@ class PageTurnGeometryTest {
     @Test
     fun middleZoneSelectsMiddleEdgeModeAndTracksSmoothlyFromCenter() {
         assertEquals(PageCurlAnchorMode.TOP_CORNER, PageTurnGeometry.anchorModeForY(200f, 2000f))
-        assertEquals(PageCurlAnchorMode.MIDDLE_EDGE, PageTurnGeometry.anchorModeForY(1000f, 2000f))
+        assertEquals(PageCurlAnchorMode.MIDDLE_EDGE, PageTurnGeometry.anchorModeForY(900f, 2000f))
+        assertEquals(PageCurlAnchorMode.BOTTOM_CORNER, PageTurnGeometry.anchorModeForY(1200f, 2000f))
         assertEquals(PageCurlAnchorMode.BOTTOM_CORNER, PageTurnGeometry.anchorModeForY(1700f, 2000f))
 
         // Dragging from center (500px on 1000px width) starts cleanly at 0 progress with zero jump
@@ -109,5 +110,15 @@ class PageTurnGeometryTest {
         // Corner fold dragged up toward middle stays well-behaved (ex never shoots to -2000)
         val fold = PageTurnGeometry.computeBezierFold(1000f, 2000f, 850f, 1000f, 1000f, 2000f)
         assertTrue("Expected ex to stay inside reasonable page bounds (was ${fold.ex})", fold.ex > 500f)
+
+        // 3D hinged book-page mesh produces finite, monotonically sweeping vertices with perspective lift
+        val verts = FloatArray((PageTurnGeometry.HINGE_MESH_COLS + 1) * (PageTurnGeometry.HINGE_MESH_ROWS + 1) * 2)
+        val edgeMid = PageTurnGeometry.fillHingedPageMesh(1000f, 2000f, 0.5f, PageTurnDirection.FORWARD, 0.5f, verts)
+        assertEquals(500f, edgeMid, 0.01f)
+        assertTrue(verts.all { it.isFinite() })
+        // Spine stays anchored at x = 0 while outer right edge lifts slightly in 3D perspective
+        assertEquals(0f, verts[0], 0.01f)
+        val outerTopY = verts[PageTurnGeometry.HINGE_MESH_COLS * 2 + 1]
+        assertTrue("Expected outer top corner to lift slightly upward in 3D perspective (was $outerTopY)", outerTopY < 0f)
     }
 }

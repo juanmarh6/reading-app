@@ -848,7 +848,13 @@ class BookReaderActivity : FragmentActivity() {
             return
         }
 
-        val edgeThreshold = if (isPagedMode) 0.24f else 0.20f
+        // In paged mode, give generous edge tap zones (28%, expanding to 38% in the bottom corners
+        // so one-handed thumb tapping in the bottom-right is effortless).
+        val edgeThreshold = when {
+            !isPagedMode -> 0.20f
+            yFraction >= 0.68f -> 0.38f
+            else -> 0.28f
+        }
         when {
             xFraction < edgeThreshold -> turnPage(PageTurnDirection.BACKWARD, touchYFraction = yFraction)
             xFraction > 1f - edgeThreshold -> turnPage(PageTurnDirection.FORWARD, touchYFraction = yFraction)

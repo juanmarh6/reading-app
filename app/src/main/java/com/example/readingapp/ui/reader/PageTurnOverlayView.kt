@@ -101,14 +101,78 @@ internal object PageTurnGeometry {
         return ax to ay
     }
 
+    const val HINGE_MESH_COLS = 16
+    const val HINGE_MESH_ROWS = 2
+
     fun anchorModeForY(startY: Float, height: Float): PageCurlAnchorMode {
         if (height <= 0f) return PageCurlAnchorMode.BOTTOM_CORNER
         val fraction = (startY / height).coerceIn(0f, 1f)
         return when {
-            fraction < 0.28f -> PageCurlAnchorMode.TOP_CORNER
-            fraction > 0.72f -> PageCurlAnchorMode.BOTTOM_CORNER
+            fraction < 0.32f -> PageCurlAnchorMode.TOP_CORNER
+            fraction >= 0.58f -> PageCurlAnchorMode.BOTTOM_CORNER
             else -> PageCurlAnchorMode.MIDDLE_EDGE
         }
+    }
+
+    /**
+     * Populates a 16x2 perspective-hinged book-page mesh into [outVerts] (zero allocations).
+     * Simulates a real paperback/hardcover page hinging smoothly around the book spine with
+     * gentle 3D perspective lift, elastic paper arch, and organic thumb flex — no rolled tube
+     * and no flat card slide.
+     */
+    fun fillHingedPageMesh(
+        width: Float,
+        height: Float,
+        progress: Float,
+        direction: PageTurnDirection,
+        thumbYFraction: Float,
+        outVerts: FloatArray,
+    ): Float {
+        val p = progress.coerceIn(0f, 1f)
+        val arch = sin(p * Math.PI).toFloat().coerceIn(0f, 1f)
+        val thumbV = thumbYFraction.coerceIn(0.25f, 0.75f)
+        val edgeX = when (direction) {
+            PageTurnDirection.FORWARD -> width * (1f - p)
+            PageTurnDirection.BACKWARD -> width * p
+        }
+        val waveAmp = width * 0.042f * arch
+        val maxLiftY = height * 0.030f * arch
+        val thumbBowX = width * 0.022f * arch
+
+        var index = 0
+        for (row in 0..HINGE_MESH_ROWS) {
+            val v = row.toFloat() / HINGE_MESH_ROWS.toFloat()
+            val verticalDistFromThumb = abs(v - thumbV)
+            val thumbWeight = (1f - verticalDistFromThumb * 1.4f).coerceIn(0f, 1f)
+            val centeredV = (v - 0.5f) * 2f // -1 at top, 0 at middle, +1 at bottom
+
+            for (col in 0..HINGE_MESH_COLS) {
+                val u = col.toFloat() / HINGE_MESH_COLS.toFloat()
+                val bendWeight = sin(u * Math.PI).toFloat()
+                val x: Float
+                val liftFactor: Float
+                if (direction == PageTurnDirection.FORWARD) {
+                    // Hinged at left spine (u = 0), right edge (u = 1) sweeps right -> left.
+                    val base = u * edgeX
+                    val elasticWave = bendWeight * waveAmp
+                    val thumbPull = -u * thumbBowX * thumbWeight
+                    x = base + elasticWave + thumbPull
+                    liftFactor = u
+                } else {
+                    // Hinged at right edge (u = 1), left edge (u = 0) sweeps left -> right.
+                    val span = width - edgeX
+                    val base = edgeX + u * span
+                    val elasticWave = -bendWeight * waveAmp
+                    val thumbPull = (1f - u) * thumbBowX * thumbWeight
+                    x = base + elasticWave + thumbPull
+                    liftFactor = 1f - u
+                }
+                val y = v * height + centeredV * maxLiftY * liftFactor
+                outVerts[index++] = x
+                outVerts[index++] = y
+            }
+        }
+        return edgeX
     }
 
     /**
@@ -272,8 +336,9 @@ internal object PageTurnGeometry {
 internal class PageTurnOverlayView(context: Context) : View(context) {
     private val density = context.resources.displayMetrics.density
     private val maxCastShadowPx = 46f * density
-    private val maxSheetShadowPx = 40f * density
+    private val maxSheetShadowPx = 54f * density
     private val slideShadowPx = 28f * density
+    private val hingeMeshVerts = FloatArray((PageTurnGeometry.HINGE_MESH_COLS + 1) * (PageTurnGeometry.HINGE_MESH_ROWS + 1) * 2)
 
     private var snapshot: Bitmap? = null
     private var snapshotCanvas: Canvas? = null
@@ -301,12 +366,13 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
     private val ghostBackPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 56 }
     private val paperFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val backShadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val hingeSurfaceShadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ambientRevealPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val castShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val frontCreaseShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val sheetRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1f * density
+        strokeWidth = 1.1f * density
     }
     private val edgeHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -335,6 +401,19 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         0f, 0f, 1f, 0f,
         intArrayOf(0x6E000000, 0x20000000, 0x26FFFFFF, 0x1E000000, 0x4E000000),
         floatArrayOf(0f, 0.24f, 0.54f, 0.82f, 1f),
+        Shader.TileMode.CLAMP,
+    )
+    // Soft 3D page-arch lighting across a hinging book page (spine shadow -> warm crest -> lifted rim).
+    private val lightHingeSurfaceShader = LinearGradient(
+        0f, 0f, 1f, 0f,
+        intArrayOf(0x22000000, 0x05000000, 0x1AFFFFFF, 0x04000000, 0x1C000000),
+        floatArrayOf(0f, 0.14f, 0.58f, 0.86f, 1f),
+        Shader.TileMode.CLAMP,
+    )
+    private val darkHingeSurfaceShader = LinearGradient(
+        0f, 0f, 1f, 0f,
+        intArrayOf(0x40000000, 0x0A000000, 0x18FFFFFF, 0x0A000000, 0x36000000),
+        floatArrayOf(0f, 0.14f, 0.58f, 0.86f, 1f),
         Shader.TileMode.CLAMP,
     )
     private val lightCastShadowShader = LinearGradient(
@@ -587,10 +666,11 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         paperBackColor = blendPaperBackColor(paperBgArgb, lightTheme)
         paperFillPaint.color = paperBackColor
         backShadePaint.shader = if (lightTheme) lightBackCurlShader else darkBackCurlShader
+        hingeSurfaceShadePaint.shader = if (lightTheme) lightHingeSurfaceShader else darkHingeSurfaceShader
         castShadowPaint.shader = if (lightTheme) lightCastShadowShader else darkCastShadowShader
         frontCreaseShadowPaint.shader = frontCreaseShader
         edgeHighlightPaint.color = if (lightTheme) 0x36000000 else 0x34FFFFFF
-        sheetRimPaint.color = if (lightTheme) 0x22000000 else 0x28FFFFFF
+        sheetRimPaint.color = if (lightTheme) 0x28000000 else 0x2EFFFFFF
         ghostBackPaint.alpha = if (lightTheme) 56 else 48
     }
 
@@ -654,59 +734,127 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
     }
 
     /**
-     * Tactile physical-sheet glide when dragging horizontally from the middle of the page
-     * (Apple Books / Kindle real-sheet style): no rolled cylinder — the top sheet lifts and
-     * glides cleanly off the page below with ambient light reveal, crisp paper-thickness rim,
-     * and a soft multi-stop cast drop shadow onto the live underlying page.
+     * 3D hinged book-page flip for lateral middle-band drags:
+     * The turning page hinges smoothly from the spine with subtle 3D perspective lift, elastic
+     * paper arch via a 16x2 GPU bitmap mesh, curved surface lighting, ambient depth reveal, and
+     * a soft cast drop shadow — genuinely like turning a real book page without a rolled-up tube
+     * or a flat slide.
      */
     private fun drawMiddleEdgeCurl(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {
         val p = progress.coerceIn(0f, 1f)
         val arch = sin(p * Math.PI).toFloat().coerceIn(0f, 1f)
-        val shadowW = minOf(w * 0.11f, maxSheetShadowPx) * (0.25f + 0.75f * arch)
-        val dx = when (activeDirection) {
-            PageTurnDirection.FORWARD -> -w * p
-            PageTurnDirection.BACKWARD -> w * p
-        }
-        val edgeX = if (activeDirection == PageTurnDirection.FORWARD) w + dx else dx
+        val thumbYFraction = (currentRawTouchY / h.coerceAtLeast(1f)).coerceIn(0.25f, 0.75f)
+        val edgeX = PageTurnGeometry.fillHingedPageMesh(
+            width = w,
+            height = h,
+            progress = p,
+            direction = activeDirection,
+            thumbYFraction = thumbYFraction,
+            outVerts = hingeMeshVerts,
+        )
 
-        // 1. Subtle ambient light-occlusion veil over the newly uncovered page underneath
-        //    (brightens smoothly as the top sheet glides away, giving real physical depth).
-        val maxOcclusionAlpha = if (isLightTheme) 0.13f else 0.24f
+        // Extract the 3 outer-edge vertices (top, middle, bottom) of the warped sheet for exact clipping/rim.
+        val stride = (PageTurnGeometry.HINGE_MESH_COLS + 1) * 2
+        val outerColOffset = if (activeDirection == PageTurnDirection.FORWARD) {
+            PageTurnGeometry.HINGE_MESH_COLS * 2
+        } else {
+            0
+        }
+        val topEdgeX = hingeMeshVerts[outerColOffset]
+        val topEdgeY = hingeMeshVerts[outerColOffset + 1]
+        val midEdgeX = hingeMeshVerts[stride + outerColOffset]
+        val midEdgeY = hingeMeshVerts[stride + outerColOffset + 1]
+        val botEdgeX = hingeMeshVerts[stride * 2 + outerColOffset]
+        val botEdgeY = hingeMeshVerts[stride * 2 + outerColOffset + 1]
+
+        // Exact polygon of the warped turning sheet (used for clipping lighting & shadow cleanly).
+        pathFoldRegion.rewind()
+        if (activeDirection == PageTurnDirection.FORWARD) {
+            pathFoldRegion.moveTo(0f, 0f)
+            pathFoldRegion.lineTo(topEdgeX, topEdgeY)
+            pathFoldRegion.quadTo(midEdgeX, midEdgeY, botEdgeX, botEdgeY)
+            pathFoldRegion.lineTo(0f, h)
+            pathFoldRegion.close()
+        } else {
+            pathFoldRegion.moveTo(w, 0f)
+            pathFoldRegion.lineTo(topEdgeX, topEdgeY)
+            pathFoldRegion.quadTo(midEdgeX, midEdgeY, botEdgeX, botEdgeY)
+            pathFoldRegion.lineTo(w, h)
+            pathFoldRegion.close()
+        }
+
+        // 1. Subtle ambient light-occlusion veil over the live next/previous page underneath.
+        val maxOcclusionAlpha = if (isLightTheme) 0.16f else 0.28f
         val occlusionAlpha = ((1f - p) * maxOcclusionAlpha * 255f).roundToInt().coerceIn(0, 255)
         if (occlusionAlpha > 1) {
+            val revealSave = canvas.save()
+            canvas.clipOutPath(pathFoldRegion)
             ambientRevealPaint.color = Color.argb(occlusionAlpha, 0, 0, 0)
-            if (activeDirection == PageTurnDirection.FORWARD && edgeX < w) {
-                canvas.drawRect(edgeX.coerceAtLeast(0f), 0f, w, h, ambientRevealPaint)
-            } else if (activeDirection == PageTurnDirection.BACKWARD && edgeX > 0f) {
-                canvas.drawRect(0f, 0f, edgeX.coerceAtMost(w), h, ambientRevealPaint)
-            }
+            canvas.drawRect(0f, 0f, w, h, ambientRevealPaint)
+            canvas.restoreToCount(revealSave)
         }
 
-        // 2. Soft physical drop shadow cast by the gliding top sheet onto the page below.
+        // 2. Soft dynamic 3D drop shadow cast from the lifted arching page onto the page underneath.
+        val shadowW = minOf(w * 0.15f, maxSheetShadowPx) * (0.20f + 0.80f * arch)
         if (shadowW > 0.5f && edgeX in 0.5f..(w - 0.5f)) {
+            val shadowSave = canvas.save()
+            canvas.clipOutPath(pathFoldRegion)
             shaderMatrix.reset()
             shaderMatrix.setScale(shadowW, 1f)
             if (activeDirection == PageTurnDirection.FORWARD) {
-                shaderMatrix.postTranslate(edgeX, 0f)
+                shaderMatrix.postTranslate(midEdgeX, 0f)
                 castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-                canvas.drawRect(edgeX, 0f, (edgeX + shadowW).coerceAtMost(w), h, castShadowPaint)
+                canvas.drawRect(midEdgeX - shadowW * 0.25f, 0f, (edgeX + shadowW).coerceAtMost(w), h, castShadowPaint)
             } else {
                 shaderMatrix.postRotate(180f)
-                shaderMatrix.postTranslate(edgeX, 0f)
+                shaderMatrix.postTranslate(midEdgeX, 0f)
                 castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-                canvas.drawRect((edgeX - shadowW).coerceAtLeast(0f), 0f, edgeX, h, castShadowPaint)
+                canvas.drawRect((edgeX - shadowW).coerceAtLeast(0f), 0f, midEdgeX + shadowW * 0.25f, h, castShadowPaint)
             }
+            canvas.restoreToCount(shadowSave)
         }
 
-        // 3. The gliding physical top sheet itself — crisp, upright, with subtle paper-edge rim.
-        val sheetSave = canvas.save()
-        canvas.translate(dx, 0f)
-        canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
-        if (edgeX in 0.5f..(w - 0.5f)) {
-            val rimX = if (activeDirection == PageTurnDirection.FORWARD) w - 0.5f * density else 0.5f * density
-            canvas.drawLine(rimX, 0f, rimX, h, sheetRimPaint)
+        // 3. Draw the 3D perspective-hinged, gently arched book page via GPU bitmap mesh.
+        val sheetSpan = if (activeDirection == PageTurnDirection.FORWARD) edgeX else (w - edgeX)
+        if (sheetSpan > 1f) {
+            canvas.drawBitmapMesh(
+                bmp,
+                PageTurnGeometry.HINGE_MESH_COLS,
+                PageTurnGeometry.HINGE_MESH_ROWS,
+                hingeMeshVerts,
+                0,
+                null,
+                0,
+                bitmapPaint,
+            )
+
+            // 4. Curved 3D paper lighting across the arching sheet (spine shadow -> crest light -> edge shade).
+            val shadeAlpha = (arch * 255f).roundToInt().coerceIn(0, 255)
+            if (shadeAlpha > 4) {
+                val shadeSave = canvas.save()
+                canvas.clipPath(pathFoldRegion)
+                hingeSurfaceShadePaint.alpha = shadeAlpha
+                shaderMatrix.reset()
+                shaderMatrix.setScale(sheetSpan.coerceAtLeast(1f), 1f)
+                if (activeDirection == PageTurnDirection.FORWARD) {
+                    shaderMatrix.postTranslate(0f, 0f)
+                } else {
+                    shaderMatrix.postRotate(180f)
+                    shaderMatrix.postTranslate(w, 0f)
+                }
+                hingeSurfaceShadePaint.shader?.setLocalMatrix(shaderMatrix)
+                canvas.drawRect(0f, 0f, w, h, hingeSurfaceShadePaint)
+                canvas.restoreToCount(shadeSave)
+            }
+
+            // 5. Crisp physical paper-edge curve along the lifted outer edge.
+            if (edgeX in 1f..(w - 1f)) {
+                pathEdgeOutline.rewind()
+                pathEdgeOutline.moveTo(topEdgeX, topEdgeY)
+                pathEdgeOutline.quadTo(midEdgeX, midEdgeY, botEdgeX, botEdgeY)
+                canvas.drawPath(pathEdgeOutline, sheetRimPaint)
+            }
         }
-        canvas.restoreToCount(sheetSave)
     }
 
     private fun drawBezierBookCurl(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {
