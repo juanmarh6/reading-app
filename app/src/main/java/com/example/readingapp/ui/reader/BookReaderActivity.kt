@@ -128,6 +128,7 @@ class BookReaderActivity : FragmentActivity() {
     private var teleprompterConfig by mutableStateOf(TeleprompterConfig())
     private var teleprompterSettingsOpen by mutableStateOf(false)
     private var teleprompterGuideFraction by mutableFloatStateOf(TeleprompterMath.GUIDE_REST_FRACTION)
+    internal val currentTeleprompterGuideFraction: Float get() = teleprompterGuideFraction
     private var teleprompterHint by mutableStateOf<String?>(null)
     private var teleprompterHintJob: Job? = null
     private var pendingPausedTapJob: Job? = null
@@ -141,6 +142,8 @@ class BookReaderActivity : FragmentActivity() {
     private var chapterAdvancePending = false
     private var chapterAdvanceWaitMs = 0L
     private var chapterAdvanceOriginHref: String? = null
+    private var chapterAdvanceOriginWebViewId = 0
+    private var guideLeadInStartScrollY = 0
     private var pdfTileRefreshAccumMs = 0L
     private var pdfBottomStallMs = 0L
     private lateinit var teleprompterDriver: TeleprompterScrollDriver
@@ -635,12 +638,19 @@ class BookReaderActivity : FragmentActivity() {
                     val hrefChanged = currentLocator?.href != locator.href
                     currentLocator = locator
                     saveLocatorDebounced(loaded, locator)
-                    if (hrefChanged && teleprompterStatus != TeleprompterStatus.Off && supportsReflowPrefs) {
-                        teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
+                    if (hrefChanged && teleprompterStatus != TeleprompterStatus.Off) {
+                        val activeWebView = findActiveEpubWebView(navigatorContainer)
+                        val atTop = chapterAdvancePending ||
+                            (locator.locations.progression ?: 0.0) <= 0.02 ||
+                            (activeWebView?.scrollY ?: 0) <= 4
+                        guideLeadInStartScrollY = if (atTop) 0 else (activeWebView?.scrollY ?: 0)
+                        teleprompterGuideFraction = TeleprompterMath.initialGuideFraction(atPageTop = atTop)
                         chapterBottomStallMs = 0L
                         runwayWaitMs = 0L
-                        findActiveEpubWebView(navigatorContainer)?.let { webView ->
-                            ensureEpubRunwayInjected(webView, epubRunwayKey(webView, locator.href))
+                        if (supportsReflowPrefs) {
+                            activeWebView?.let { webView ->
+                                ensureEpubRunwayInjected(webView, epubRunwayKey(webView, locator.href))
+                            }
                         }
                     }
                 }
@@ -1207,6 +1217,8 @@ class BookReaderActivity : FragmentActivity() {
         chapterAdvancePending = false
         chapterAdvanceWaitMs = 0L
         chapterAdvanceOriginHref = null
+        chapterAdvanceOriginWebViewId = 0
+        guideLeadInStartScrollY = if (isPdf) 0 else (findActiveEpubWebView(navigatorContainer)?.scrollY ?: 0)
         teleprompterGuideFraction = TeleprompterMath.initialGuideFraction(isTeleprompterAtPageTop(isPdf))
         pixelStepAccumulator.reset()
         chapterBottomStallMs = 0L
@@ -1258,6 +1270,7 @@ class BookReaderActivity : FragmentActivity() {
                 teleprompterGuideFraction > TeleprompterMath.GUIDE_START_FRACTION &&
                 teleprompterGuideFraction >= TeleprompterMath.GUIDE_REST_FRACTION - 0.001f
             ) {
+                guideLeadInStartScrollY = findActiveEpubWebView(navigatorContainer)?.scrollY ?: 0
                 teleprompterGuideFraction = TeleprompterMath.GUIDE_START_FRACTION
             }
             if (supportsReflowPrefs) {
@@ -1279,6 +1292,8 @@ class BookReaderActivity : FragmentActivity() {
         chapterAdvancePending = false
         chapterAdvanceWaitMs = 0L
         chapterAdvanceOriginHref = null
+        chapterAdvanceOriginWebViewId = 0
+        guideLeadInStartScrollY = 0
         teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
         pendingPausedTapJob?.cancel()
         pendingPausedTapJob = null
@@ -1415,6 +1430,7 @@ class BookReaderActivity : FragmentActivity() {
             }
             TeleprompterGestureEffect.PauseByRewindDrag -> {
                 val isPdf = book?.format.equals("pdf", ignoreCase = true)
+                guideLeadInStartScrollY = if (isPdf) 0 else (findActiveEpubWebView(navigatorContainer)?.scrollY ?: 0)
                 teleprompterGuideFraction = TeleprompterMath.initialGuideFraction(isTeleprompterAtPageTop(isPdf))
                 pauseTeleprompter(haptic = false)
             }
@@ -1522,15 +1538,28 @@ class BookReaderActivity : FragmentActivity() {
 
         if (chapterAdvancePending) {
             chapterAdvanceWaitMs += dtMs
-            if (currentLocator?.href != chapterAdvanceOriginHref || chapterAdvanceWaitMs >= 450L) {
+            val activeWebView = findActiveEpubWebView(navigatorContainer)
+            val switchedWebView = activeWebView != null &&
+                System.identityHashCode(activeWebView) != chapterAdvanceOriginWebViewId
+            val switchedHref = currentLocator?.href != null &&
+                currentLocator?.href != chapterAdvanceOriginHref
+            val newChapterReady = (switchedWebView && (switchedHref || activeWebView.scrollY <= 12)) ||
+                (switchedHref && activeWebView != null && activeWebView.scrollY <= 12) ||
+                chapterAdvanceWaitMs >= 1_200L
+            if (newChapterReady) {
                 chapterAdvancePending = false
                 chapterAdvanceWaitMs = 0L
                 chapterAdvanceOriginHref = null
+                chapterAdvanceOriginWebViewId = 0
+                if (switchedWebView && activeWebView.scrollY > 0) {
+                    activeWebView.scrollTo(0, 0)
+                }
+                guideLeadInStartScrollY = activeWebView?.scrollY ?: 0
                 teleprompterGuideFraction = TeleprompterMath.GUIDE_START_FRACTION
+                pixelStepAccumulator.reset()
                 teleprompterDriver.resetRamp()
-            } else {
-                return
             }
+            return
         }
 
         val webView = findActiveEpubWebView(navigatorContainer) ?: return
@@ -1542,7 +1571,8 @@ class BookReaderActivity : FragmentActivity() {
         // Top-of-page lead-in: glide the reading guide smoothly from line 1 down to the resting band
         // at exact teleprompter speed before scrolling begins, mirroring the smooth end-of-page exit.
         if (teleprompterGuideFraction < TeleprompterMath.GUIDE_REST_FRACTION - 0.001f) {
-            if (webView.scrollY > 12) {
+            val manualScrollThresholdPx = (36f * resources.displayMetrics.density).roundToInt()
+            if (webView.scrollY > guideLeadInStartScrollY + manualScrollThresholdPx) {
                 teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
             } else {
                 teleprompterGuideFraction = TeleprompterMath.advanceGuideFraction(
@@ -1596,22 +1626,19 @@ class BookReaderActivity : FragmentActivity() {
         val href = currentLocator?.href
         val idx = pub?.readingOrder?.indexOfFirst { it.href == href } ?: -1
         if (pub != null && idx in 0 until pub.readingOrder.lastIndex) {
+            val outgoingWebView = findActiveEpubWebView(navigatorContainer)
             chapterBottomStallMs = 0L
             runwayWaitMs = 0L
             confirmedRunwayKey = null
             pendingRunwayKey = null
             chapterAdvanceOriginHref = href
+            chapterAdvanceOriginWebViewId = outgoingWebView?.let(System::identityHashCode) ?: 0
             chapterAdvancePending = true
             chapterAdvanceWaitMs = 0L
+            guideLeadInStartScrollY = 0
             teleprompterGuideFraction = TeleprompterMath.GUIDE_START_FRACTION
             pixelStepAccumulator.reset()
-            navigator?.goForward(animated = false) {
-                chapterAdvancePending = false
-                chapterAdvanceWaitMs = 0L
-                chapterAdvanceOriginHref = null
-                teleprompterGuideFraction = TeleprompterMath.GUIDE_START_FRACTION
-                teleprompterDriver.resetRamp()
-            }
+            navigator?.goForward(animated = false) {}
             teleprompterDriver.resetRamp()
         } else {
             chapterBottomStallMs = 0L

@@ -600,6 +600,80 @@ class BookReaderActivityInstrumentedTest {
         }
     }
 
+    @Test
+    fun epubTeleprompterChapterAdvanceStartsGuideAtFirstLineWithoutTeleport() = runBlocking {
+        val id = "epub-teleprompter-ch-entry-it-${System.currentTimeMillis()}"
+        val file = File(context.filesDir, "$id.epub")
+        createEpub(file, longChapterOne = false, longChapterTwo = true)
+        val preferences = com.example.readingapp.ReaderPreferences(context)
+        val previousScrollPref = preferences.continuousScroll.first()
+        val previousSpeed = preferences.readerSettings.first().teleprompterSpeedDpPerSec
+        preferences.setContinuousScroll(true)
+        preferences.setTeleprompterSpeed(100f)
+        dao.put(Book(id, "Teleprompter chapter entry fixture", "", file.absolutePath, "epub"))
+        try {
+            val scenario = ActivityScenario.launch<BookReaderActivity>(
+                Intent(context, BookReaderActivity::class.java).putExtra(BookReaderActivity.EXTRA_BOOK_ID, id)
+            )
+            try {
+                val fragment = awaitFragment(scenario)
+                val webView = awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+
+                // Reveal controls and activate Teleprompter on short Chapter 1 so it advances into Chapter 2.
+                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                awaitView<ComposeView>(scenario) { it is ComposeView && it.visibility == View.VISIBLE }
+                val autoLabel = context.getString(com.example.readingapp.R.string.reader_action_teleprompter)
+                waitFor { device.findObject(By.text(autoLabel)) != null }
+                device.findObject(By.text(autoLabel)).click()
+
+                // Poll without waitForIdleSync() so we observe live frames while Choreographer + guide animate!
+                val deadline = System.currentTimeMillis() + 15_000L
+                while (System.currentTimeMillis() < deadline && !currentHref(fragment).contains("chapter2")) {
+                    Thread.sleep(40)
+                }
+                assertTrue("Timed out waiting for chapter2", currentHref(fragment).contains("chapter2"))
+                // Capture guide & scrollY across live frames right after Chapter 2 becomes active.
+                val samples = mutableListOf<Pair<Float, Int>>()
+                repeat(8) {
+                    val guide = viewValue {
+                        var g = -1f
+                        scenario.onActivity { g = it.currentTeleprompterGuideFraction }
+                        g
+                    }
+                    val scrollY = viewValue { findActiveEpubWebView(fragment.requireView())?.scrollY ?: -1 }
+                    samples.add(guide to scrollY)
+                    Thread.sleep(60)
+                }
+                val summary = samples.joinToString { (g, sy) -> "(g=${"%.3f".format(g)},y=$sy)" }
+                Log.i("ReaderInstrumentation", "Ch2 live samples: $summary")
+                val firstGuide = samples.first().first
+                val lastGuide = samples.last().first
+                val maxScrollDuringLeadIn = samples.maxOf { it.second }
+                assertTrue("Expected guide to start near line 1 (< 0.18f), samples=$summary", firstGuide < 0.18f)
+                assertTrue("Expected guide to glide smoothly downward without jumping straight to 0.30f, samples=$summary", lastGuide > firstGuide && lastGuide < 0.295f)
+                assertTrue("Expected Chapter 2 to stay at top during lead-in (maxScroll=$maxScrollDuringLeadIn), samples=$summary", maxScrollDuringLeadIn <= 12)
+                // Once lead-in finishes (~2.3s at 100 dp/s), Chapter 2 resumes scrolling smoothly.
+                val scrollDeadline = System.currentTimeMillis() + 10_000L
+                while (System.currentTimeMillis() < scrollDeadline &&
+                    (viewValue { findActiveEpubWebView(fragment.requireView())?.scrollY ?: 0 }) <= 40
+                ) {
+                    Thread.sleep(80)
+                }
+                val finalScrollY = viewValue { findActiveEpubWebView(fragment.requireView())?.scrollY ?: 0 }
+                assertTrue("Expected Chapter 2 to scroll after top lead-in completed (finalScrollY=$finalScrollY)", finalScrollY > 40)
+                scenario.close()
+            } finally {
+                runCatching { scenario.close() }
+            }
+        } finally {
+            preferences.setContinuousScroll(previousScrollPref)
+            preferences.setTeleprompterSpeed(previousSpeed)
+            dao.deleteById(id)
+            file.delete()
+        }
+    }
+
     private fun createPdf(file: File, pageCount: Int = 2) {
         val pdf = PdfDocument()
         try {
