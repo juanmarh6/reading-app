@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -64,6 +65,7 @@ import java.util.UUID
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent { ReadingApp() }
     }
 }
@@ -188,7 +190,7 @@ private fun AppRoot(preferences: ReaderPreferences) {
             }
         }
     }, floatingActionButton = {
-        if (destination == Destination.HOME || destination == Destination.LIBRARY) {
+        if ((destination == Destination.HOME || destination == Destination.LIBRARY) && books.isNotEmpty()) {
             FloatingActionButton(onClick = openPicker) {
                 Icon(Icons.Filled.Add, stringResource(R.string.add_books))
             }
@@ -367,6 +369,14 @@ private suspend fun importDownloadedBook(
             val cachedCover = metadataService.saveCoverBytes(coverBytes, prepared.id)
             if (cachedCover != null) {
                 prepared = prepared.copy(coverPath = cachedCover)
+            }
+        }
+        if (prepared.coverPath.isNullOrBlank() && prepared.format.equals("pdf", ignoreCase = true)) {
+            val renderedCover = withContext(Dispatchers.IO) {
+                com.example.readingapp.data.PdfCoverExtractor.extractFirstPageCover(File(prepared.filePath))
+            }
+            if (renderedCover != null) {
+                prepared = prepared.copy(coverPath = renderedCover)
             }
         }
         dao.put(prepared)

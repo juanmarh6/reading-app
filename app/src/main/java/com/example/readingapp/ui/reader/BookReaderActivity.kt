@@ -5,7 +5,7 @@ import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
-import androidx.activity.compose.BackHandler
+import androidx.activity.OnBackPressedCallback
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -134,6 +134,24 @@ class BookReaderActivity : FragmentActivity() {
         host = FrameLayout(this)
         navigatorContainer = PinchGestureContainer(this).apply { id = View.generateViewId() }
         host.addView(navigatorContainer, FrameLayout.LayoutParams(-1, -1))
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    panel != ReaderPanel.None -> closePanel()
+                    else -> {
+                        val previousLocator = locatorHistory.pop()
+                        when {
+                            previousLocator != null -> goToLocator(previousLocator, addToHistory = false)
+                            controlsVisible -> {
+                                controlsVisible = false
+                                syncOverlayVisibility()
+                            }
+                            else -> finish()
+                        }
+                    }
+                }
+            }
+        })
         val overlay = ComposeView(this).apply {
             isClickable = false
             isFocusable = false
@@ -155,27 +173,6 @@ class BookReaderActivity : FragmentActivity() {
                     applyReaderSystemBars(chrome.isLight, immersive)
                 }
                 MaterialTheme(colorScheme = readerColorScheme(chrome)) {
-                    BackHandler {
-                        when {
-                            panel != ReaderPanel.None -> {
-                                closePanel()
-                            }
-                            else -> {
-                                val previousLocator = locatorHistory.pop()
-                                when {
-                                    previousLocator != null -> {
-                                        goToLocator(previousLocator, addToHistory = false)
-                                    }
-                                    controlsVisible -> {
-                                        controlsVisible = false
-                                    }
-                                    else -> {
-                                        finish()
-                                    }
-                                }
-                            }
-                        }
-                    }
                     val chapterLabel = when {
                         isPdf && pdfPageCount > 0 -> getString(R.string.page_count, pdfPage + 1, pdfPageCount)
                         else -> chapterLabelFor(currentLocator)

@@ -75,7 +75,7 @@
     <string name="reading_description">Tipografía, ritmo y apariencia del lector.</string>
     <string name="accessibility_description">Opciones para facilitar la lectura y navegación.</string>
     <string name="library_description">Preferencias para organizar tu catálogo.</string>
-    <string name="about_description">Información de ReadingApp.</string>
+    <string name="about_description">Información de Lectura.</string>
     <string name="app_theme">Tema de la aplicación</string>
     <string name="theme_dark_app">Oscuro</string>
     <string name="theme_amoled_app">Negro AMOLED</string>
