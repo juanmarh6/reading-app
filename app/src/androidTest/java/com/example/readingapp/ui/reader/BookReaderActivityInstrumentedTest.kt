@@ -544,6 +544,62 @@ class BookReaderActivityInstrumentedTest {
         }
     }
 
+    @Test
+    fun pagedModeUnifiedCurlDragsTurnForwardBackwardCancelAndBlockVerticalSwipe() = runBlocking {
+        val id = "epub-curl-drags-it-${System.currentTimeMillis()}"
+        val file = File(context.filesDir, "$id.epub")
+        createEpub(file)
+        val preferences = com.example.readingapp.ReaderPreferences(context)
+        val previousScrollPref = preferences.continuousScroll.first()
+        val previousAnimPref = preferences.readerSettings.first().pageTurnAnimation
+        preferences.setContinuousScroll(false)
+        preferences.setPageTurnAnimation(PageTurnAnimationStyle.CURL.prefValue)
+        dao.put(Book(id, "Paged curl drags fixture", "", file.absolutePath, "epub"))
+        try {
+            val scenario = ActivityScenario.launch<BookReaderActivity>(
+                Intent(context, BookReaderActivity::class.java).putExtra(BookReaderActivity.EXTRA_BOOK_ID, id)
+            )
+            try {
+                val fragment = awaitFragment(scenario)
+                awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                val readerSurface = awaitView<PinchGestureContainer>(scenario) { it is PinchGestureContainer && it.width > 0 && it.height > 0 }
+                val curlOverlay = awaitView<PageTurnOverlayView>(scenario) { it is PageTurnOverlayView }
+
+                // 1. Vertical upward swipe in paged mode must NOT turn page.
+                dispatchGestureThroughWindow(scenario, readerSurface, .50f, .78f, .50f, .22f)
+                Thread.sleep(350)
+                assertTrue("Vertical swipe should stay on chapter1", currentHref(fragment).contains("chapter1"))
+                assertEquals(View.GONE, visibilityOf(curlOverlay))
+
+                // 2. Middle-edge interactive drag forward advances cleanly to chapter2 and hides overlay.
+                dispatchGestureThroughWindow(scenario, readerSurface, .84f, .50f, .20f, .50f)
+                waitFor { currentHref(fragment).contains("chapter2") && visibilityOf(curlOverlay) == View.GONE }
+
+                // 3. Middle-edge backward pull-in drag returns cleanly to chapter1 and hides overlay.
+                dispatchGestureThroughWindow(scenario, readerSurface, .16f, .50f, .82f, .50f)
+                waitFor { currentHref(fragment).contains("chapter1") && visibilityOf(curlOverlay) == View.GONE }
+
+                // 4. Short slow forward drag (< 24% width) cancels and reverts cleanly back to chapter1.
+                dispatchGestureThroughWindow(scenario, readerSurface, .80f, .76f, .71f, .76f)
+                waitFor { visibilityOf(curlOverlay) == View.GONE }
+                Thread.sleep(250)
+                assertTrue("Cancelled drag must stay on chapter1", currentHref(fragment).contains("chapter1"))
+
+                // 5. Bottom-right corner drag forward advances cleanly to chapter2.
+                dispatchGestureThroughWindow(scenario, readerSurface, .90f, .88f, .20f, .72f)
+                waitFor { currentHref(fragment).contains("chapter2") && visibilityOf(curlOverlay) == View.GONE }
+                scenario.close()
+            } finally {
+                runCatching { scenario.close() }
+            }
+        } finally {
+            preferences.setContinuousScroll(previousScrollPref)
+            preferences.setPageTurnAnimation(previousAnimPref)
+            dao.deleteById(id)
+            file.delete()
+        }
+    }
+
     private fun createPdf(file: File, pageCount: Int = 2) {
         val pdf = PdfDocument()
         try {

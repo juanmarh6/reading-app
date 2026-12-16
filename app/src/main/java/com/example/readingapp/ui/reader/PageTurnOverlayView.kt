@@ -18,6 +18,7 @@ import android.view.View
 import android.view.animation.PathInterpolator
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -35,150 +36,48 @@ internal enum class PageTurnAnimationStyle(val prefValue: String) {
 
 internal enum class PageTurnDirection { FORWARD, BACKWARD }
 
-internal enum class PageCurlAnchorMode { TOP_CORNER, BOTTOM_CORNER, MIDDLE_EDGE }
-
 /**
- * Full 10-point quadratic Bezier paper-fold geometry matching real book page-curl physics
- * (Moon+ Reader / BookPageWidget model):
- * - (fx, fy): anchored corner of the turning sheet (right corner for FORWARD, left for BACKWARD)
- * - (ax, ay): lifted corner tip (driven by finger touch or natural tap arc)
- * - (ex, ey), (hx, hy): Bezier control points on the horizontal and vertical page edges
- * - (cx, cy), (jx, jy): Bezier curve start anchors on the page edges
- * - (bx, by), (kx, ky): Bezier curve endpoints on the lifted fold sides
- * - (dx, dy), (ix, iy): exact quadratic Bezier midpoints defining the curved paper spine ridge
+ * Unified, singularity-free real-book page-fold geometry (Apple Books / Google Play Books model).
+ *
+ * A single continuous physical fold line `L` (`V · N = lineOffset`) sweeps across the page from
+ * `t = 0` (completely flat at right edge) to `t = 1` (swept cleanly past the left spine):
+ * - Works continuously for every touch height `0%..100%` with zero mode jumps or dead zones.
+ * - Keeps the flat front of the page 100% sharp and undistorted (no accordion text squishing).
+ * - Projects the lifted sheet across `L` with natural 3D foreshortening `k` so the folded flap
+ *   arches off the book rather than rolling into a tight tube or lying flat like origami.
+ * - Straightens the fold smoothly toward vertical as it reaches the glued left spine (`x = 0`).
+ * - Runs in exact time-reverse (`t = 1 - progress`) for [PageTurnDirection.BACKWARD] so going
+ *   backward pulls the previous page naturally IN from the left spine over the stationary current page.
  */
-internal data class BezierPageFold(
-    val ax: Float,
-    val ay: Float,
-    val fx: Float,
-    val fy: Float,
-    val gx: Float,
-    val gy: Float,
-    val ex: Float,
-    val ey: Float,
-    val hx: Float,
-    val hy: Float,
-    val cx: Float,
-    val cy: Float,
-    val jx: Float,
-    val jy: Float,
-    val bx: Float,
-    val by: Float,
-    val kx: Float,
-    val ky: Float,
-    val dx: Float,
-    val dy: Float,
-    val ix: Float,
-    val iy: Float,
-    val foldAngleDeg: Float,
-    val foldSpanPx: Float,
+internal data class UnifiedPageFold(
+    val nx: Float,
+    val ny: Float,
+    val lineOffset: Float,
+    val angleDeg: Float,
+    val foreshortenK: Float,
+    val archHeight: Float,
+    val ridgeMidX: Float,
+    val ridgeMidY: Float,
+    val frontVertexCount: Int,
+    val liftedVertexCount: Int,
+    val backFlapVertexCount: Int,
+    val maxFlapDepthPx: Float,
 )
 
 internal object PageTurnGeometry {
-    /**
-     * Computes a realistic natural arc for a 1-tap page turn from [progress] in `0f..1f`.
-     * Starts lifting the touched corner smoothly, arches naturally mid-turn like a thumb flipping
-     * a paperback page, and clears cleanly past the opposite edge at `progress = 1f`.
-     */
-    fun tapArcTouchPoint(
-        width: Float,
-        height: Float,
-        progress: Float,
-        direction: PageTurnDirection,
-        fromTopCorner: Boolean,
-    ): Pair<Float, Float> {
-        val p = progress.coerceIn(0f, 1f)
-        val ax = when (direction) {
-            PageTurnDirection.FORWARD -> width * (0.96f - 1.94f * p)
-            PageTurnDirection.BACKWARD -> width * (0.04f + 1.94f * p)
-        }
-        val liftArch = sin(p * Math.PI).toFloat()
-        val ay = if (fromTopCorner) {
-            height * (0.08f + 0.16f * liftArch + 0.04f * (1f - p))
-        } else {
-            height * (0.92f - 0.18f * liftArch - 0.03f * (1f - p))
-        }
-        return ax to ay
-    }
+    /** Maximum polygon vertices produced when clipping a rectangle by a single half-plane (<= 5). */
+    const val MAX_POLY_FLOATS = 16
 
-    const val HINGE_MESH_COLS = 16
-    const val HINGE_MESH_ROWS = 2
-
-    fun anchorModeForY(startY: Float, height: Float): PageCurlAnchorMode {
-        if (height <= 0f) return PageCurlAnchorMode.BOTTOM_CORNER
-        val fraction = (startY / height).coerceIn(0f, 1f)
-        return when {
-            fraction < 0.26f -> PageCurlAnchorMode.TOP_CORNER
-            fraction >= 0.68f -> PageCurlAnchorMode.BOTTOM_CORNER
-            else -> PageCurlAnchorMode.MIDDLE_EDGE
-        }
-    }
-
-    /**
-     * Populates a 16x2 perspective-hinged book-page mesh into [outVerts] (zero allocations).
-     * Simulates a real paperback/hardcover page hinging smoothly around the book spine with
-     * gentle 3D perspective lift, elastic paper arch, and organic thumb flex — no rolled tube
-     * and no flat card slide.
-     */
-    fun fillHingedPageMesh(
-        width: Float,
-        height: Float,
-        progress: Float,
-        direction: PageTurnDirection,
-        thumbYFraction: Float,
-        outVerts: FloatArray,
-    ): Float {
-        val p = progress.coerceIn(0f, 1f)
-        val arch = sin(p * Math.PI).toFloat().coerceIn(0f, 1f)
-        val thumbV = thumbYFraction.coerceIn(0.25f, 0.75f)
-        val edgeX = when (direction) {
-            PageTurnDirection.FORWARD -> width * (1f - p)
-            PageTurnDirection.BACKWARD -> width * p
-        }
-        val waveAmp = width * 0.042f * arch
-        val maxLiftY = height * 0.030f * arch
-        val thumbBowX = width * 0.022f * arch
-
-        var index = 0
-        for (row in 0..HINGE_MESH_ROWS) {
-            val v = row.toFloat() / HINGE_MESH_ROWS.toFloat()
-            val verticalDistFromThumb = abs(v - thumbV)
-            val thumbWeight = (1f - verticalDistFromThumb * 1.4f).coerceIn(0f, 1f)
-            val centeredV = (v - 0.5f) * 2f // -1 at top, 0 at middle, +1 at bottom
-
-            for (col in 0..HINGE_MESH_COLS) {
-                val u = col.toFloat() / HINGE_MESH_COLS.toFloat()
-                val bendWeight = sin(u * Math.PI).toFloat()
-                val x: Float
-                val liftFactor: Float
-                if (direction == PageTurnDirection.FORWARD) {
-                    // Hinged at left spine (u = 0), right edge (u = 1) sweeps right -> left.
-                    val base = u * edgeX
-                    val elasticWave = bendWeight * waveAmp
-                    val thumbPull = -u * thumbBowX * thumbWeight
-                    x = base + elasticWave + thumbPull
-                    liftFactor = u
-                } else {
-                    // Hinged at right edge (u = 1), left edge (u = 0) sweeps left -> right.
-                    val span = width - edgeX
-                    val base = edgeX + u * span
-                    val elasticWave = -bendWeight * waveAmp
-                    val thumbPull = (1f - u) * thumbBowX * thumbWeight
-                    x = base + elasticWave + thumbPull
-                    liftFactor = 1f - u
-                }
-                val y = v * height + centeredV * maxLiftY * liftFactor
-                outVerts[index++] = x
-                outVerts[index++] = y
-            }
-        }
-        return edgeX
+    fun smoothStep(edge0: Float, edge1: Float, x: Float): Float {
+        if (edge1 <= edge0) return if (x >= edge1) 1f else 0f
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 
     /**
      * Maps a finger drag starting anywhere horizontally on screen ([startX]) into a smooth,
-     * jump-free normalized drag progress in `0f..1.35f` so grabbing the middle of the page lifts
-     * the page edge smoothly from the very first millimeter.
+     * jump-free normalized drag progress in `0f..1f`. Caps the effective sweep span at `80%`
+     * of page width so comfortable one-handed thumb sweeps finish effortlessly.
      */
     fun dragProgressFromStart(
         startX: Float,
@@ -190,155 +89,285 @@ internal object PageTurnGeometry {
         return when (direction) {
             PageTurnDirection.FORWARD -> {
                 val delta = (startX - currentX).coerceAtLeast(0f)
-                val span = startX.coerceAtLeast(width * 0.45f)
-                (delta / span).coerceIn(0f, 1.35f)
+                val span = startX.coerceIn(width * 0.52f, width * 0.90f)
+                (delta / span).coerceIn(0f, 1f)
             }
             PageTurnDirection.BACKWARD -> {
                 val delta = (currentX - startX).coerceAtLeast(0f)
-                val span = (width - startX).coerceAtLeast(width * 0.45f)
-                (delta / span).coerceIn(0f, 1.35f)
+                val span = (width - startX).coerceIn(width * 0.52f, width * 0.90f)
+                (delta / span).coerceIn(0f, 1f)
             }
         }
     }
 
     /**
-     * Computes all 10 quadratic Bezier fold points for a lifted corner at ([rawAx], [rawAy])
-     * anchored to corner ([fx], [fy]). Applies a physical lifting-cone clamp so dragging upward
-     * toward the middle of the page never shoots control points off-screen.
+     * Evaluates the continuous fold tilt angle (degrees) for any touch height `touchYFraction`
+     * (`0` = top edge, `0.5` = middle, `1` = bottom edge), vertical drag delta, and curl progress `t`.
+     *
+     * - Top/bottom corners tilt expressively (`±26°..±34°`) for classic dog-ear corner turns.
+     * - Middle-edge drags have a gentle, organic living cant (`~4°..9°`, steered subtly by vertical
+     *   thumb movement) so the page never feels like a rigid vertical guillotine.
+     * - As the fold approaches the glued left spine (`t -> 1`), the angle relaxes smoothly toward
+     *   vertical, matching the physical constraint of a bound book spine.
      */
-    fun computeBezierFold(
+    fun computeFoldAngleDeg(
+        touchYFraction: Float,
+        dragDeltaYFraction: Float,
+        curlT: Float,
+    ): Float {
+        val t = curlT.coerceIn(0f, 1f)
+        val centered = ((touchYFraction.coerceIn(0f, 1f) - 0.5f) * 2f) // -1 top .. +1 bottom
+        // C1-continuous cubic-blended curve tuned for portrait phones:
+        // gentle natural cant in middle (~4.5°), poised diagonal curl at corners (~±24°).
+        val heightTilt = centered * 11f + centered * centered * centered * 13f // 0° mid .. ±24° corners
+        // Subtle natural thumb cant in the middle band so horizontal swipes still feel organic.
+        val centerWeight = (1f - abs(centered)).coerceIn(0f, 1f)
+        val organicCant = centerWeight * centerWeight * 4.2f
+        // Live vertical thumb steering: lifting upward increases positive bottom-corner tilt.
+        val verticalSteer = (-dragDeltaYFraction * 20f).coerceIn(-10f, 10f)
+        val rawAngle = (heightTilt + organicCant + verticalSteer).coerceIn(-28f, 28f)
+        // Bound left spine smoothly straightens the crease as the page swings fully open.
+        val spineStraighten = 1f - smoothStep(0.32f, 0.96f, t) * 0.88f
+        return rawAngle * spineStraighten
+    }
+
+    /**
+     * Computes the complete unified real-book fold geometry into caller-owned zero-allocation
+     * vertex arrays (`[x0, y0, x1, y1, ...]`).
+     *
+     * @param curlT Canonical curl progress in `0f..1f` (`0` = flat at right edge, `1` = cleared past left spine).
+     *   For [PageTurnDirection.FORWARD], pass `progress`; for [PageTurnDirection.BACKWARD], pass `1f - progress`.
+     */
+    fun computeUnifiedFold(
         width: Float,
         height: Float,
-        rawAx: Float,
-        rawAy: Float,
-        fx: Float,
-        fy: Float,
-    ): BezierPageFold {
+        curlT: Float,
+        touchYFraction: Float,
+        dragDeltaYFraction: Float,
+        outFrontPts: FloatArray,
+        outLiftedPts: FloatArray,
+        outBackFlapPts: FloatArray,
+    ): UnifiedPageFold {
         val safeW = width.coerceAtLeast(1f)
         val safeH = height.coerceAtLeast(1f)
-        var ax = rawAx
-        var ay = rawAy.coerceIn(2f, safeH - 2f)
+        val t = curlT.coerceIn(0f, 1f)
 
-        // Avoid zero-denominator edge alignment when touch lands exactly on the corner axis.
-        if (abs(fx - ax) < 2f) {
-            ax = if (fx > safeW * 0.5f) fx - 2f else fx + 2f
+        val angleDeg = computeFoldAngleDeg(touchYFraction, dragDeltaYFraction, t)
+        val thetaRad = Math.toRadians(angleDeg.toDouble()).toFloat()
+        val nx = cos(thetaRad)
+        val ny = sin(thetaRad)
+
+        // Exact projection bounds of the page rectangle [0, W] x [0, H] onto normal N.
+        val s00 = 0f
+        val sW0 = safeW * nx
+        val s0H = safeH * ny
+        val sWH = safeW * nx + safeH * ny
+        val sMin = minOf(s00, sW0, s0H, sWH)
+        val sMax = maxOf(s00, sW0, s0H, sWH)
+
+        // Exact bounds [sMax -> sMin] with zero dead start gap in both FORWARD and BACKWARD;
+        // cast shadows smoothly fade to 0 alpha near t = 0 and t = 1 so exit is seamless.
+        val lineOffset = sMax - t * (sMax - sMin)
+
+        // 3D arch foreshortening: arches slightly toward the viewer mid-turn (~0.76x projected width),
+        // settling flatter (~0.92x) near the start and end of the flip.
+        val arch = sin(t * Math.PI).toFloat().coerceIn(0f, 1f)
+        val foreshortenK = (0.90f - 0.14f * arch).coerceIn(0.72f, 0.94f)
+
+        val frontCount = clipRectByHalfPlane(safeW, safeH, nx, ny, lineOffset, keepNegative = true, outPts = outFrontPts)
+        val liftedCount = clipRectByHalfPlane(safeW, safeH, nx, ny, lineOffset, keepNegative = false, outPts = outLiftedPts)
+
+        var maxFlapDepth = 0f
+        val reflectScale = 1f + foreshortenK
+        for (i in 0 until liftedCount) {
+            val x = outLiftedPts[i * 2]
+            val y = outLiftedPts[i * 2 + 1]
+            val d = (x * nx + y * ny - lineOffset).coerceAtLeast(0f)
+            val flapDepth = foreshortenK * d
+            if (flapDepth > maxFlapDepth) maxFlapDepth = flapDepth
+            outBackFlapPts[i * 2] = x - reflectScale * d * nx
+            outBackFlapPts[i * 2 + 1] = y - reflectScale * d * ny
         }
-        // Keep the lifted corner inside the physical paper-lift cone with immediate visible pick-up.
-        val dxTotal = abs(fx - ax)
-        val maxDy = minOf(safeH * 0.46f, dxTotal * 0.82f + 48f)
-        ay = if (fy > safeH * 0.5f) {
-            ay.coerceAtLeast(fy - maxDy)
+
+        // Compute midpoint of the fold line segment intersecting the page rectangle (for gradient alignment).
+        var ridgeSumX = 0f
+        var ridgeSumY = 0f
+        var ridgeHits = 0
+        for (i in 0 until liftedCount) {
+            val x = outLiftedPts[i * 2]
+            val y = outLiftedPts[i * 2 + 1]
+            if (abs(x * nx + y * ny - lineOffset) <= 0.75f) {
+                ridgeSumX += x
+                ridgeSumY += y
+                ridgeHits++
+            }
+        }
+        val ridgeMidX: Float
+        val ridgeMidY: Float
+        if (ridgeHits > 0) {
+            ridgeMidX = ridgeSumX / ridgeHits
+            ridgeMidY = ridgeSumY / ridgeHits
         } else {
-            ay.coerceAtMost(fy + maxDy)
+            // Fallback: project page center onto line V · N = lineOffset.
+            val cx = safeW * 0.5f
+            val cy = safeH * 0.5f
+            val dc = cx * nx + cy * ny - lineOffset
+            ridgeMidX = cx - dc * nx
+            ridgeMidY = cy - dc * ny
         }
-        if (abs(fy - ay) < 2f) {
-            ay = if (fy > safeH * 0.5f) fy - 2f else fy + 2f
-        }
 
-        val gx = (ax + fx) * 0.5f
-        val gy = (ay + fy) * 0.5f
-
-        val dxFg = fx - gx
-        val dyFg = fy - gy
-
-        val ex = gx - (dyFg * dyFg) / dxFg
-        val ey = fy
-        val hx = fx
-        val hy = (gy - (dxFg * dxFg) / dyFg).coerceIn(-safeH * 3.5f, safeH * 4.5f)
-
-        val cx = ex - (fx - ex) * 0.5f
-        val cy = fy
-        val jx = fx
-        val jy = (hy - (fy - hy) * 0.5f).coerceIn(-safeH * 4.5f, safeH * 5.5f)
-
-        val (bx, by) = intersectLines(ax, ay, ex, ey, cx, cy, jx, jy)
-        val (kx, ky) = intersectLines(ax, ay, hx, hy, cx, cy, jx, jy)
-
-        val dx = (cx + 2f * ex + bx) * 0.25f
-        val dy = (cy + 2f * ey + by) * 0.25f
-        val ix = (jx + 2f * hx + kx) * 0.25f
-        val iy = (jy + 2f * hy + ky) * 0.25f
-
-        val foldAngleDeg = Math.toDegrees(atan2((hy - ey).toDouble(), (hx - ex).toDouble())).toFloat()
-        val foldSpanPx = hypot(ax - fx, ay - fy)
-
-        return BezierPageFold(
-            ax = ax, ay = ay, fx = fx, fy = fy,
-            gx = gx, gy = gy, ex = ex, ey = ey, hx = hx, hy = hy,
-            cx = cx, cy = cy, jx = jx, jy = jy,
-            bx = bx, by = by, kx = kx, ky = ky,
-            dx = dx, dy = dy, ix = ix, iy = iy,
-            foldAngleDeg = foldAngleDeg,
-            foldSpanPx = foldSpanPx,
+        return UnifiedPageFold(
+            nx = nx,
+            ny = ny,
+            lineOffset = lineOffset,
+            angleDeg = angleDeg,
+            foreshortenK = foreshortenK,
+            archHeight = arch,
+            ridgeMidX = ridgeMidX,
+            ridgeMidY = ridgeMidY,
+            frontVertexCount = frontCount,
+            liftedVertexCount = liftedCount,
+            backFlapVertexCount = liftedCount,
+            maxFlapDepthPx = maxFlapDepth,
         )
     }
 
     /**
-     * Builds the exact 2D reflection matrix across the fold axis passing through ([ex], [ey])
-     * and ([hx], [hy]) so the reverse side of the curled page displays authentic mirrored text.
+     * Exact Sutherland-Hodgman clip of `[0, w] x [0, h]` against half-plane `x*nx + y*ny - c <= 0`
+     * (when [keepNegative] is true) or `>= 0` (when false). Zero allocations.
      */
-    fun buildReflectionMatrix(
-        ex: Float,
-        ey: Float,
-        hx: Float,
-        hy: Float,
+    fun clipRectByHalfPlane(
+        w: Float,
+        h: Float,
+        nx: Float,
+        ny: Float,
+        c: Float,
+        keepNegative: Boolean,
+        outPts: FloatArray,
+    ): Int {
+        // Clockwise rectangle vertices: TL -> TR -> BR -> BL.
+        var outCount = 0
+        val sign = if (keepNegative) -1f else 1f
+        for (edge in 0 until 4) {
+            val ax: Float
+            val ay: Float
+            val bx: Float
+            val by: Float
+            when (edge) {
+                0 -> { ax = 0f; ay = 0f; bx = w; by = 0f }
+                1 -> { ax = w; ay = 0f; bx = w; by = h }
+                2 -> { ax = w; ay = h; bx = 0f; by = h }
+                else -> { ax = 0f; ay = h; bx = 0f; by = 0f }
+            }
+            val da = (ax * nx + ay * ny - c) * sign
+            val db = (bx * nx + by * ny - c) * sign
+            val aInside = da >= -1e-4f
+            val bInside = db >= -1e-4f
+
+            if (aInside) {
+                outPts[outCount * 2] = ax
+                outPts[outCount * 2 + 1] = ay
+                outCount++
+            }
+            if (aInside != bInside) {
+                val denom = da - db
+                if (abs(denom) > 1e-6f) {
+                    val frac = (da / denom).coerceIn(0f, 1f)
+                    outPts[outCount * 2] = ax + (bx - ax) * frac
+                    outPts[outCount * 2 + 1] = ay + (by - ay) * frac
+                    outCount++
+                }
+            }
+        }
+        return outCount
+    }
+
+    /**
+     * Builds the exact 2D affine matrix `V' = V - (1 + k) * ((V · N) - c) * N` that reflects
+     * and 3D-foreshortens the outgoing page bitmap cleanly onto the folded back-flap polygon.
+     */
+    fun buildForeshortenedReflectionMatrix(
+        nx: Float,
+        ny: Float,
+        c: Float,
+        foreshortenK: Float,
         outMatrix: Matrix,
     ) {
-        val vx = hx - ex
-        val vy = hy - ey
-        val len = hypot(vx, vy)
-        outMatrix.reset()
-        if (len < 1e-3f) return
-        val ux = vx / len
-        val uy = vy / len
-        val m00 = 2f * ux * ux - 1f
-        val m01 = 2f * ux * uy
-        val m11 = 2f * uy * uy - 1f
+        val s = 1f + foreshortenK
+        val m00 = 1f - s * nx * nx
+        val m01 = -s * nx * ny
+        val m02 = s * c * nx
+        val m11 = 1f - s * ny * ny
+        val m12 = s * c * ny
         outMatrix.setValues(
             floatArrayOf(
-                m00, m01, ex - m00 * ex - m01 * ey,
-                m01, m11, ey - m01 * ex - m11 * ey,
+                m00, m01, m02,
+                m01, m11, m12,
                 0f, 0f, 1f,
             ),
         )
     }
 
-    private fun intersectLines(
-        x1: Float, y1: Float, x2: Float, y2: Float,
-        x3: Float, y3: Float, x4: Float, y4: Float,
-    ): Pair<Float, Float> {
-        val denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
-        if (abs(denom) < 1e-3f) {
-            return ((x2 + x3) * 0.5f) to ((y2 + y3) * 0.5f)
+    fun populatePath(pts: FloatArray, count: Int, outPath: Path) {
+        outPath.rewind()
+        if (count < 3) return
+        outPath.moveTo(pts[0], pts[1])
+        for (i in 1 until count) {
+            outPath.lineTo(pts[i * 2], pts[i * 2 + 1])
         }
-        val cross12 = x1 * y2 - y1 * x2
-        val cross34 = x3 * y4 - y3 * x4
-        val px = (cross12 * (x3 - x4) - (x1 - x2) * cross34) / denom
-        val py = (cross12 * (y3 - y4) - (y1 - y2) * cross34) / denom
-        return px to py
+        outPath.close()
+    }
+
+    /**
+     * Populates only the cut outer sheet edges of [backPts] (omitting the segment lying on the
+     * fold ridge `V · N ≈ lineOffset`) so the physical paper rim is crisp while the curved fold
+     * ridge stays soft and organic with no artificial dark hairline.
+     */
+    fun populateCutEdgesPath(
+        backPts: FloatArray,
+        count: Int,
+        nx: Float,
+        ny: Float,
+        lineOffset: Float,
+        outPath: Path,
+    ) {
+        outPath.rewind()
+        if (count < 3) return
+        for (i in 0 until count) {
+            val j = (i + 1) % count
+            val ax = backPts[i * 2]
+            val ay = backPts[i * 2 + 1]
+            val bx = backPts[j * 2]
+            val by = backPts[j * 2 + 1]
+            val onRidgeA = abs(ax * nx + ay * ny - lineOffset) <= 1.25f
+            val onRidgeB = abs(bx * nx + by * ny - lineOffset) <= 1.25f
+            if (onRidgeA && onRidgeB) continue
+            outPath.moveTo(ax, ay)
+            outPath.lineTo(bx, by)
+        }
     }
 }
 
 /**
- * Hardware-accelerated Moon+ Reader style 3D Bezier real-book page-curl & slide overlay.
+ * Hardware-accelerated unified real-book page-turn & slide overlay.
  *
- * Supports both:
- * 1. **Tap-triggered turns** (`animateTurn`) following a natural curved paperback flip arc.
+ * Supports:
+ * 1. **1-tap turns** (`animateTurn`) synchronized cleanly with async WebView/Readium page turns
+ *    so the destination page is painted underneath before the curl begins (zero duplicate-page pop).
  * 2. **Interactive finger-drag turns** (`beginInteractiveTurn` -> `updateInteractiveTouch` ->
- *    `finishInteractiveTurn`) where the physical corner bends under the user's thumb in real time,
- *    revealing the live next/previous page underneath, and smoothly commits or springs back on release.
+ *    `finishInteractiveTurn`) with one unified physical paper fold across 100% of screen height,
+ *    authentic time-reversed backward pull-in from the left spine, and zero-flash cancel revert.
  *
  * Efficiency guarantees:
  * - `View.GONE` when idle (zero CPU/GPU work, zero touch interception).
- * - Single reusable 0.75x `RGB_565` bitmap buffer (~50% less RAM, fast GPU upload).
- * - Zero per-frame allocations inside [onDraw] (all Paths, Paints, Matrices, Shaders pre-allocated).
+ * - Single reusable 0.75x `RGB_565` bitmap buffer.
+ * - Zero per-frame allocations inside [onDraw].
  */
 internal class PageTurnOverlayView(context: Context) : View(context) {
     private val density = context.resources.displayMetrics.density
-    private val maxCastShadowPx = 46f * density
-    private val maxSheetShadowPx = 54f * density
+    private val maxCastShadowPx = 44f * density
+    private val maxCreaseBandPx = 112f * density
     private val slideShadowPx = 28f * density
-    private val hingeMeshVerts = FloatArray((PageTurnGeometry.HINGE_MESH_COLS + 1) * (PageTurnGeometry.HINGE_MESH_ROWS + 1) * 2)
 
     private var snapshot: Bitmap? = null
     private var snapshotCanvas: Canvas? = null
@@ -346,42 +375,57 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
 
     private var activeStyle = PageTurnAnimationStyle.CURL
     private var activeDirection = PageTurnDirection.FORWARD
-    private var anchorMode = PageCurlAnchorMode.BOTTOM_CORNER
-    private var fromTopCorner = false
     private var isInteractive = false
+    private var settlingRevert = false
     private var progress = 0f
     private var dragStartX = 0f
     private var dragStartY = 0f
-    private var currentTouchX = 0f
-    private var currentTouchY = 0f
-    private var currentRawTouchY = 0f
-    private var paperBackColor = Color.parseColor("#EFE7D6")
+    private var effectiveTouchYFraction = 0.78f
+    private var dragDeltaYFraction = 0f
+    private var paperBackColor = Color.parseColor("#F3EEE3")
     private var isLightTheme = true
 
     private var animator: ValueAnimator? = null
-    private val turnInterpolator = PathInterpolator(0.20f, 0.90f, 0.30f, 1.0f)
+    private var pendingStartRunnable: Runnable? = null
+    private var pendingHideRunnable: Runnable? = null
+    private var pendingRevertCallback: (() -> Unit)? = null
+    private var turnGeneration = 0
 
-    // Pre-allocated drawing primitives (zero allocation per frame in onDraw).
+    // Smooth paperback deceleration curve for both 1-tap turns and drag release settling.
+    private val turnInterpolator = PathInterpolator(0.22f, 0.88f, 0.30f, 1.0f)
+    private val cancelInterpolator = PathInterpolator(0.20f, 0.85f, 0.28f, 1.0f)
+
+    // Pre-allocated polygon vertex buffers (zero allocations in onDraw).
+    private val frontPts = FloatArray(PageTurnGeometry.MAX_POLY_FLOATS)
+    private val liftedPts = FloatArray(PageTurnGeometry.MAX_POLY_FLOATS)
+    private val backFlapPts = FloatArray(PageTurnGeometry.MAX_POLY_FLOATS)
+
+    // Pre-allocated drawing primitives.
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val ghostBackPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 56 }
+    private val ghostBackPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 40 }
     private val paperFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val backShadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val hingeSurfaceShadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val backOuterShadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ambientRevealPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val castShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val frontCreaseShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val sheetRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val frontCreasePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val flapDropShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.1f * density
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
     }
-    private val edgeHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val edgeOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.1f * density
+        strokeWidth = 0.85f * density
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
     }
+    private val spineGutterPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-    private val pathFoldRegion = Path()
-    private val pathBackFace = Path()
-    private val pathEdgeOutline = Path()
+    private val pathFront = Path()
+    private val pathLifted = Path()
+    private val pathBackFlap = Path()
+    private val pathCutEdges = Path()
 
     private val srcRect = Rect()
     private val dstRect = RectF()
@@ -390,53 +434,73 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
     private val combinedBackBitmapMatrix = Matrix()
     private val shaderMatrix = Matrix()
 
-    // Unit-width [0..1] linear gradients transformed onto the diagonal fold normal via setLocalMatrix.
-    private val lightBackCurlShader = LinearGradient(
+    // Wide, matte, uncoated book-paper lighting anchored at the fold ridge (0 = ridge, 1 = flat back).
+    private val lightBackCreaseShader = LinearGradient(
         0f, 0f, 1f, 0f,
-        intArrayOf(0x3C000000, 0x0A000000, 0x30FFFFFF, 0x08000000, 0x26000000),
-        floatArrayOf(0f, 0.24f, 0.52f, 0.80f, 1f),
+        intArrayOf(0x1E000000, 0x08000000, 0x24FFFFFF, 0x0AFFFFFF, 0x00000000),
+        floatArrayOf(0f, 0.10f, 0.28f, 0.56f, 1f),
         Shader.TileMode.CLAMP,
     )
-    private val darkBackCurlShader = LinearGradient(
+    private val darkBackCreaseShader = LinearGradient(
         0f, 0f, 1f, 0f,
-        intArrayOf(0x6E000000, 0x20000000, 0x26FFFFFF, 0x1E000000, 0x4E000000),
-        floatArrayOf(0f, 0.24f, 0.54f, 0.82f, 1f),
+        intArrayOf(0x36000000, 0x12000000, 0x10FFFFFF, 0x04FFFFFF, 0x00000000),
+        floatArrayOf(0f, 0.12f, 0.30f, 0.58f, 1f),
         Shader.TileMode.CLAMP,
     )
-    // Soft 3D page-arch lighting across a hinging book page (spine shadow -> warm crest -> lifted rim).
-    private val lightHingeSurfaceShader = LinearGradient(
+    // Subtle matte falloff toward the lifted outer rim of the back-flap.
+    private val lightBackRimShader = LinearGradient(
         0f, 0f, 1f, 0f,
-        intArrayOf(0x22000000, 0x05000000, 0x1AFFFFFF, 0x04000000, 0x1C000000),
-        floatArrayOf(0f, 0.14f, 0.58f, 0.86f, 1f),
+        intArrayOf(0x00000000, 0x04000000, 0x11000000),
+        floatArrayOf(0f, 0.74f, 1f),
         Shader.TileMode.CLAMP,
     )
-    private val darkHingeSurfaceShader = LinearGradient(
+    private val darkBackRimShader = LinearGradient(
         0f, 0f, 1f, 0f,
-        intArrayOf(0x40000000, 0x0A000000, 0x18FFFFFF, 0x0A000000, 0x36000000),
-        floatArrayOf(0f, 0.14f, 0.58f, 0.86f, 1f),
+        intArrayOf(0x00000000, 0x0A000000, 0x20000000),
+        floatArrayOf(0f, 0.74f, 1f),
         Shader.TileMode.CLAMP,
     )
+    // Photographic 5-stop soft exponential drop shadow cast from fold onto underlying page.
     private val lightCastShadowShader = LinearGradient(
         0f, 0f, 1f, 0f,
-        intArrayOf(0x5E000000, 0x2A000000, 0x0A000000, 0x00000000),
-        floatArrayOf(0f, 0.28f, 0.65f, 1f),
+        intArrayOf(0x4C000000, 0x28000000, 0x11000000, 0x04000000, 0x00000000),
+        floatArrayOf(0f, 0.22f, 0.48f, 0.76f, 1f),
         Shader.TileMode.CLAMP,
     )
     private val darkCastShadowShader = LinearGradient(
         0f, 0f, 1f, 0f,
-        intArrayOf(0x88000000.toInt(), 0x42000000, 0x14000000, 0x00000000),
-        floatArrayOf(0f, 0.30f, 0.65f, 1f),
+        intArrayOf(0x74000000, 0x3D000000, 0x18000000, 0x06000000, 0x00000000),
+        floatArrayOf(0f, 0.24f, 0.50f, 0.78f, 1f),
         Shader.TileMode.CLAMP,
     )
+    // Soft ambient curve shading on the flat front face just before the paper lifts into the fold.
     private val frontCreaseShader = LinearGradient(
         0f, 0f, 1f, 0f,
-        intArrayOf(0x00000000, 0x24000000, 0x00000000),
-        floatArrayOf(0f, 0.5f, 1f),
+        intArrayOf(0x13000000, 0x05000000, 0x00000000),
+        floatArrayOf(0f, 0.44f, 1f),
+        Shader.TileMode.CLAMP,
+    )
+    // Subtle left-spine binding gutter depth anchored at x = 0 during the flip.
+    private val spineGutterShader = LinearGradient(
+        0f, 0f, 1f, 0f,
+        intArrayOf(0x1C000000, 0x08000000, 0x00000000),
+        floatArrayOf(0f, 0.42f, 1f),
         Shader.TileMode.CLAMP,
     )
 
+    // 8-pass GPU-accelerated Gaussian-feathered drop shadow for the floating back-flap (zero banding!).
+    private val flapShadowWidthsPx = floatArrayOf(
+        26f * density, 21f * density, 16.5f * density, 12.5f * density,
+        9f * density, 6f * density, 3.5f * density, 1.6f * density,
+    )
+    private val flapShadowLightAlphas = intArrayOf(3, 4, 5, 6, 7, 9, 11, 15)
+    private val flapShadowDarkAlphas = intArrayOf(5, 7, 9, 11, 13, 16, 20, 26)
+
     val isAnimatingOrDragging: Boolean
         get() = visibility == VISIBLE
+
+    val isSettlingRevert: Boolean
+        get() = settlingRevert
 
     init {
         visibility = GONE
@@ -446,7 +510,9 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
     }
 
     /**
-     * Captures the current page, commits the underlying turn, and plays a 1-tap page turn.
+     * Captures the current page, commits the underlying turn, waits for the destination view
+     * to paint (preventing duplicate-page flashes on async Readium/WebView turns), and plays
+     * a smooth natural book-page turn.
      */
     fun animateTurn(
         sourceView: View,
@@ -456,76 +522,90 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         lightTheme: Boolean,
         reduceMotion: Boolean,
         touchYFraction: Float = 0.78f,
-        onCommitPageChange: () -> Unit,
+        onCommitPageChange: (onReady: () -> Unit) -> Unit,
     ) {
         if (reduceMotion || style == PageTurnAnimationStyle.NONE || sourceView.width <= 0 || sourceView.height <= 0) {
             cancel()
-            onCommitPageChange()
+            onCommitPageChange {}
             return
         }
+        flushPendingRevert()
 
         val captured = captureSnapshot(sourceView, paperBgArgb)
-        onCommitPageChange()
         if (!captured) {
             cancel()
+            onCommitPageChange {}
             return
         }
 
+        clearPendingCallbacks()
         animator?.cancel()
+        settlingRevert = false
         isInteractive = false
+        val gen = ++turnGeneration
         activeStyle = style
         activeDirection = direction
-        fromTopCorner = touchYFraction < 0.34f
-        anchorMode = if (fromTopCorner) PageCurlAnchorMode.TOP_CORNER else PageCurlAnchorMode.BOTTOM_CORNER
+        val clampedY = touchYFraction.coerceIn(0.08f, 0.92f)
+        effectiveTouchYFraction = clampedY
+        dragDeltaYFraction = 0f
         applyThemePaints(paperBgArgb, lightTheme)
         progress = 0f
-        val (startX, startY) = PageTurnGeometry.tapArcTouchPoint(
-            width = sourceView.width.toFloat(),
-            height = sourceView.height.toFloat(),
-            progress = 0f,
-            direction = direction,
-            fromTopCorner = fromTopCorner,
-        )
-        currentTouchX = startX
-        currentTouchY = startY
         visibility = VISIBLE
         invalidate()
 
-        val durationMs = if (style == PageTurnAnimationStyle.CURL) 340L else 220L
-        animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = durationMs
-            interpolator = turnInterpolator
-            addUpdateListener { anim ->
-                progress = anim.animatedValue as Float
-                if (activeStyle == PageTurnAnimationStyle.CURL) {
-                    val (tx, ty) = PageTurnGeometry.tapArcTouchPoint(
-                        width = width.coerceAtLeast(1).toFloat(),
-                        height = height.coerceAtLeast(1).toFloat(),
-                        progress = progress,
-                        direction = activeDirection,
-                        fromTopCorner = fromTopCorner,
-                    )
-                    currentTouchX = tx
-                    currentTouchY = ty
-                }
-                invalidate()
-            }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    visibility = GONE
-                }
+        var started = false
+        val startAnim = Runnable {
+            if (started || gen != turnGeneration) return@Runnable
+            started = true
+            pendingStartRunnable?.let { removeCallbacks(it) }
+            pendingStartRunnable = null
 
-                override fun onAnimationCancel(animation: Animator) {
-                    visibility = GONE
+            val durationMs = if (style == PageTurnAnimationStyle.CURL) 360L else 220L
+            val tapSign = if (clampedY < 0.36f) 1f else -1f
+            animator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = durationMs
+                interpolator = turnInterpolator
+                addUpdateListener { anim ->
+                    progress = anim.animatedValue as Float
+                    val arch = sin(progress * Math.PI).toFloat()
+                    dragDeltaYFraction = tapSign * 0.14f * arch
+                    invalidate()
                 }
-            })
-            start()
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (gen == turnGeneration) {
+                            visibility = GONE
+                        }
+                    }
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        if (gen == turnGeneration) {
+                            visibility = GONE
+                        }
+                    }
+                })
+                start()
+            }
+        }
+        // Fallback timeout guarantees animation always begins promptly even if navigator callback lags.
+        pendingStartRunnable = startAnim
+        postDelayed(startAnim, 80L)
+
+        onCommitPageChange {
+            if (!started && gen == turnGeneration) {
+                // Wait 2 display frames after Readium/PDF commit so Chromium composites the target page.
+                postOnAnimation {
+                    if (!started && gen == turnGeneration) {
+                        postOnAnimation(startAnim)
+                    }
+                }
+            }
         }
     }
 
     /**
-     * Starts an interactive finger-following curl turn. Captures the outgoing page immediately,
-     * lets the caller advance the live view underneath, and lifts the corner under ([touchX], [touchY]).
+     * Starts an interactive finger-following page turn. Captures the outgoing page immediately,
+     * lets the caller prepare the destination page underneath, and lifts the sheet smoothly.
      */
     fun beginInteractiveTurn(
         sourceView: View,
@@ -539,21 +619,21 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         lightTheme: Boolean,
         onPrepareUnderlyingPage: () -> Unit,
     ): Boolean {
-        if (style == PageTurnAnimationStyle.NONE || sourceView.width <= 0 || sourceView.height <= 0) {
+        if (settlingRevert || style == PageTurnAnimationStyle.NONE || sourceView.width <= 0 || sourceView.height <= 0) {
             return false
         }
         val captured = captureSnapshot(sourceView, paperBgArgb)
         if (!captured) return false
         onPrepareUnderlyingPage()
 
+        clearPendingCallbacks()
         animator?.cancel()
+        ++turnGeneration
         isInteractive = true
         activeStyle = style
         activeDirection = direction
         dragStartX = startX
         dragStartY = startY
-        anchorMode = PageTurnGeometry.anchorModeForY(startY, sourceView.height.toFloat())
-        fromTopCorner = anchorMode == PageCurlAnchorMode.TOP_CORNER
         applyThemePaints(paperBgArgb, lightTheme)
         updateInteractiveGeometry(touchX, touchY, sourceView.width.toFloat(), sourceView.height.toFloat())
         visibility = VISIBLE
@@ -573,62 +653,50 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
     }
 
     private fun updateInteractiveGeometry(touchX: Float, touchY: Float, w: Float, h: Float) {
-        currentRawTouchY = touchY
-        val dragNorm = PageTurnGeometry.dragProgressFromStart(dragStartX, touchX, w, activeDirection)
-        progress = dragNorm.coerceIn(0f, 1f)
-        // Smooth immediate corner pick-up so corner drags never feel dead near the edge.
-        val cornerRamp = (dragNorm / 0.06f).coerceIn(0f, 1f)
-        val cornerSweep = (dragNorm * 1.45f + 0.06f * cornerRamp) * w
-        currentTouchX = when (activeDirection) {
-            PageTurnDirection.FORWARD -> w - cornerSweep
-            PageTurnDirection.BACKWARD -> cornerSweep
-        }
-        currentTouchY = touchY.coerceIn(2f, h - 2f)
+        val safeH = h.coerceAtLeast(1f)
+        progress = PageTurnGeometry.dragProgressFromStart(dragStartX, touchX, w, activeDirection)
+        val startFrac = (dragStartY / safeH).coerceIn(0f, 1f)
+        val currFrac = (touchY / safeH).coerceIn(0f, 1f)
+        // Anchor 65% to where the thumb grabbed the paper and 35% to live vertical movement
+        // so the sheet responds fluidly as you angle your wrist without ever jumping.
+        effectiveTouchYFraction = (startFrac * 0.65f + currFrac * 0.35f).coerceIn(0.02f, 0.98f)
+        dragDeltaYFraction = (currFrac - startFrac).coerceIn(-0.45f, 0.45f)
     }
 
     /**
-     * Smoothly finishes an interactive drag by either completing the flip off-screen ([commit] = true)
-     * or springing the lifted page corner back flat ([commit] = false, invoking [onRevertPage]).
+     * Smoothly completes an interactive drag by either sweeping the page cleanly past the spine
+     * ([commit] = true) or springing it back flat ([commit] = false) and holding the flat snapshot
+     * briefly while the underlying navigator reverts, eliminating any revert flash.
      */
     fun finishInteractiveTurn(
         commit: Boolean,
-        onRevertPage: () -> Unit,
+        velocityXPxPerSec: Float = 0f,
+        onRevertPage: (onReverted: () -> Unit) -> Unit,
     ) {
         if (!isInteractive) return
         isInteractive = false
-        val w = width.coerceAtLeast(1).toFloat()
-        val h = height.coerceAtLeast(1).toFloat()
-        val startX = currentTouchX
-        val startY = currentTouchY
-        val startRawY = currentRawTouchY
+        val gen = ++turnGeneration
+        if (!commit) {
+            settlingRevert = true
+            pendingRevertCallback = { onRevertPage {} }
+        }
         val startProgress = progress
-
-        val targetX = when {
-            commit && activeDirection == PageTurnDirection.FORWARD -> -w * 0.96f
-            commit && activeDirection == PageTurnDirection.BACKWARD -> w * 1.96f
-            !commit && activeDirection == PageTurnDirection.FORWARD -> w - 2f
-            else -> 2f
-        }
-        val targetY = if (fromTopCorner) (h * 0.05f) else (h * 0.95f)
+        val startDeltaY = dragDeltaYFraction
         val targetProgress = if (commit) 1f else 0f
-
-        val remainingFraction = if (anchorMode == PageCurlAnchorMode.MIDDLE_EDGE || activeStyle == PageTurnAnimationStyle.SLIDE) {
-            abs(targetProgress - startProgress)
-        } else {
-            abs(targetX - startX) / (w * 1.6f)
-        }
-        val durationMs = (160L + remainingFraction * 180L).roundToInt().toLong().coerceIn(150L, 320L)
+        val remaining = abs(targetProgress - startProgress)
+        // Faster flicks settle briskly; gentle releases glide smoothly.
+        val speedBoost = (abs(velocityXPxPerSec) / (2600f * density)).coerceIn(0f, 0.42f)
+        val baseMs = if (commit) (175f + remaining * 195f) else (150f + remaining * 165f)
+        val durationMs = (baseMs * (1f - speedBoost)).roundToInt().toLong().coerceIn(120L, 320L)
 
         animator?.cancel()
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = durationMs
-            interpolator = turnInterpolator
+            interpolator = if (commit) turnInterpolator else cancelInterpolator
             addUpdateListener { anim ->
-                val t = anim.animatedValue as Float
-                currentTouchX = startX + (targetX - startX) * t
-                currentTouchY = startY + (targetY - startY) * t
-                currentRawTouchY = startRawY + (dragStartY - startRawY) * t
-                progress = startProgress + (targetProgress - startProgress) * t
+                val frac = anim.animatedValue as Float
+                progress = startProgress + (targetProgress - startProgress) * frac
+                dragDeltaYFraction = startDeltaY * (1f - frac * 0.65f)
                 invalidate()
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -636,14 +704,39 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
 
                 override fun onAnimationCancel(animation: Animator) {
                     cancelled = true
-                    visibility = GONE
                 }
 
                 override fun onAnimationEnd(animation: Animator) {
-                    if (!cancelled && !commit) {
-                        onRevertPage()
+                    if (cancelled || gen != turnGeneration) return
+                    if (commit) {
+                        visibility = GONE
+                        return
                     }
-                    visibility = GONE
+                    // Keep the flat page-N snapshot covering the screen while Readium reverts
+                    // asynchronously underneath, so the user never sees a Page N+1 flash.
+                    pendingRevertCallback = null
+                    progress = 0f
+                    invalidate()
+                    var hidden = false
+                    val hideNow = Runnable {
+                        if (hidden || gen != turnGeneration) return@Runnable
+                        hidden = true
+                        pendingHideRunnable?.let { removeCallbacks(it) }
+                        pendingHideRunnable = null
+                        settlingRevert = false
+                        visibility = GONE
+                    }
+                    pendingHideRunnable = hideNow
+                    postDelayed(hideNow, 130L)
+                    onRevertPage {
+                        if (!hidden && gen == turnGeneration) {
+                            postOnAnimation {
+                                if (!hidden && gen == turnGeneration) {
+                                    postOnAnimation(hideNow)
+                                }
+                            }
+                        }
+                    }
                 }
             })
             start()
@@ -651,10 +744,21 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
     }
 
     fun cancel() {
+        flushPendingRevert()
+        clearPendingCallbacks()
+        ++turnGeneration
         isInteractive = false
+        settlingRevert = false
         animator?.cancel()
         animator = null
         visibility = GONE
+    }
+
+    private fun flushPendingRevert() {
+        val revert = pendingRevertCallback ?: return
+        pendingRevertCallback = null
+        settlingRevert = false
+        revert()
     }
 
     fun release() {
@@ -664,17 +768,24 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         snapshotCanvas = null
     }
 
+    private fun clearPendingCallbacks() {
+        pendingStartRunnable?.let { removeCallbacks(it) }
+        pendingStartRunnable = null
+        pendingHideRunnable?.let { removeCallbacks(it) }
+        pendingHideRunnable = null
+    }
+
     private fun applyThemePaints(paperBgArgb: Int, lightTheme: Boolean) {
         isLightTheme = lightTheme
         paperBackColor = blendPaperBackColor(paperBgArgb, lightTheme)
         paperFillPaint.color = paperBackColor
-        backShadePaint.shader = if (lightTheme) lightBackCurlShader else darkBackCurlShader
-        hingeSurfaceShadePaint.shader = if (lightTheme) lightHingeSurfaceShader else darkHingeSurfaceShader
+        backShadePaint.shader = if (lightTheme) lightBackCreaseShader else darkBackCreaseShader
+        backOuterShadePaint.shader = if (lightTheme) lightBackRimShader else darkBackRimShader
         castShadowPaint.shader = if (lightTheme) lightCastShadowShader else darkCastShadowShader
-        frontCreaseShadowPaint.shader = frontCreaseShader
-        edgeHighlightPaint.color = if (lightTheme) 0x36000000 else 0x34FFFFFF
-        sheetRimPaint.color = if (lightTheme) 0x28000000 else 0x2EFFFFFF
-        ghostBackPaint.alpha = if (lightTheme) 56 else 48
+        frontCreasePaint.shader = frontCreaseShader
+        spineGutterPaint.shader = spineGutterShader
+        edgeOutlinePaint.color = if (lightTheme) 0x22000000 else 0x20FFFFFF
+        ghostBackPaint.alpha = if (lightTheme) 38 else 28
     }
 
     private fun captureSnapshot(sourceView: View, fallbackBgArgb: Int): Boolean {
@@ -708,9 +819,19 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         val g = Color.green(paperBgArgb)
         val b = Color.blue(paperBgArgb)
         return if (lightTheme) {
-            Color.rgb((r * 0.93f).roundToInt(), (g * 0.91f).roundToInt(), (b * 0.88f).roundToInt())
+            // Subtle warm matte reverse-side paper tone (slightly warmer than front, never muddy grey).
+            Color.rgb(
+                (r * 0.955f).roundToInt().coerceIn(0, 255),
+                (g * 0.940f).roundToInt().coerceIn(0, 255),
+                (b * 0.910f).roundToInt().coerceIn(0, 255),
+            )
         } else {
-            Color.rgb((r + 22).coerceAtMost(255), (g + 22).coerceAtMost(255), (b + 22).coerceAtMost(255))
+            // Distinct soft graphite tone in Dark / AMOLED so the turning sheet reads clearly.
+            Color.rgb(
+                (r + 24).coerceAtMost(255),
+                (g + 25).coerceAtMost(255),
+                (b + 28).coerceAtMost(255),
+            )
         }
     }
 
@@ -724,247 +845,190 @@ internal class PageTurnOverlayView(context: Context) : View(context) {
         dstRect.set(0f, 0f, w, h)
 
         when (activeStyle) {
-            PageTurnAnimationStyle.CURL -> {
-                if (anchorMode == PageCurlAnchorMode.MIDDLE_EDGE) {
-                    drawMiddleEdgeCurl(canvas, bmp, w, h)
-                } else {
-                    drawBezierBookCurl(canvas, bmp, w, h)
-                }
-            }
+            PageTurnAnimationStyle.CURL -> drawUnifiedBookCurl(canvas, bmp, w, h)
             PageTurnAnimationStyle.SLIDE -> drawPageSlide(canvas, bmp, w, h)
             PageTurnAnimationStyle.NONE -> Unit
         }
     }
 
-    /**
-     * 3D hinged book-page flip for lateral middle-band drags:
-     * The turning page hinges smoothly from the spine with subtle 3D perspective lift, elastic
-     * paper arch via a 16x2 GPU bitmap mesh, curved surface lighting, ambient depth reveal, and
-     * a soft cast drop shadow — genuinely like turning a real book page without a rolled-up tube
-     * or a flat slide.
-     */
-    private fun drawMiddleEdgeCurl(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {
+    private fun drawUnifiedBookCurl(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {
         val p = progress.coerceIn(0f, 1f)
-        val arch = sin(p * Math.PI).toFloat().coerceIn(0f, 1f)
-        val thumbYFraction = (currentRawTouchY / h.coerceAtLeast(1f)).coerceIn(0.25f, 0.75f)
-        val edgeX = PageTurnGeometry.fillHingedPageMesh(
+        // Exact time-reversal for BACKWARD: pulls Previous Page IN from the left spine over Current Page!
+        val isForward = activeDirection == PageTurnDirection.FORWARD
+        val curlT = if (isForward) p else (1f - p)
+
+        // At curlT == 0 (flat cover state, e.g. waiting for Readium paint or revert settle), draw full flat snapshot.
+        if (isForward && curlT <= 0.0005f) {
+            canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
+            return
+        }
+        if (!isForward && curlT >= 0.9995f) {
+            canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
+            return
+        }
+
+        val fold = PageTurnGeometry.computeUnifiedFold(
             width = w,
             height = h,
-            progress = p,
-            direction = activeDirection,
-            thumbYFraction = thumbYFraction,
-            outVerts = hingeMeshVerts,
+            curlT = curlT,
+            touchYFraction = effectiveTouchYFraction,
+            dragDeltaYFraction = dragDeltaYFraction,
+            outFrontPts = frontPts,
+            outLiftedPts = liftedPts,
+            outBackFlapPts = backFlapPts,
         )
 
-        // Extract the 3 outer-edge vertices (top, middle, bottom) of the warped sheet for exact clipping/rim.
-        val stride = (PageTurnGeometry.HINGE_MESH_COLS + 1) * 2
-        val outerColOffset = if (activeDirection == PageTurnDirection.FORWARD) {
-            PageTurnGeometry.HINGE_MESH_COLS * 2
-        } else {
-            0
-        }
-        val topEdgeX = hingeMeshVerts[outerColOffset]
-        val topEdgeY = hingeMeshVerts[outerColOffset + 1]
-        val midEdgeX = hingeMeshVerts[stride + outerColOffset]
-        val midEdgeY = hingeMeshVerts[stride + outerColOffset + 1]
-        val botEdgeX = hingeMeshVerts[stride * 2 + outerColOffset]
-        val botEdgeY = hingeMeshVerts[stride * 2 + outerColOffset + 1]
+        PageTurnGeometry.populatePath(frontPts, fold.frontVertexCount, pathFront)
+        PageTurnGeometry.populatePath(liftedPts, fold.liftedVertexCount, pathLifted)
+        PageTurnGeometry.populatePath(backFlapPts, fold.backFlapVertexCount, pathBackFlap)
 
-        // Exact polygon of the warped turning sheet (used for clipping lighting & shadow cleanly).
-        pathFoldRegion.rewind()
-        if (activeDirection == PageTurnDirection.FORWARD) {
-            pathFoldRegion.moveTo(0f, 0f)
-            pathFoldRegion.lineTo(topEdgeX, topEdgeY)
-            pathFoldRegion.quadTo(midEdgeX, midEdgeY, botEdgeX, botEdgeY)
-            pathFoldRegion.lineTo(0f, h)
-            pathFoldRegion.close()
-        } else {
-            pathFoldRegion.moveTo(w, 0f)
-            pathFoldRegion.lineTo(topEdgeX, topEdgeY)
-            pathFoldRegion.quadTo(midEdgeX, midEdgeY, botEdgeX, botEdgeY)
-            pathFoldRegion.lineTo(w, h)
-            pathFoldRegion.close()
-        }
+        val normalAngleDeg = Math.toDegrees(atan2(fold.ny.toDouble(), fold.nx.toDouble())).toFloat()
+        val arch = fold.archHeight
 
-        // 1. Subtle ambient light-occlusion veil over the live next/previous page underneath.
-        val maxOcclusionAlpha = if (isLightTheme) 0.16f else 0.28f
-        val occlusionAlpha = ((1f - p) * maxOcclusionAlpha * 255f).roundToInt().coerceIn(0, 255)
-        if (occlusionAlpha > 1) {
-            val revealSave = canvas.save()
-            canvas.clipOutPath(pathFoldRegion)
-            ambientRevealPaint.color = Color.argb(occlusionAlpha, 0, 0, 0)
-            canvas.drawRect(0f, 0f, w, h, ambientRevealPaint)
-            canvas.restoreToCount(revealSave)
-        }
+        // 1. RIGHT SIDE OF FOLD (liftedPoly, d >= 0):
+        //    - FORWARD: Live Next Page N+1 underneath shines through; cast ambient dimming + drop shadow onto it.
+        //    - BACKWARD: Stationary Current Page N (snapshot) sits flat on the right; cast drop shadow onto it.
+        if (fold.liftedVertexCount >= 3) {
+            val rightSave = canvas.save()
+            canvas.clipPath(pathLifted)
 
-        // 2. Soft dynamic 3D drop shadow cast from the lifted arching page onto the page underneath.
-        val shadowW = minOf(w * 0.15f, maxSheetShadowPx) * (0.20f + 0.80f * arch)
-        if (shadowW > 0.5f && edgeX in 0.5f..(w - 0.5f)) {
-            val shadowSave = canvas.save()
-            canvas.clipOutPath(pathFoldRegion)
-            shaderMatrix.reset()
-            shaderMatrix.setScale(shadowW, 1f)
-            if (activeDirection == PageTurnDirection.FORWARD) {
-                shaderMatrix.postTranslate(midEdgeX, 0f)
-                castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-                canvas.drawRect(midEdgeX - shadowW * 0.25f, 0f, (edgeX + shadowW).coerceAtMost(w), h, castShadowPaint)
-            } else {
-                shaderMatrix.postRotate(180f)
-                shaderMatrix.postTranslate(midEdgeX, 0f)
-                castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-                canvas.drawRect((edgeX - shadowW).coerceAtLeast(0f), 0f, midEdgeX + shadowW * 0.25f, h, castShadowPaint)
+            if (!isForward) {
+                canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
             }
-            canvas.restoreToCount(shadowSave)
-        }
 
-        // 3. Draw the 3D perspective-hinged, gently arched book page via GPU bitmap mesh.
-        val sheetSpan = if (activeDirection == PageTurnDirection.FORWARD) edgeX else (w - edgeX)
-        if (sheetSpan > 1f) {
-            canvas.drawBitmapMesh(
-                bmp,
-                PageTurnGeometry.HINGE_MESH_COLS,
-                PageTurnGeometry.HINGE_MESH_ROWS,
-                hingeMeshVerts,
-                0,
-                null,
-                0,
-                bitmapPaint,
-            )
+            // Soft daylight-reveal dimming over the covered right page (strongest when page is barely opened).
+            val maxDim = if (isLightTheme) 0.11f else 0.22f
+            val dimFactor = (1f - curlT).coerceIn(0f, 1f) * (0.25f + 0.75f * arch)
+            val dimAlpha = (dimFactor * maxDim * 255f).roundToInt().coerceIn(0, 255)
+            if (dimAlpha > 1) {
+                ambientRevealPaint.color = Color.argb(dimAlpha, 0, 0, 0)
+                canvas.drawRect(0f, 0f, w, h, ambientRevealPaint)
+            }
 
-            // 4. Curved 3D paper lighting across the arching sheet (spine shadow -> crest light -> edge shade).
-            val shadeAlpha = (arch * 255f).roundToInt().coerceIn(0, 255)
-            if (shadeAlpha > 4) {
-                val shadeSave = canvas.save()
-                canvas.clipPath(pathFoldRegion)
-                hingeSurfaceShadePaint.alpha = shadeAlpha
+            // Photographic diffused drop shadow cast from the lifted fold ridge onto the right page.
+            val castPresence = PageTurnGeometry.smoothStep(0f, 0.05f, curlT) *
+                (1f - PageTurnGeometry.smoothStep(0.92f, 1f, curlT))
+            val castAlpha = (castPresence * 255f).roundToInt().coerceIn(0, 255)
+            if (castAlpha > 1) {
+                val castWidth = (maxCastShadowPx * (0.28f + 0.72f * arch)).coerceAtLeast(8f * density)
+                castShadowPaint.alpha = castAlpha
                 shaderMatrix.reset()
-                shaderMatrix.setScale(sheetSpan.coerceAtLeast(1f), 1f)
-                if (activeDirection == PageTurnDirection.FORWARD) {
-                    shaderMatrix.postTranslate(0f, 0f)
-                } else {
-                    shaderMatrix.postRotate(180f)
-                    shaderMatrix.postTranslate(w, 0f)
+                shaderMatrix.setScale(castWidth, 1f)
+                shaderMatrix.postRotate(normalAngleDeg)
+                shaderMatrix.postTranslate(fold.ridgeMidX, fold.ridgeMidY)
+                castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
+                canvas.drawRect(0f, 0f, w, h, castShadowPaint)
+            }
+            canvas.restoreToCount(rightSave)
+        }
+
+        // 2. LEFT SIDE OF FOLD (frontPoly, d <= 0):
+        //    - FORWARD: Flat remaining front of Current Page N (snapshot, 100% crisp, zero distortion!).
+        //    - BACKWARD: Live Previous Page N-1 underneath shines through cleanly!
+        if (fold.frontVertexCount >= 3) {
+            val leftSave = canvas.save()
+            canvas.clipPath(pathFront)
+
+            if (isForward) {
+                canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
+                // Gentle paper-curve ambient shade right before the fold ridge on the front face.
+                val frontBand = (22f * density * (0.35f + 0.65f * arch)).coerceAtLeast(8f * density)
+                shaderMatrix.reset()
+                shaderMatrix.setScale(frontBand, 1f)
+                shaderMatrix.postRotate(normalAngleDeg + 180f)
+                shaderMatrix.postTranslate(fold.ridgeMidX, fold.ridgeMidY)
+                frontCreasePaint.shader?.setLocalMatrix(shaderMatrix)
+                canvas.drawRect(0f, 0f, w, h, frontCreasePaint)
+            }
+
+            // 3. FLOATING 3D DROP SHADOW cast by the lifted back-flap onto the left page underneath it!
+            //    4-pass feathered GPU stroke clipped outside pathBackFlap gives a silky Gaussian shadow
+            //    around every lifted edge (corners and lateral edges alike) with zero software blur cost.
+            if (fold.backFlapVertexCount >= 3 && fold.maxFlapDepthPx > 2f * density) {
+                val haloSave = canvas.save()
+                canvas.clipOutPath(pathBackFlap)
+                val flapPresence = (fold.maxFlapDepthPx / (28f * density)).coerceIn(0f, 1f)
+                val shadowScale = (0.45f + 0.55f * arch) * flapPresence
+                val alphas = if (isLightTheme) flapShadowLightAlphas else flapShadowDarkAlphas
+                for (i in flapShadowWidthsPx.indices) {
+                    val alpha = (alphas[i] * shadowScale).roundToInt().coerceIn(0, 255)
+                    if (alpha > 0) {
+                        flapDropShadowPaint.color = Color.argb(alpha, 0, 0, 0)
+                        flapDropShadowPaint.strokeWidth = flapShadowWidthsPx[i] * (0.65f + 0.35f * arch)
+                        canvas.drawPath(pathBackFlap, flapDropShadowPaint)
+                    }
                 }
-                hingeSurfaceShadePaint.shader?.setLocalMatrix(shaderMatrix)
-                canvas.drawRect(0f, 0f, w, h, hingeSurfaceShadePaint)
-                canvas.restoreToCount(shadeSave)
+                canvas.restoreToCount(haloSave)
+            }
+            canvas.restoreToCount(leftSave)
+        }
+
+        // 4. FOLDED BACK-FACE FLAP (pathBackFlap):
+        //    Warm matte book paper + foreshortened faint mirrored ink (FORWARD) + wide curved paper-arch
+        //    lighting anchored along the fold crest + delicate crisp paper-edge rim.
+        if (fold.backFlapVertexCount >= 3 && fold.maxFlapDepthPx > 0.5f) {
+            val backSave = canvas.save()
+            canvas.clipPath(pathBackFlap)
+            canvas.drawRect(0f, 0f, w, h, paperFillPaint)
+
+            if (isForward) {
+                bitmapToViewMatrix.reset()
+                bitmapToViewMatrix.setScale(w / bmp.width.toFloat(), h / bmp.height.toFloat())
+                PageTurnGeometry.buildForeshortenedReflectionMatrix(
+                    nx = fold.nx,
+                    ny = fold.ny,
+                    c = fold.lineOffset,
+                    foreshortenK = fold.foreshortenK,
+                    outMatrix = reflectMatrix,
+                )
+                combinedBackBitmapMatrix.set(bitmapToViewMatrix)
+                combinedBackBitmapMatrix.postConcat(reflectMatrix)
+                canvas.drawBitmap(bmp, combinedBackBitmapMatrix, ghostBackPaint)
             }
 
-            // 5. Crisp physical paper-edge curve along the lifted outer edge.
-            if (edgeX in 1f..(w - 1f)) {
-                pathEdgeOutline.rewind()
-                pathEdgeOutline.moveTo(topEdgeX, topEdgeY)
-                pathEdgeOutline.quadTo(midEdgeX, midEdgeY, botEdgeX, botEdgeY)
-                canvas.drawPath(pathEdgeOutline, sheetRimPaint)
-            }
+            // Natural paper-arch crest lighting anchored at the fold ridge (scales cleanly from small corner
+            // to broad middle sheet without ever stretching into a muddy gradient or shiny tube).
+            val creaseBand = fold.maxFlapDepthPx.coerceIn(14f * density, maxCreaseBandPx)
+            shaderMatrix.reset()
+            shaderMatrix.setScale(creaseBand, 1f)
+            shaderMatrix.postRotate(normalAngleDeg + 180f)
+            shaderMatrix.postTranslate(fold.ridgeMidX, fold.ridgeMidY)
+            backShadePaint.shader?.setLocalMatrix(shaderMatrix)
+            canvas.drawRect(0f, 0f, w, h, backShadePaint)
+
+            // Subtle curvature falloff toward the lifted outer rim of the sheet.
+            val fullFlapSpan = fold.maxFlapDepthPx.coerceAtLeast(10f * density)
+            shaderMatrix.reset()
+            shaderMatrix.setScale(fullFlapSpan, 1f)
+            shaderMatrix.postRotate(normalAngleDeg + 180f)
+            shaderMatrix.postTranslate(fold.ridgeMidX, fold.ridgeMidY)
+            backOuterShadePaint.shader?.setLocalMatrix(shaderMatrix)
+            canvas.drawRect(0f, 0f, w, h, backOuterShadePaint)
+
+            canvas.restoreToCount(backSave)
+
+            // Delicate crisp physical sheet rim strictly along the cut outer edges (never down the curved ridge).
+            PageTurnGeometry.populateCutEdgesPath(
+                backPts = backFlapPts,
+                count = fold.backFlapVertexCount,
+                nx = fold.nx,
+                ny = fold.ny,
+                lineOffset = fold.lineOffset,
+                outPath = pathCutEdges,
+            )
+            canvas.drawPath(pathCutEdges, edgeOutlinePaint)
         }
-    }
 
-    private fun drawBezierBookCurl(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {
-        val fx = if (activeDirection == PageTurnDirection.FORWARD) w else 0f
-        val fy = if (fromTopCorner) 0f else h
-        val fold = PageTurnGeometry.computeBezierFold(
-            width = w,
-            height = h,
-            rawAx = currentTouchX,
-            rawAy = currentTouchY,
-            fx = fx,
-            fy = fy,
-        )
-
-        // Path of the entire lifted + uncovered corner region.
-        pathFoldRegion.rewind()
-        pathFoldRegion.moveTo(fold.cx, fold.cy)
-        pathFoldRegion.quadTo(fold.ex, fold.ey, fold.bx, fold.by)
-        pathFoldRegion.lineTo(fold.ax, fold.ay)
-        pathFoldRegion.lineTo(fold.kx, fold.ky)
-        pathFoldRegion.quadTo(fold.hx, fold.hy, fold.jx, fold.jy)
-        pathFoldRegion.lineTo(fold.fx, fold.fy)
-        pathFoldRegion.close()
-
-        // Path of the curled paper sheet's reverse (back) face.
-        pathBackFace.rewind()
-        pathBackFace.moveTo(fold.dx, fold.dy)
-        pathBackFace.lineTo(fold.bx, fold.by)
-        pathBackFace.lineTo(fold.ax, fold.ay)
-        pathBackFace.lineTo(fold.kx, fold.ky)
-        pathBackFace.lineTo(fold.ix, fold.iy)
-        pathBackFace.close()
-
-        // Normal vector perpendicular to fold ridge (d -> i), pointing from fold toward corner f.
-        val ridgeDx = fold.ix - fold.dx
-        val ridgeDy = fold.iy - fold.dy
-        val ridgeLen = hypot(ridgeDx, ridgeDy).coerceAtLeast(1f)
-        var nx = -ridgeDy / ridgeLen
-        var ny = ridgeDx / ridgeLen
-        // Orient normal (nx, ny) to point from midpoint of fold toward anchor corner (fx, fy).
-        val midX = (fold.dx + fold.ix) * 0.5f
-        val midY = (fold.dy + fold.iy) * 0.5f
-        if ((fold.fx - midX) * nx + (fold.fy - midY) * ny < 0f) {
-            nx = -nx
-            ny = -ny
+        // 5. Subtle left-spine binding gutter depth along x = 0 so the page feels anchored to a real book.
+        val gutterAlpha = (arch * (if (isLightTheme) 190f else 235f)).roundToInt().coerceIn(0, 255)
+        if (gutterAlpha > 2) {
+            val gutterW = 12f * density
+            spineGutterPaint.alpha = gutterAlpha
+            shaderMatrix.reset()
+            shaderMatrix.setScale(gutterW, 1f)
+            spineGutterPaint.shader?.setLocalMatrix(shaderMatrix)
+            canvas.drawRect(0f, 0f, gutterW, h, spineGutterPaint)
         }
-        val normalAngleDeg = Math.toDegrees(atan2(ny.toDouble(), nx.toDouble())).toFloat()
-
-        // 1. Draw the flat front side of the outgoing page OUTSIDE pathFoldRegion.
-        val frontSave = canvas.save()
-        canvas.clipOutPath(pathFoldRegion)
-        canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
-
-        // Subtle curved crease shadow on the front page right along the lifting ridge.
-        // Symmetric 3-stop gradient ensures both outer sides clamp cleanly to 0x00000000.
-        val frontShadowBand = (fold.foldSpanPx * 0.14f).coerceIn(12f * density, 40f * density)
-        shaderMatrix.reset()
-        shaderMatrix.setScale(frontShadowBand, 1f)
-        shaderMatrix.postRotate(normalAngleDeg)
-        shaderMatrix.postTranslate(midX - nx * (frontShadowBand * 0.5f), midY - ny * (frontShadowBand * 0.5f))
-        frontCreaseShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-        canvas.drawRect(0f, 0f, w, h, frontCreaseShadowPaint)
-        canvas.restoreToCount(frontSave)
-
-        // 2. Cast diagonal 3D shadow directly onto the LIVE next page underneath (inside fold region, outside back face).
-        val shadowSave = canvas.save()
-        canvas.clipPath(pathFoldRegion)
-        canvas.clipOutPath(pathBackFace)
-        val castDepth = (fold.foldSpanPx * 0.18f).coerceIn(10f * density, maxCastShadowPx)
-        shaderMatrix.reset()
-        shaderMatrix.setScale(castDepth, 1f)
-        shaderMatrix.postRotate(normalAngleDeg)
-        shaderMatrix.postTranslate(midX, midY)
-        castShadowPaint.shader?.setLocalMatrix(shaderMatrix)
-        canvas.drawRect(0f, 0f, w, h, castShadowPaint)
-        canvas.restoreToCount(shadowSave)
-
-        // 3. Draw the physical curled back-face of the turning sheet with mirrored reverse text & cylindrical sheen.
-        val backSave = canvas.save()
-        canvas.clipPath(pathFoldRegion)
-        canvas.clipPath(pathBackFace)
-        canvas.drawRect(0f, 0f, w, h, paperFillPaint)
-
-        // Reflect the outgoing page across the diagonal fold axis (e -> h) for authentic reverse-side ink.
-        bitmapToViewMatrix.reset()
-        bitmapToViewMatrix.setScale(w / bmp.width.toFloat(), h / bmp.height.toFloat())
-        PageTurnGeometry.buildReflectionMatrix(fold.ex, fold.ey, fold.hx, fold.hy, reflectMatrix)
-        combinedBackBitmapMatrix.set(bitmapToViewMatrix)
-        combinedBackBitmapMatrix.postConcat(reflectMatrix)
-        canvas.drawBitmap(bmp, combinedBackBitmapMatrix, ghostBackPaint)
-
-        // Cylindrical paper highlight & crease shading across the curved back face (from ridge toward tip a).
-        val tipDist = abs((fold.ax - midX) * (-nx) + (fold.ay - midY) * (-ny)).coerceAtLeast(12f * density)
-        shaderMatrix.reset()
-        shaderMatrix.setScale(tipDist, 1f)
-        shaderMatrix.postRotate(normalAngleDeg + 180f)
-        shaderMatrix.postTranslate(midX, midY)
-        backShadePaint.shader?.setLocalMatrix(shaderMatrix)
-        canvas.drawRect(0f, 0f, w, h, backShadePaint)
-        canvas.restoreToCount(backSave)
-
-        // Crisp paper-sheet edge outline along the lifted corner (b -> a -> k).
-        pathEdgeOutline.rewind()
-        pathEdgeOutline.moveTo(fold.bx, fold.by)
-        pathEdgeOutline.lineTo(fold.ax, fold.ay)
-        pathEdgeOutline.lineTo(fold.kx, fold.ky)
-        canvas.drawPath(pathEdgeOutline, edgeHighlightPaint)
     }
 
     private fun drawPageSlide(canvas: Canvas, bmp: Bitmap, w: Float, h: Float) {
