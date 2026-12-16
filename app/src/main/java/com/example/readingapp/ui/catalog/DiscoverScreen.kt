@@ -84,6 +84,7 @@ fun DiscoverScreen(
     externalRecommendations: List<ExternalRecommendation> = emptyList(),
     externalRecommendationsStatus: ExternalRecommendationsStatus = ExternalRecommendationsStatus.NO_SIGNALS,
     loadExternalCover: suspend (Int) -> Bitmap? = { null },
+    onSelectExternalRecommendation: ((ExternalRecommendation) -> Unit)? = null,
     onDismissExternalRecommendation: (ExternalRecommendation) -> Unit = {},
     onRefreshExternalRecommendations: () -> Unit = {},
 ) {
@@ -475,9 +476,13 @@ fun DiscoverScreen(
                         loadExternalCover = loadExternalCover,
                         onSelectRecommendation = { rec ->
                             dismissKeyboard()
-                            val searchQuery = recommendationCatalogQuery(rec)
-                            query = searchQuery
-                            holder.submitInField(CatalogSearchField.ALL, searchQuery)
+                            if (onSelectExternalRecommendation != null) {
+                                onSelectExternalRecommendation(rec)
+                            } else {
+                                val searchQuery = recommendationCatalogQuery(rec)
+                                query = searchQuery
+                                holder.submitInField(CatalogSearchField.ALL, searchQuery)
+                            }
                         },
                         onDismissRecommendation = onDismissExternalRecommendation,
                         onRefreshRecommendations = onRefreshExternalRecommendations,
@@ -808,7 +813,7 @@ private fun DiscoverFiltersSheet(
 
 /** Localized, simple message per error kind; cancellation is never rendered as an error. */
 @Composable
-private fun catalogErrorMessage(kind: CatalogErrorKind): String = when (kind) {
+internal fun catalogErrorMessage(kind: CatalogErrorKind): String = when (kind) {
     CatalogErrorKind.NO_CONNECTION -> stringResource(R.string.catalog_error_no_connection)
     CatalogErrorKind.TIMEOUT -> stringResource(R.string.catalog_error_timeout)
     CatalogErrorKind.HTTP -> stringResource(R.string.catalog_error_http)
@@ -1211,7 +1216,7 @@ private fun CatalogWorkDetailScreen(
 }
 
 @Composable
-private fun CatalogEditionDetail(
+internal fun CatalogEditionDetail(
     edition: CatalogEdition,
     libgenDisclaimerAccepted: Boolean,
     downloadTask: CatalogDownloadTask?,

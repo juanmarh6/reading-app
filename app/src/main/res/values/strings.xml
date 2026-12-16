@@ -485,4 +485,8 @@
     <string name="rec_reason_similar_book">Similar a %1$s</string>
     <string name="rec_reason_saved_list">En tu lista</string>
     <string name="rec_external_search_action">Buscar en catálogo</string>
+    <string name="rec_download_searching">Buscando edición descargable…</string>
+    <string name="rec_download_not_found">No encontramos automáticamente una edición en EPUB o PDF para este título.</string>
+    <string name="rec_download_search_other_editions">Ver otras ediciones en el catálogo</string>
+    <string name="rec_download_search_manual">Buscar manualmente en el catálogo</string>
 </resources>

@@ -3,6 +3,26 @@ package com.example.readingapp.data.recommendations
 import com.example.readingapp.Book
 import com.example.readingapp.OpenLibraryHttpTransport
 import com.example.readingapp.OpenLibraryUrlPolicy
+import com.example.readingapp.data.catalog.AcquiredFile
+import com.example.readingapp.data.catalog.CatalogAuthor
+import com.example.readingapp.data.catalog.CatalogCapabilities
+import com.example.readingapp.data.catalog.CatalogEdition
+import com.example.readingapp.data.catalog.CatalogError
+import com.example.readingapp.data.catalog.CatalogFile
+import com.example.readingapp.data.catalog.CatalogFormats
+import com.example.readingapp.data.catalog.CatalogLocation
+import com.example.readingapp.data.catalog.CatalogPage
+import com.example.readingapp.data.catalog.CatalogPageResult
+import com.example.readingapp.data.catalog.CatalogRepository
+import com.example.readingapp.data.catalog.CatalogResult
+import com.example.readingapp.data.catalog.CatalogSearchCapabilities
+import com.example.readingapp.data.catalog.CatalogSearchField
+import com.example.readingapp.data.catalog.CatalogSearchQuery
+import com.example.readingapp.data.catalog.CatalogSource
+import com.example.readingapp.data.catalog.CatalogSourceId
+import com.example.readingapp.data.catalog.CatalogWork
+import com.example.readingapp.data.catalog.CatalogWorkDetail
+import com.example.readingapp.data.catalog.CopyrightStatus
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -370,6 +390,126 @@ class BookRecommendationEngineTest {
             server.close()
             worker.join(3_000)
         }
+    }
+
+    // ---- RecommendationCatalogResolver ----
+
+    @Test
+    fun catalogResolverPrefersMatchingEpubAndFallsBackAcrossLanguages() = runBlocking {
+        val searchCalls = mutableListOf<CatalogSearchQuery>()
+        val resolvedWorkIds = mutableListOf<String>()
+
+        val epubWork = CatalogWork(
+            sourceId = CatalogSourceId.LIBGEN,
+            id = "md5-epub",
+            title = "Dune Messiah",
+            authors = listOf(CatalogAuthor("Frank Herbert")),
+            formatLabel = "EPUB",
+            year = "1969",
+            language = "en",
+        )
+        val mobiWork = CatalogWork(
+            sourceId = CatalogSourceId.LIBGEN,
+            id = "md5-mobi",
+            title = "Dune Messiah",
+            authors = listOf(CatalogAuthor("Frank Herbert")),
+            formatLabel = "MOBI",
+            year = "1969",
+            language = "en",
+        )
+        val unrelatedWork = CatalogWork(
+            sourceId = CatalogSourceId.LIBGEN,
+            id = "md5-other",
+            title = "Cooking with Herbs",
+            authors = listOf(CatalogAuthor("Chef Bob")),
+            formatLabel = "EPUB",
+            year = "2020",
+            language = "en",
+        )
+
+        val repo = object : CatalogRepository {
+            override fun sources() = listOf(CatalogSource(CatalogSourceId.LIBGEN, "LibGen"))
+            override fun capabilities(sourceId: CatalogSourceId) = CatalogCapabilities(
+                search = true,
+                resolve = true,
+                acquire = true,
+                supportedFormats = CatalogFormats.SUPPORTED_APP_FORMATS,
+                searchFields = CatalogSearchCapabilities(setOf(CatalogSearchField.ALL, CatalogSearchField.TITLE)),
+            )
+
+            override suspend fun search(
+                sourceId: CatalogSourceId,
+                query: CatalogSearchQuery,
+                page: CatalogPage?,
+                requestId: String,
+            ): CatalogResult<CatalogPageResult> {
+                searchCalls.add(query)
+                // Language-scoped Spanish search returns empty -> must fall back to all languages.
+                return if (query.languageFilter == "es") {
+                    CatalogResult.Success(CatalogPageResult(emptyList(), null))
+                } else {
+                    CatalogResult.Success(CatalogPageResult(listOf(unrelatedWork, mobiWork, epubWork), null))
+                }
+            }
+
+            override suspend fun resolveWork(
+                sourceId: CatalogSourceId,
+                workId: String,
+                requestId: String,
+            ): CatalogResult<CatalogWorkDetail> {
+                resolvedWorkIds.add(workId)
+                val edition = CatalogEdition(
+                    sourceId = sourceId,
+                    id = workId,
+                    workId = workId,
+                    title = "Dune Messiah",
+                    authors = listOf(CatalogAuthor("Frank Herbert")),
+                    languages = listOf("en"),
+                    identifiers = emptyList(),
+                    publisher = "Ace",
+                    year = "1969",
+                    description = null,
+                    coverId = null,
+                    files = listOf(
+                        CatalogFile(
+                            mediaType = CatalogFormats.EPUB,
+                            sizeBytes = 512_000,
+                            locations = listOf(CatalogLocation(id = "loc-1", displayLabel = "EPUB")),
+                        ),
+                    ),
+                    copyright = CopyrightStatus.UNKNOWN,
+                    downloadCount = null,
+                )
+                return CatalogResult.Success(CatalogWorkDetail(epubWork, listOf(edition)))
+            }
+
+            override suspend fun acquire(
+                sourceId: CatalogSourceId,
+                location: CatalogLocation,
+                onProgress: (Long, Long?) -> Unit,
+            ): CatalogResult<AcquiredFile> = CatalogResult.Failure(CatalogError.Unsupported("acquire", sourceId))
+        }
+
+        val rec = ExternalRecommendation(
+            candidateKey = "/works/OL893416W",
+            title = "Dune Messiah",
+            author = "Frank Herbert",
+            workKey = "/works/OL893416W",
+            coverId = 102,
+            year = "1969",
+            editionCount = 95,
+            subjects = listOf("Science fiction"),
+            score = 5.0,
+            reason = RecommendationReason.LikedAuthor("Frank Herbert", "Dune"),
+        )
+
+        val result = RecommendationCatalogResolver.resolve(rec, repo, preferredLanguage = "es")
+        assertTrue(result is RecommendationResolveResult.Resolved)
+        assertEquals(2, searchCalls.size)
+        assertEquals("es", searchCalls[0].languageFilter)
+        assertNull(searchCalls[1].languageFilter)
+        assertEquals(listOf("md5-epub"), resolvedWorkIds)
+        assertEquals(1, (result as RecommendationResolveResult.Resolved).editions.size)
     }
 
     private fun sampleBook(

@@ -55,12 +55,14 @@ import com.example.readingapp.data.catalog.IdentifierScheme
 import com.example.readingapp.data.catalog.LibgenCatalog
 import com.example.readingapp.data.catalog.LibgenDisclaimer
 import com.example.readingapp.data.recommendations.BookRating
+import com.example.readingapp.data.recommendations.ExternalRecommendation
 import com.example.readingapp.data.recommendations.RecommendationStateHolder
 import com.example.readingapp.data.recommendations.SubjectNormalizer
 import com.example.readingapp.ui.catalog.CatalogDownloadManager
 import com.example.readingapp.ui.catalog.CatalogSearchStateHolder
 import com.example.readingapp.ui.catalog.DiscoverScreen
 import com.example.readingapp.ui.catalog.GlobalDownloadStatusBar
+import com.example.readingapp.ui.catalog.RecommendedBookDownloadScreen
 import com.example.readingapp.ui.catalog.recommendationCatalogQuery
 import com.example.readingapp.R
 import com.example.readingapp.CatalogScreen
@@ -200,6 +202,7 @@ private fun AppRoot(
     val metadataStates = remember { mutableStateMapOf<String, MetadataUiState>() }
     val metadataJobs = remember { mutableMapOf<String, kotlinx.coroutines.Job>() }
     var selected by remember { mutableStateOf<Book?>(null) }
+    var selectedExternalRec by remember { mutableStateOf<ExternalRecommendation?>(null) }
     var destination by rememberSaveable { mutableStateOf(Destination.HOME) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
@@ -272,8 +275,12 @@ private fun AppRoot(
     }
 
     val current = selected?.let { saved -> books.firstOrNull { it.id == saved.id } ?: saved }
-    BackHandler(selected != null || destination != Destination.HOME) {
-        when { selected != null -> selected = null; else -> destination = Destination.HOME }
+    BackHandler(selected != null || selectedExternalRec != null || destination != Destination.HOME) {
+        when {
+            selected != null -> selected = null
+            selectedExternalRec != null -> selectedExternalRec = null
+            else -> destination = Destination.HOME
+        }
     }
     if (current != null) {
         val hasSavedMetadata = !current.coverPath.isNullOrBlank() ||
@@ -297,6 +304,62 @@ private fun AppRoot(
                     val ratedAt = if (normalized == BookRating.NONE) null else System.currentTimeMillis()
                     scope.launch { dao.updateRating(current.id, normalized, ratedAt) }
                 },
+            )
+            GlobalDownloadStatusBar(
+                tasks = downloadTasks,
+                onReadNow = { openReader(it) },
+                onRetry = { downloadManager.retry(it) },
+                onCancel = { downloadManager.cancel(it) },
+                onDismissBanner = { downloadManager.dismissBanner(it) },
+                onClearFinished = { downloadManager.clearFinished() },
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
+            )
+        }
+        return
+    }
+    val activeExternalRec = selectedExternalRec
+    if (activeExternalRec != null) {
+        val existingMatch = remember(activeExternalRec, books) {
+            val targetTitle = SubjectNormalizer.normalizeTitleForMatch(activeExternalRec.title)
+            books.firstOrNull { book ->
+                (activeExternalRec.workKey != null && book.openLibraryWorkKey == activeExternalRec.workKey) ||
+                    SubjectNormalizer.normalizeTitleForMatch(book.title) == targetTitle
+            }
+        }
+        Box(Modifier.fillMaxSize()) {
+            RecommendedBookDownloadScreen(
+                recommendation = activeExternalRec,
+                repository = catalogRepository,
+                libgenDisclaimerAccepted = libgenDisclaimer.isAccepted,
+                existingLibraryBook = existingMatch,
+                downloadManager = downloadManager,
+                downloadTasks = downloadTasks,
+                loadCover = recommendationHolder::loadExternalCover,
+                preferredLanguage = discoverSearchHolder.state.value.selectedLanguage ?: "es",
+                onAcceptLibgenDisclaimer = {
+                    scope.launch {
+                        preferences.acceptLibgenDisclaimer()
+                        preferences.setCatalogProviderEnabled(CatalogSourceId.LIBGEN, true)
+                    }
+                },
+                onOpenBook = { book ->
+                    selectedExternalRec = null
+                    destination = Destination.LIBRARY
+                    selected = book
+                },
+                onReadNow = { book -> openReader(book) },
+                onSearchInCatalog = {
+                    val rec = activeExternalRec
+                    selectedExternalRec = null
+                    destination = Destination.DISCOVER
+                    if (libgenDisclaimer.isAccepted) {
+                        discoverSearchHolder.submitInField(
+                            CatalogSearchField.ALL,
+                            recommendationCatalogQuery(rec),
+                        )
+                    }
+                },
+                onBack = { selectedExternalRec = null },
             )
             GlobalDownloadStatusBar(
                 tasks = downloadTasks,
@@ -361,13 +424,7 @@ private fun AppRoot(
                         externalRecommendationsStatus = recommendationState.externalStatus,
                         loadExternalCover = recommendationHolder::loadExternalCover,
                         onSelectExternalRecommendation = { rec ->
-                            destination = Destination.DISCOVER
-                            if (libgenDisclaimer.isAccepted) {
-                                discoverSearchHolder.submitInField(
-                                    CatalogSearchField.ALL,
-                                    recommendationCatalogQuery(rec),
-                                )
-                            }
+                            selectedExternalRec = rec
                         },
                         onDismissExternalRecommendation = recommendationHolder::dismissExternal,
                         onRefreshExternalRecommendations = recommendationHolder::refreshExternal,
@@ -404,6 +461,9 @@ private fun AppRoot(
                     externalRecommendations = recommendationState.externalRecommendations,
                     externalRecommendationsStatus = recommendationState.externalStatus,
                     loadExternalCover = recommendationHolder::loadExternalCover,
+                    onSelectExternalRecommendation = { rec ->
+                        selectedExternalRec = rec
+                    },
                     onDismissExternalRecommendation = recommendationHolder::dismissExternal,
                     onRefreshExternalRecommendations = recommendationHolder::refreshExternal,
                     onImport = { _, _ -> null },

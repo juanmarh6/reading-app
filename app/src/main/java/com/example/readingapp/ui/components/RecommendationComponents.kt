@@ -228,36 +228,50 @@ fun LocalRecommendationsRow(
                 val authorLabel = displayAuthor(rec.book)
                 val reasonLabel = recommendationReasonLabel(rec.reason)
                 val accessibilityLabel = stringResource(R.string.book_accessibility_label, titleLabel, authorLabel)
-                Column(
-                    Modifier
-                        .width(124.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                Surface(
+                    modifier = Modifier
+                        .width(280.dp)
+                        .heightIn(min = 148.dp)
+                        .clip(RoundedCornerShape(16.dp))
                         .clickable { onSelect(rec.book) }
                         .semantics { contentDescription = "$accessibilityLabel, $reasonLabel" },
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
-                    Cover(
-                        book = rec.book,
-                        modifier = Modifier.width(124.dp).height(176.dp),
-                        bucket = CoverBucket.CARD,
-                    )
-                    Spacer(Modifier.height(7.dp))
-                    Text(
-                        text = titleLabel,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = authorLabel,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    RecommendationReasonTag(text = reasonLabel)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Cover(
+                            book = rec.book,
+                            modifier = Modifier.size(width = 84.dp, height = 124.dp),
+                            bucket = CoverBucket.CARD,
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = titleLabel,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = authorLabel,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            RecommendationReasonTag(text = reasonLabel, maxLines = 3)
+                        }
+                    }
                 }
             }
         }
@@ -405,92 +419,113 @@ private fun ExternalRecommendationCard(
         value = loadCover(coverId)
     }
 
-    Column(
+    Surface(
         modifier = Modifier
-            .width(128.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .width(292.dp)
+            .heightIn(min = 148.dp)
+            .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onSelect),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
-        Box(
-            modifier = Modifier
-                .width(128.dp)
-                .height(180.dp)
-                .clip(RoundedCornerShape(10.dp)),
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.Top,
         ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap!!.asImageBitmap(),
-                    contentDescription = stringResource(R.string.book_cover_description, item.title),
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                )
-            } else {
-                ExternalPlaceholderCover(
-                    title = item.title,
-                    author = item.author,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-            Surface(
-                onClick = onDismiss,
-                shape = CircleShape,
-                color = Color.Black.copy(alpha = 0.56f),
-                contentColor = Color.White,
+            Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .size(26.dp),
+                    .size(width = 84.dp, height = 124.dp)
+                    .clip(RoundedCornerShape(10.dp)),
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Filled.Close,
-                        contentDescription = stringResource(R.string.rec_external_dismiss),
-                        modifier = Modifier.size(14.dp),
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap!!.asImageBitmap(),
+                        contentDescription = stringResource(R.string.book_cover_description, item.title),
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                } else {
+                    ExternalPlaceholderCover(
+                        title = item.title,
+                        author = item.author,
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
             }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = item.title,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Surface(
+                        onClick = onDismiss,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(26.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = stringResource(R.string.rec_external_dismiss),
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
+                }
+                val authorYear = if (!item.year.isNullOrBlank()) "${item.author} · ${item.year}" else item.author
+                Text(
+                    text = authorYear,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                RecommendationReasonTag(text = reasonLabel, maxLines = 3)
+            }
         }
-        Spacer(Modifier.height(7.dp))
-        Text(
-            text = item.title,
-            color = MaterialTheme.colorScheme.onBackground,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        val authorYear = if (!item.year.isNullOrBlank()) "${item.author} · ${item.year}" else item.author
-        Text(
-            text = authorYear,
-            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
-            style = MaterialTheme.typography.labelSmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.height(4.dp))
-        RecommendationReasonTag(text = reasonLabel)
     }
 }
 
 @Composable
-private fun RecommendationReasonTag(text: String) {
+internal fun RecommendationReasonTag(
+    text: String,
+    maxLines: Int = 3,
+) {
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.82f),
         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelSmall,
-            maxLines = 1,
+            style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp),
+            maxLines = maxLines,
+            softWrap = true,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         )
     }
 }
 
 @Composable
-private fun ExternalPlaceholderCover(
+internal fun ExternalPlaceholderCover(
     title: String,
     author: String,
     modifier: Modifier = Modifier,
