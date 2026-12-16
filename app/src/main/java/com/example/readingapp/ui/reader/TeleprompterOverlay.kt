@@ -63,11 +63,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.readingapp.R
 import kotlinx.coroutines.delay
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 internal fun TeleprompterOverlayLayer(
@@ -78,7 +80,7 @@ internal fun TeleprompterOverlayLayer(
     controlsVisible: Boolean,
     panelOpen: Boolean,
     settingsOpen: Boolean,
-    guideYFraction: Float,
+    guideYFractionProvider: () -> Float,
     statusHint: String?,
     onTogglePlayPause: () -> Unit,
     onSpeedLiveChange: (Float) -> Unit,
@@ -119,7 +121,7 @@ internal fun TeleprompterOverlayLayer(
             enter = enterFade,
             exit = exitFade,
         ) {
-            TeleprompterReadingGuide(chrome = chrome, yFraction = guideYFraction)
+            TeleprompterReadingGuide(chrome = chrome, yFractionProvider = guideYFractionProvider)
         }
 
         // Compact live-preview settings card — leaves upper screen open so user feels speed live.
@@ -255,17 +257,21 @@ internal fun TeleprompterOverlayLayer(
 }
 
 @Composable
-private fun TeleprompterReadingGuide(chrome: ReaderChrome, yFraction: Float) {
+private fun TeleprompterReadingGuide(chrome: ReaderChrome, yFractionProvider: () -> Float) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val clampedFraction = yFraction.coerceIn(
-            TeleprompterMath.GUIDE_REST_FRACTION,
-            TeleprompterMath.GUIDE_END_FRACTION,
-        )
-        val topOffset = (maxHeight * clampedFraction).coerceAtMost((maxHeight - 56.dp).coerceAtLeast(0.dp))
+        val maxHeightPx = constraints.maxHeight.toFloat()
         Box(
             Modifier
                 .fillMaxWidth()
-                .offset(y = topOffset)
+                .offset {
+                    val clampedFraction = yFractionProvider().coerceIn(
+                        TeleprompterMath.GUIDE_START_FRACTION,
+                        TeleprompterMath.GUIDE_END_FRACTION,
+                    )
+                    val maxOffsetPx = (maxHeightPx - 56.dp.toPx()).coerceAtLeast(0f)
+                    val topOffsetPx = (maxHeightPx * clampedFraction).coerceAtMost(maxOffsetPx)
+                    IntOffset(0, topOffsetPx.roundToInt())
+                }
                 .height(50.dp)
                 .background(chrome.accent.copy(alpha = 0.07f)),
         ) {
