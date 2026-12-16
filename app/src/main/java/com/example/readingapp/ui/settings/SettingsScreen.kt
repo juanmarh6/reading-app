@@ -32,6 +32,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.readingapp.*
+import com.example.readingapp.BuildConfig
 import com.example.readingapp.R
 import com.example.readingapp.data.catalog.CatalogProviderRegistry
 import com.example.readingapp.data.catalog.CatalogSourceId
@@ -292,7 +293,7 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                stringResource(R.string.settings_version_label),
+                                stringResource(R.string.settings_version_label, BuildConfig.VERSION_NAME),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 2.dp),
