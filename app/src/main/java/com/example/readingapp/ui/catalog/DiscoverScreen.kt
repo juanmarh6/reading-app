@@ -77,6 +77,7 @@ fun DiscoverScreen(
     onReadNow: (Book) -> Unit = onOpenBook,
     libraryBooks: List<Book> = emptyList(),
     sharedSearchHolder: CatalogSearchStateHolder? = null,
+    downloadManager: CatalogDownloadManager? = null,
 ) {
     val source = remember(repository) {
         repository.sources().firstOrNull { it.id == CatalogSourceId.LIBGEN }
@@ -94,6 +95,10 @@ fun DiscoverScreen(
             initialLanguage = DEFAULT_DISCOVER_LANGUAGE,
         )
     }
+    val activeDownloadManager = remember(downloadManager, repository) {
+        downloadManager ?: CatalogDownloadManager(repository, scope, onImport)
+    }
+    val downloadTasks by activeDownloadManager.tasks.collectAsState()
     val state by holder.state.collectAsState()
     var query by rememberSaveable { mutableStateOf(state.submittedQuery) }
     var selectedWork by remember { mutableStateOf<CatalogWork?>(null) }
@@ -133,7 +138,8 @@ fun DiscoverScreen(
             repository = repository,
             libgenDisclaimerAccepted = libgenDisclaimerAccepted,
             existingLibraryBook = existingMatch,
-            onImport = onImport,
+            downloadManager = activeDownloadManager,
+            downloadTasks = downloadTasks,
             onOpenBook = onOpenBook,
             onReadNow = onReadNow,
             onBack = { selectedWork = null },
@@ -461,7 +467,15 @@ fun DiscoverScreen(
                     else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp)) {
                         items(state.works, key = { it.identityKey }) { work ->
                             val inLibrary = libraryIndex.containsKey(normalizeLibraryMatchKey(work.title))
-                            CatalogWorkRow(work, repository, inLibrary = inLibrary) { selectedWork = work }
+                            val workDownload = downloadTasks.values.firstOrNull {
+                                it.sourceId == work.sourceId && it.workId == work.id
+                            }
+                            CatalogWorkRow(
+                                work = work,
+                                repository = repository,
+                                inLibrary = inLibrary,
+                                downloadTask = workDownload,
+                            ) { selectedWork = work }
                         }
                         if (state.loadingMore) {
                             item(key = "loading-more") {
@@ -843,6 +857,7 @@ private fun CatalogWorkRow(
     work: CatalogWork,
     repository: CatalogRepository,
     inLibrary: Boolean,
+    downloadTask: CatalogDownloadTask?,
     onSelect: () -> Unit,
 ) {
     val displayTitle = work.title.ifBlank { stringResource(R.string.untitled_book) }
@@ -908,7 +923,26 @@ private fun CatalogWorkRow(
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                         )
                     }
-                    if (inLibrary) {
+                    if (downloadTask?.status == CatalogDownloadStatus.DOWNLOADING) {
+                        val p = downloadTask.progress
+                        val dlLabel = if (p != null && p > 0f) {
+                            stringResource(R.string.catalog_importing_percent, (p * 100f).toInt().coerceIn(1, 99))
+                        } else {
+                            stringResource(R.string.catalog_importing)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Text(
+                                text = dlLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    } else if (inLibrary) {
                         Surface(
                             shape = RoundedCornerShape(6.dp),
                             color = MaterialTheme.colorScheme.secondaryContainer,
@@ -948,7 +982,8 @@ private fun CatalogWorkDetailScreen(
     repository: CatalogRepository,
     libgenDisclaimerAccepted: Boolean,
     existingLibraryBook: Book?,
-    onImport: suspend (AcquiredFile, CatalogEdition) -> Book?,
+    downloadManager: CatalogDownloadManager,
+    downloadTasks: Map<String, CatalogDownloadTask>,
     onOpenBook: (Book) -> Unit,
     onReadNow: (Book) -> Unit,
     onBack: () -> Unit,
@@ -1099,11 +1134,15 @@ private fun CatalogWorkDetailScreen(
                         modifier = Modifier.padding(top = 16.dp),
                     )
                     else -> state.editions.forEach { edition ->
+                        val editionTask = downloadTasks[
+                            CatalogDownloadManager.editionKey(edition.sourceId, edition.workId, edition.id)
+                        ]
                         CatalogEditionDetail(
                             edition = edition,
-                            repository = repository,
                             libgenDisclaimerAccepted = libgenDisclaimerAccepted,
-                            onImport = onImport,
+                            downloadTask = editionTask,
+                            onStartDownload = { target -> downloadManager.start(edition, target) },
+                            onCancelDownload = { downloadManager.cancel(edition) },
                             onOpenBook = onOpenBook,
                             onReadNow = onReadNow,
                         )
@@ -1117,41 +1156,28 @@ private fun CatalogWorkDetailScreen(
 @Composable
 private fun CatalogEditionDetail(
     edition: CatalogEdition,
-    repository: CatalogRepository,
     libgenDisclaimerAccepted: Boolean,
-    onImport: suspend (AcquiredFile, CatalogEdition) -> Book?,
+    downloadTask: CatalogDownloadTask?,
+    onStartDownload: (CatalogLocation) -> Unit,
+    onCancelDownload: () -> Unit,
     onOpenBook: (Book) -> Unit,
     onReadNow: (Book) -> Unit,
 ) {
     val importable = edition.acquirableFiles(userOwnershipAttested = libgenDisclaimerAccepted)
-    var importing by remember { mutableStateOf(false) }
-    var progress by remember { mutableStateOf<Float?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var importedBook by remember(edition.id) { mutableStateOf<Book?>(null) }
-    val scope = rememberCoroutineScope()
+    val importing = downloadTask?.status == CatalogDownloadStatus.DOWNLOADING
+    val progress = downloadTask?.progress
+    val importedBook = downloadTask?.takeIf { it.status == CatalogDownloadStatus.COMPLETED }?.importedBook
+    val error = if (downloadTask?.status == CatalogDownloadStatus.FAILED) {
+        stringResource(R.string.catalog_import_error)
+    } else null
     val file = importable.firstOrNull()
     val location = edition.acquirableLocations(userOwnershipAttested = libgenDisclaimerAccepted).firstOrNull()
-    val importErrorText = stringResource(R.string.catalog_import_error)
     val canImport = !importing && location != null && libgenDisclaimerAccepted
 
     fun startImport() {
         val target = location ?: return
         if (!canImport) return
-        scope.launch {
-            importing = true
-            error = null
-            progress = 0f
-            when (val result = repository.acquire(edition.sourceId, target) { received, total ->
-                if (total != null && total > 0) progress = (received.toFloat() / total).coerceIn(0f, 1f)
-            }) {
-                is CatalogResult.Success -> {
-                    val saved = onImport(result.value, edition)
-                    if (saved != null) importedBook = saved else error = importErrorText
-                }
-                is CatalogResult.Failure -> error = importErrorText
-            }
-            importing = false
-        }
+        onStartDownload(target)
     }
 
     Column(Modifier.fillMaxWidth()) {
@@ -1260,6 +1286,12 @@ private fun CatalogEditionDetail(
                         LinearProgressIndicator({ p }, Modifier.fillMaxWidth().padding(top = 10.dp).clip(CircleShape))
                     } else {
                         LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 10.dp).clip(CircleShape))
+                    }
+                    TextButton(
+                        onClick = onCancelDownload,
+                        modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 4.dp),
+                    ) {
+                        Text(stringResource(R.string.catalog_cancel_download))
                     }
                 }
                 Text(

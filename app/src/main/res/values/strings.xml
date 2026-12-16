@@ -360,4 +360,7 @@
     <string name="catalog_format_incompatible_badge">No compatible</string>
     <string name="catalog_already_in_library_note">Ya tienes este libro guardado en tu biblioteca.</string>
     <string name="catalog_view_details">Ver ficha</string>
+    <string name="catalog_cancel_download">Cancelar descarga</string>
+    <string name="catalog_downloading_banner_single">Descargando «%1$s»</string>
+    <string name="catalog_downloading_banner_multi">Descargando %1$d libros…</string>
 </resources>
