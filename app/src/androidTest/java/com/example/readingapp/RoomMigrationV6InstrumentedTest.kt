@@ -58,7 +58,7 @@ class RoomMigrationV6InstrumentedTest {
         }
 
         val database = Room.databaseBuilder(context, ReadingDatabase::class.java, databaseName)
-            .addMigrations(ReadingDatabase.migration5To6)
+            .addMigrations(ReadingDatabase.migration5To6, ReadingDatabase.migration6To7)
             .build()
         try {
             val migrated = database.books().getById("legacy-id")!!
@@ -78,6 +78,98 @@ class RoomMigrationV6InstrumentedTest {
             val bookmark = ReaderBookmark("legacy-id", "{\"href\":\"chapter.xhtml\"}", "Legacy bookmark", 300L)
             database.books().putBookmark(bookmark)
             assertEquals(listOf(bookmark), database.books().observeBookmarks("legacy-id").first())
+        } finally {
+            database.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun migratesV6BookmarksPreservingRowsAndCreatesHighlightsTable() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val databaseName = "migration-v6-v7-${System.currentTimeMillis()}.db"
+        context.deleteDatabase(databaseName)
+        val path = context.getDatabasePath(databaseName)
+        path.parentFile?.mkdirs()
+
+        val fixture = SQLiteDatabase.openOrCreateDatabase(path, null)
+        try {
+            fixture.execSQL(
+                """CREATE TABLE books (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    filePath TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    coverPath TEXT,
+                    progress REAL NOT NULL,
+                    currentPage INTEGER NOT NULL,
+                    saved INTEGER NOT NULL,
+                    importedAt INTEGER NOT NULL,
+                    lastOpenedAt INTEGER,
+                    isbn TEXT,
+                    publisher TEXT,
+                    description TEXT,
+                    year TEXT,
+                    readerOffset REAL,
+                    readiumLocatorJson TEXT
+                )""".trimIndent()
+            )
+            fixture.execSQL(
+                """CREATE TABLE reader_bookmarks (
+                    bookId TEXT NOT NULL,
+                    locatorJson TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    createdAt INTEGER NOT NULL,
+                    PRIMARY KEY(bookId, locatorJson),
+                    FOREIGN KEY(bookId) REFERENCES books(id) ON UPDATE NO ACTION ON DELETE CASCADE
+                )""".trimIndent()
+            )
+            fixture.execSQL("CREATE INDEX index_reader_bookmarks_bookId ON reader_bookmarks(bookId)")
+            fixture.execSQL(
+                """INSERT INTO books (
+                    id, title, author, filePath, format, progress, currentPage, saved, importedAt
+                ) VALUES ('book-v6', 'Book V6', 'Author', '/private/v6.epub', 'epub', 0.25, 1, 0, 100)"""
+            )
+            fixture.execSQL(
+                """INSERT INTO reader_bookmarks (bookId, locatorJson, title, createdAt)
+                VALUES ('book-v6', '{"href":"ch1.xhtml"}', 'Chapter 1', 250)"""
+            )
+            fixture.version = 6
+        } finally {
+            fixture.close()
+        }
+
+        val database = Room.databaseBuilder(context, ReadingDatabase::class.java, databaseName)
+            .addMigrations(ReadingDatabase.migration6To7)
+            .build()
+        try {
+            val bookmarks = database.books().observeBookmarks("book-v6").first()
+            assertEquals(1, bookmarks.size)
+            assertEquals("Chapter 1", bookmarks.first().title)
+            assertNull(bookmarks.first().note)
+            assertNull(bookmarks.first().color)
+
+            database.books().updateBookmark("book-v6", "{\"href\":\"ch1.xhtml\"}", "Intro", "Key passage", "blue")
+            val updated = database.books().observeBookmarks("book-v6").first().first()
+            assertEquals("Intro", updated.title)
+            assertEquals("Key passage", updated.note)
+            assertEquals("blue", updated.color)
+
+            val highlight = ReaderHighlight(
+                id = "hl-1",
+                bookId = "book-v6",
+                locatorJson = "{\"href\":\"ch1.xhtml\",\"type\":\"application/xhtml+xml\"}",
+                selectedText = "Important quote",
+                note = "Remember this",
+                color = "green",
+                style = "underline",
+                chapterTitle = "Chapter 1",
+                createdAt = 500L,
+                updatedAt = 500L,
+            )
+            database.books().putHighlight(highlight)
+            assertEquals(listOf(highlight), database.books().observeHighlights("book-v6").first())
         } finally {
             database.close()
             context.deleteDatabase(databaseName)

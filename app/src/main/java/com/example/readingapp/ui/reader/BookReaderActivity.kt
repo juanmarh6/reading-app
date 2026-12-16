@@ -1,10 +1,17 @@
 package com.example.readingapp.ui.reader
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.ActionMode
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.Menu
+import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
@@ -31,6 +38,7 @@ import com.example.readingapp.Book
 import com.example.readingapp.BookDao
 import com.example.readingapp.R
 import com.example.readingapp.ReaderBookmark
+import com.example.readingapp.ReaderHighlight
 import com.example.readingapp.ReaderPalette
 import com.example.readingapp.ReaderPreferences
 import com.example.readingapp.ReaderSettingsSnapshot
@@ -40,6 +48,7 @@ import com.example.readingapp.readiumProgress
 import com.github.barteksc.pdfviewer.PDFView
 import org.readium.adapters.pdfium.document.PdfiumDocumentFactory
 import java.io.File
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -55,9 +64,13 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import org.readium.r2.navigator.DecorableNavigator
+import org.readium.r2.navigator.ExperimentalDecorator
 import org.readium.r2.navigator.VisualNavigator
 import org.readium.r2.navigator.epub.EpubNavigatorFragment
 import org.readium.r2.navigator.epub.EpubPreferences
+import org.readium.r2.navigator.html.HtmlDecorationTemplates
+import org.readium.r2.navigator.util.BaseActionModeCallback
 import org.readium.r2.shared.ExperimentalReadiumApi
 import org.readium.r2.shared.Search
 import org.readium.r2.shared.publication.Link
@@ -72,7 +85,7 @@ import org.readium.r2.shared.publication.services.search.isSearchable
 import org.readium.r2.shared.publication.services.search.search
 import org.readium.r2.streamer.Streamer
 
-@OptIn(ExperimentalReadiumApi::class, Search::class)
+@OptIn(ExperimentalReadiumApi::class, Search::class, ExperimentalDecorator::class)
 class BookReaderActivity : FragmentActivity() {
     private lateinit var dao: BookDao
     private lateinit var preferences: ReaderPreferences
@@ -123,7 +136,15 @@ class BookReaderActivity : FragmentActivity() {
     private var searchResults by mutableStateOf<List<Locator>>(emptyList())
     private var searchInProgress by mutableStateOf(false)
     private var bookmarkItems by mutableStateOf<List<ReaderBookmark>>(emptyList())
+    private var highlightItems by mutableStateOf<List<ReaderHighlight>>(emptyList())
+    private var lastHighlightColor by mutableStateOf(AnnotationColor.YELLOW)
     private var bookmarkFeedback by mutableStateOf<String?>(null)
+    private var bookmarkFeedbackCanAddNote by mutableStateOf(false)
+    private var lastSavedBookmarkLocatorJson: String? = null
+    private var editingHighlight by mutableStateOf<HighlightEditorState?>(null)
+    private var editingBookmark by mutableStateOf<ReaderBookmark?>(null)
+    private var textSelectionActive = false
+    private var decorationListener: DecorableNavigator.Listener? = null
     private var teleprompterStatus by mutableStateOf(TeleprompterStatus.Off)
     private var teleprompterConfig by mutableStateOf(TeleprompterConfig())
     private var teleprompterSettingsOpen by mutableStateOf(false)
@@ -203,6 +224,9 @@ class BookReaderActivity : FragmentActivity() {
                         !reduceMotion &&
                         !controlsVisible &&
                         panel == ReaderPanel.None &&
+                        editingHighlight == null &&
+                        editingBookmark == null &&
+                        !textSelectionActive &&
                         teleprompterStatus == TeleprompterStatus.Off &&
                         PageTurnAnimationStyle.fromPref(selectedPageTurnAnimation) != PageTurnAnimationStyle.NONE
                 },
@@ -218,6 +242,8 @@ class BookReaderActivity : FragmentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    editingHighlight != null -> closeHighlightEditor()
+                    editingBookmark != null -> closeBookmarkEditor()
                     panel != ReaderPanel.None -> closePanel()
                     teleprompterSettingsOpen -> {
                         teleprompterSettingsOpen = false
@@ -255,7 +281,11 @@ class BookReaderActivity : FragmentActivity() {
                     host.setBackgroundColor(bgArgb)
                     navigatorContainer.setBackgroundColor(bgArgb)
                 }
-                val immersive = status == ReaderStatus.Ready && !controlsVisible && panel == ReaderPanel.None
+                val immersive = status == ReaderStatus.Ready &&
+                    !controlsVisible &&
+                    panel == ReaderPanel.None &&
+                    editingHighlight == null &&
+                    editingBookmark == null
                 LaunchedEffect(chrome.isLight, immersive) {
                     applyReaderSystemBars(chrome.isLight, immersive)
                 }
@@ -274,6 +304,11 @@ class BookReaderActivity : FragmentActivity() {
                     }
                     val activeLocatorJson = currentLocator?.toJSON()?.toString()
                     val isBookmarked = activeLocatorJson != null && bookmarkItems.any { it.locatorJson == activeLocatorJson }
+                    val currentPageNotesCount = if (isPdf) {
+                        ReaderAnnotations.highlightsForPdfPage(highlightItems, pdfPage).size
+                    } else {
+                        0
+                    }
                     val activeToc = if (isPdf) pdfTocLinks else publication?.tableOfContents.orEmpty()
                     ReaderOverlay(
                         status = status,
@@ -293,10 +328,15 @@ class BookReaderActivity : FragmentActivity() {
                         canReturnPrevious = locatorHistorySize > 0,
                         isCurrentBookmarked = isBookmarked,
                         bookmarkFeedback = bookmarkFeedback,
+                        bookmarkFeedbackCanAddNote = bookmarkFeedbackCanAddNote,
                         toc = activeToc,
                         currentHref = currentLocator?.href,
                         bookmarks = bookmarkItems,
+                        highlights = highlightItems,
+                        currentPageNotesCount = currentPageNotesCount,
                         canBookmark = currentLocator != null,
+                        editingHighlight = editingHighlight,
+                        editingBookmark = editingBookmark,
                         searchAvailable = !isPdf && publication?.isSearchable == true,
                         searchQuery = searchQuery,
                         searchResults = searchResults,
@@ -400,11 +440,31 @@ class BookReaderActivity : FragmentActivity() {
                         onTeleprompterExit = { exitTeleprompter() },
                         onNavTab = { tab -> navigationTab = tab; if (tab == ReaderNavTab.Search) invalidateSearch() },
                         onBookmark = { toggleCurrentBookmark() },
+                        onAddNoteToRecentBookmark = { openRecentBookmarkEditor() },
                         onOpenBookmark = { json ->
                             runCatching { Locator.fromJSON(JSONObject(json)) }.getOrNull()?.let(::goToLocator)
                             closePanel()
                         },
+                        onEditBookmark = { item -> openBookmarkEditor(item) },
+                        onSaveBookmarkEdit = { title, note, color -> saveBookmarkEdit(title, note, color) },
+                        onDeleteEditingBookmark = { deleteEditingBookmark() },
+                        onCloseBookmarkEditor = { closeBookmarkEditor() },
                         onRemoveBookmark = { json -> lifecycleScope.launch(Dispatchers.IO) { dao.removeBookmark(bookId, json) } },
+                        onAddPageNote = { openNewPageNoteEditor() },
+                        onOpenHighlight = { json ->
+                            runCatching { Locator.fromJSON(JSONObject(json)) }.getOrNull()?.let(::goToLocator)
+                            closePanel()
+                        },
+                        onEditHighlight = { item -> openHighlightEditor(item) },
+                        onPreviewHighlightStyle = { color, style -> previewHighlightStyle(color, style) },
+                        onSaveHighlightEdit = { note, color, style -> saveHighlightEdit(note, color, style) },
+                        onCopyQuote = { text -> copyTextToClipboard(text) },
+                        onShareHighlight = { item -> shareQuote(item.selectedText, item.note) },
+                        onShareDraft = { quote, note -> shareQuote(quote, note) },
+                        onRemoveHighlight = { id -> removeHighlight(id) },
+                        onDeleteEditingHighlight = { deleteEditingHighlight() },
+                        onCloseHighlightEditor = { closeHighlightEditor() },
+                        onExportAnnotations = { exportAllAnnotations() },
                         onSelectLink = { link ->
                             if (isPdf) {
                                 pdfLocatorFromLink(link)?.let(::goToLocator)
@@ -483,6 +543,12 @@ class BookReaderActivity : FragmentActivity() {
             collectorsStarted = true
             lifecycleScope.launch { dao.observeBookmarks(bookId).collectLatest { bookmarkItems = it } }
             lifecycleScope.launch {
+                dao.observeHighlights(bookId).collectLatest { items ->
+                    highlightItems = items
+                    syncEpubDecorations()
+                }
+            }
+            lifecycleScope.launch {
                 preferences.readerSettings.collectLatest { snapshot ->
                     applySettingsSnapshot(snapshot)
                 }
@@ -504,6 +570,7 @@ class BookReaderActivity : FragmentActivity() {
         selectedPdfHorizontal = snapshot.pdfHorizontal
         selectedPageTurnAnimation = snapshot.pageTurnAnimation
         selectedVolumeKeyPageTurn = snapshot.volumeKeyPageTurn
+        lastHighlightColor = AnnotationColor.fromId(snapshot.lastHighlightColor)
         highContrast = snapshot.highContrast
         reduceMotion = snapshot.reduceMotion
         teleprompterConfig = TeleprompterConfig(
@@ -588,6 +655,14 @@ class BookReaderActivity : FragmentActivity() {
 
             val initialPrefs = epubPreferencesFromSnapshot(initialSettings, reflowable)
             lastSubmittedEpubPrefs = initialPrefs
+            val epubConfig = EpubNavigatorFragment.Configuration(
+                decorationTemplates = HtmlDecorationTemplates.defaultTemplates(
+                    lineWeight = 3,
+                    cornerRadius = 4,
+                    alpha = 0.34,
+                ),
+                selectionActionModeCallback = createEpubSelectionActionModeCallback(),
+            )
             val factory = EpubNavigatorFragment.createFactory(
                 publication = opened,
                 initialLocator = initial,
@@ -611,6 +686,7 @@ class BookReaderActivity : FragmentActivity() {
                         return true
                     }
                 },
+                config = epubConfig,
                 initialPreferences = initialPrefs,
             )
 
@@ -619,6 +695,19 @@ class BookReaderActivity : FragmentActivity() {
             supportFragmentManager.beginTransaction().replace(navigatorContainer.id, fragment as androidx.fragment.app.Fragment).commitNow()
             navigator = fragment
             epubFragment = fragment as? EpubNavigatorFragment
+            epubFragment?.let { activeEpub ->
+                decorationListener?.let { activeEpub.removeDecorationListener(it) }
+                val listener = object : DecorableNavigator.Listener {
+                    override fun onDecorationActivated(event: DecorableNavigator.OnActivatedEvent): Boolean {
+                        val matched = highlightItems.firstOrNull { it.id == event.decoration.id } ?: return false
+                        openHighlightEditor(matched)
+                        return true
+                    }
+                }
+                decorationListener = listener
+                activeEpub.addDecorationListener(ReaderAnnotations.HIGHLIGHTS_DECORATION_GROUP, listener)
+                syncEpubDecorations()
+            }
             if (fragment is EpubNavigatorFragment && reflowable) {
                 (navigatorContainer as PinchGestureContainer).enablePinch(
                     enabled = { status == ReaderStatus.Ready && supportsReflowPrefs },
@@ -1115,27 +1204,322 @@ class BookReaderActivity : FragmentActivity() {
             lifecycleScope.launch(Dispatchers.IO) {
                 dao.removeBookmark(currentBook.id, locatorJson)
             }
-            showBookmarkFeedback(getString(R.string.reader_bookmark_removed))
+            lastSavedBookmarkLocatorJson = null
+            showBookmarkFeedback(getString(R.string.reader_bookmark_removed), canAddNote = false)
         } else {
-            val label = if (currentBook.format.equals("pdf", ignoreCase = true) && pdfPageCount > 0) {
-                getString(R.string.page_count, pdfPage + 1, pdfPageCount)
-            } else {
-                locator.title?.takeIf { it.isNotBlank() } ?: chapterLabelFor(locator)
-            }
+            val label = currentPositionLabel(currentBook, locator)
             lifecycleScope.launch(Dispatchers.IO) {
                 dao.putBookmark(ReaderBookmark(currentBook.id, locatorJson, label))
             }
-            showBookmarkFeedback(getString(R.string.reader_bookmark_saved))
+            lastSavedBookmarkLocatorJson = locatorJson
+            showBookmarkFeedback(getString(R.string.reader_bookmark_saved), canAddNote = true)
         }
     }
 
-    private fun showBookmarkFeedback(message: String) {
+    private fun currentPositionLabel(currentBook: Book, locator: Locator): String =
+        if (currentBook.format.equals("pdf", ignoreCase = true) && pdfPageCount > 0) {
+            getString(R.string.page_count, pdfPage + 1, pdfPageCount)
+        } else {
+            locator.title?.takeIf { it.isNotBlank() } ?: chapterLabelFor(locator)
+        }
+
+    private fun showBookmarkFeedback(message: String, canAddNote: Boolean = false) {
         feedbackJob?.cancel()
         bookmarkFeedback = message
+        bookmarkFeedbackCanAddNote = canAddNote
+        syncOverlayVisibility()
         feedbackJob = lifecycleScope.launch {
-            delay(2_800)
+            delay(if (canAddNote) 4_200L else 2_800L)
             bookmarkFeedback = null
+            bookmarkFeedbackCanAddNote = false
+            syncOverlayVisibility()
         }
+    }
+
+    private fun createEpubSelectionActionModeCallback(): ActionMode.Callback = object : BaseActionModeCallback() {
+        override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+            textSelectionActive = true
+            menu.add(Menu.NONE, MENU_ID_HIGHLIGHT, 0, getString(R.string.annotation_action_highlight))
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+            menu.add(Menu.NONE, MENU_ID_UNDERLINE, 1, getString(R.string.annotation_action_underline))
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+            menu.add(Menu.NONE, MENU_ID_NOTE, 2, getString(R.string.annotation_action_note))
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+            menu.add(Menu.NONE, MENU_ID_COPY, 3, getString(R.string.annotation_action_copy))
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+            menu.add(Menu.NONE, MENU_ID_SHARE, 4, getString(R.string.annotation_action_share))
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+            return true
+        }
+
+        override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+            val actionId = item.itemId
+            if (actionId !in setOf(MENU_ID_HIGHLIGHT, MENU_ID_UNDERLINE, MENU_ID_NOTE, MENU_ID_COPY, MENU_ID_SHARE)) {
+                return false
+            }
+            lifecycleScope.launch {
+                val activeEpub = epubFragment ?: return@launch
+                val selection = activeEpub.currentSelection()
+                activeEpub.clearSelection()
+                mode.finish()
+                val locator = selection?.locator ?: return@launch
+                val selectedText = locator.text.highlight?.trim().orEmpty()
+                if (selectedText.isEmpty()) return@launch
+                when (actionId) {
+                    MENU_ID_HIGHLIGHT -> createHighlightFromSelection(locator, selectedText, AnnotationStyle.HIGHLIGHT, focusNote = false)
+                    MENU_ID_UNDERLINE -> createHighlightFromSelection(locator, selectedText, AnnotationStyle.UNDERLINE, focusNote = false)
+                    MENU_ID_NOTE -> createHighlightFromSelection(locator, selectedText, AnnotationStyle.HIGHLIGHT, focusNote = true)
+                    MENU_ID_COPY -> copyTextToClipboard(selectedText)
+                    MENU_ID_SHARE -> shareQuote(selectedText, null)
+                }
+            }
+            return true
+        }
+
+        override fun onDestroyActionMode(mode: ActionMode) {
+            textSelectionActive = false
+        }
+    }
+
+    private fun createHighlightFromSelection(
+        locator: Locator,
+        selectedText: String,
+        style: AnnotationStyle,
+        focusNote: Boolean = false,
+    ) {
+        val currentBook = book ?: return
+        val now = System.currentTimeMillis()
+        val id = UUID.randomUUID().toString()
+        val chapterTitle = currentPositionLabel(currentBook, locator)
+        val highlight = ReaderHighlight(
+            id = id,
+            bookId = currentBook.id,
+            locatorJson = locator.toJSON().toString(),
+            selectedText = selectedText,
+            note = null,
+            color = lastHighlightColor.id,
+            style = style.id,
+            chapterTitle = chapterTitle,
+            createdAt = now,
+            updatedAt = now,
+        )
+        lifecycleScope.launch(Dispatchers.IO) {
+            dao.putHighlight(highlight)
+        }
+        openHighlightEditor(highlight, focusNote = focusNote)
+    }
+
+    private fun syncEpubDecorations() {
+        val activeEpub = epubFragment ?: return
+        val decorations = ReaderAnnotations.toReadiumDecorations(
+            items = highlightItems,
+            activeHighlightId = editingHighlight?.id,
+        )
+        lifecycleScope.launch {
+            runCatching {
+                activeEpub.applyDecorations(decorations, ReaderAnnotations.HIGHLIGHTS_DECORATION_GROUP)
+            }
+        }
+    }
+
+    private fun openNewPageNoteEditor() {
+        val currentBook = book ?: return
+        val locator = currentLocator ?: return
+        if (teleprompterStatus == TeleprompterStatus.Playing) {
+            pauseTeleprompter(haptic = false)
+        }
+        editingBookmark = null
+        editingHighlight = HighlightEditorState(
+            id = null,
+            locatorJson = locator.toJSON().toString(),
+            selectedText = "",
+            chapterTitle = currentPositionLabel(currentBook, locator),
+            initialNote = "",
+            initialColor = lastHighlightColor,
+            initialStyle = AnnotationStyle.NOTE,
+            isNew = true,
+            focusNoteOnOpen = true,
+        )
+        syncOverlayVisibility()
+    }
+
+    private fun openHighlightEditor(item: ReaderHighlight, focusNote: Boolean = false) {
+        if (teleprompterStatus == TeleprompterStatus.Playing) {
+            pauseTeleprompter(haptic = false)
+        }
+        editingBookmark = null
+        editingHighlight = HighlightEditorState(
+            id = item.id,
+            locatorJson = item.locatorJson,
+            selectedText = item.selectedText,
+            chapterTitle = item.chapterTitle,
+            initialNote = item.note.orEmpty(),
+            initialColor = AnnotationColor.fromId(item.color),
+            initialStyle = AnnotationStyle.fromId(item.style),
+            isNew = false,
+            focusNoteOnOpen = focusNote,
+        )
+        syncEpubDecorations()
+        syncOverlayVisibility()
+    }
+
+    private fun previewHighlightStyle(color: AnnotationColor, style: AnnotationStyle) {
+        lastHighlightColor = color
+        lifecycleScope.launch { preferences.setLastHighlightColor(color.id) }
+        val current = editingHighlight ?: return
+        val existingId = current.id ?: return
+        val existing = highlightItems.firstOrNull { it.id == existingId } ?: return
+        lifecycleScope.launch(Dispatchers.IO) {
+            dao.updateHighlight(
+                id = existingId,
+                note = existing.note,
+                color = color.id,
+                style = style.id,
+            )
+        }
+    }
+
+    private fun saveHighlightEdit(note: String?, color: AnnotationColor, style: AnnotationStyle) {
+        val currentBook = book ?: return
+        val draft = editingHighlight ?: return
+        lastHighlightColor = color
+        lifecycleScope.launch { preferences.setLastHighlightColor(color.id) }
+        val now = System.currentTimeMillis()
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (draft.id != null) {
+                dao.updateHighlight(
+                    id = draft.id,
+                    note = note,
+                    color = color.id,
+                    style = style.id,
+                    updatedAt = now,
+                )
+            } else {
+                dao.putHighlight(
+                    ReaderHighlight(
+                        id = UUID.randomUUID().toString(),
+                        bookId = currentBook.id,
+                        locatorJson = draft.locatorJson,
+                        selectedText = draft.selectedText,
+                        note = note,
+                        color = color.id,
+                        style = style.id,
+                        chapterTitle = draft.chapterTitle,
+                        createdAt = now,
+                        updatedAt = now,
+                    ),
+                )
+            }
+        }
+        editingHighlight = null
+        syncEpubDecorations()
+        showBookmarkFeedback(getString(R.string.annotation_saved_feedback), canAddNote = false)
+    }
+
+    private fun deleteEditingHighlight() {
+        val id = editingHighlight?.id ?: return
+        editingHighlight = null
+        removeHighlight(id)
+    }
+
+    private fun removeHighlight(id: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            dao.removeHighlight(id)
+        }
+        syncEpubDecorations()
+        showBookmarkFeedback(getString(R.string.annotation_deleted_feedback), canAddNote = false)
+    }
+
+    private fun closeHighlightEditor() {
+        editingHighlight = null
+        syncEpubDecorations()
+        syncOverlayVisibility()
+        syncTeleprompterDriver()
+    }
+
+    private fun openRecentBookmarkEditor() {
+        val targetJson = lastSavedBookmarkLocatorJson ?: currentLocator?.toJSON()?.toString() ?: return
+        val existing = bookmarkItems.firstOrNull { it.locatorJson == targetJson } ?: return
+        openBookmarkEditor(existing)
+    }
+
+    private fun openBookmarkEditor(item: ReaderBookmark) {
+        if (teleprompterStatus == TeleprompterStatus.Playing) {
+            pauseTeleprompter(haptic = false)
+        }
+        editingHighlight = null
+        editingBookmark = item
+        syncOverlayVisibility()
+    }
+
+    private fun saveBookmarkEdit(title: String, note: String?, color: AnnotationColor?) {
+        val target = editingBookmark ?: return
+        lifecycleScope.launch(Dispatchers.IO) {
+            dao.updateBookmark(
+                bookId = target.bookId,
+                locatorJson = target.locatorJson,
+                title = title,
+                note = note,
+                color = color?.id,
+            )
+        }
+        editingBookmark = null
+        showBookmarkFeedback(getString(R.string.reader_bookmark_saved), canAddNote = false)
+    }
+
+    private fun deleteEditingBookmark() {
+        val target = editingBookmark ?: return
+        editingBookmark = null
+        lifecycleScope.launch(Dispatchers.IO) {
+            dao.removeBookmark(target.bookId, target.locatorJson)
+        }
+        showBookmarkFeedback(getString(R.string.reader_bookmark_removed), canAddNote = false)
+    }
+
+    private fun closeBookmarkEditor() {
+        editingBookmark = null
+        syncOverlayVisibility()
+        syncTeleprompterDriver()
+    }
+
+    private fun copyTextToClipboard(text: String) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText(book?.title.orEmpty(), text))
+        showBookmarkFeedback(getString(R.string.annotation_copied_feedback), canAddNote = false)
+    }
+
+    private fun shareQuote(quote: String, note: String?) {
+        val currentBook = book ?: return
+        val formatted = ReaderAnnotations.formatQuoteShare(
+            quote = quote,
+            note = note,
+            bookTitle = currentBook.title,
+            bookAuthor = currentBook.author,
+        )
+        if (formatted.isBlank()) return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, currentBook.title)
+            putExtra(Intent.EXTRA_TEXT, formatted)
+        }
+        startActivity(Intent.createChooser(shareIntent, getString(R.string.annotation_share_quote_chooser)))
+    }
+
+    private fun exportAllAnnotations() {
+        val currentBook = book ?: return
+        val content = ReaderAnnotations.formatBookAnnotationsExport(
+            bookTitle = currentBook.title,
+            bookAuthor = currentBook.author,
+            bookmarks = bookmarkItems,
+            highlights = highlightItems,
+        )
+        if (content.isBlank()) return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, currentBook.title)
+            putExtra(Intent.EXTRA_TEXT, content)
+        }
+        startActivity(Intent.createChooser(shareIntent, getString(R.string.annotation_export_chooser)))
     }
 
     private fun closePanel() {
@@ -1171,6 +1555,9 @@ class BookReaderActivity : FragmentActivity() {
         val hidden = status == ReaderStatus.Ready &&
             !controlsVisible &&
             panel == ReaderPanel.None &&
+            editingHighlight == null &&
+            editingBookmark == null &&
+            bookmarkFeedback == null &&
             locatorHistorySize == 0 &&
             teleprompterStatus == TeleprompterStatus.Off
         if (!hidden) {
@@ -1195,6 +1582,9 @@ class BookReaderActivity : FragmentActivity() {
             val stillHidden = status == ReaderStatus.Ready &&
                 !controlsVisible &&
                 panel == ReaderPanel.None &&
+                editingHighlight == null &&
+                editingBookmark == null &&
+                bookmarkFeedback == null &&
                 locatorHistorySize == 0 &&
                 teleprompterStatus == TeleprompterStatus.Off
             if (stillHidden) {
@@ -1765,6 +2155,8 @@ class BookReaderActivity : FragmentActivity() {
         pinchPersistJob?.cancel()
         feedbackJob?.cancel()
         overlayView = null
+        decorationListener?.let { epubFragment?.removeDecorationListener(it) }
+        decorationListener = null
         epubFragment = null
         publication?.close()
         pdfView?.recycle()
@@ -1783,6 +2175,11 @@ class BookReaderActivity : FragmentActivity() {
     companion object {
         const val EXTRA_BOOK_ID = "book_id"
         private val PAGE_FRAGMENT_REGEX = Regex("(?:^|[?&#])page=(\\d+)")
+        private const val MENU_ID_HIGHLIGHT = 1001
+        private const val MENU_ID_UNDERLINE = 1002
+        private const val MENU_ID_NOTE = 1003
+        private const val MENU_ID_COPY = 1004
+        private const val MENU_ID_SHARE = 1005
     }
 }
 

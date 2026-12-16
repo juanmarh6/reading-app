@@ -51,10 +51,12 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -100,6 +102,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.readingapp.R
 import com.example.readingapp.ReaderBookmark
+import com.example.readingapp.ReaderHighlight
 import com.example.readingapp.ReaderPalette
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -111,7 +114,7 @@ internal enum class ReaderStatus { Loading, Ready, Error }
 
 internal enum class ReaderPanel { None, Navigation, Appearance }
 
-internal enum class ReaderNavTab { Contents, Bookmarks, Search }
+internal enum class ReaderNavTab { Contents, Bookmarks, Annotations, Search }
 
 /** Reader appearance values mirrored from DataStore so the sheet never drives the navigator directly. */
 internal data class ReaderAppearanceState(
@@ -270,10 +273,15 @@ internal fun ReaderOverlay(
     canReturnPrevious: Boolean,
     isCurrentBookmarked: Boolean,
     bookmarkFeedback: String?,
+    bookmarkFeedbackCanAddNote: Boolean,
     toc: List<Link>,
     currentHref: String?,
     bookmarks: List<ReaderBookmark>,
+    highlights: List<ReaderHighlight>,
+    currentPageNotesCount: Int,
     canBookmark: Boolean,
+    editingHighlight: HighlightEditorState?,
+    editingBookmark: ReaderBookmark?,
     searchAvailable: Boolean,
     searchQuery: String,
     searchResults: List<Locator>,
@@ -309,8 +317,25 @@ internal fun ReaderOverlay(
     onTeleprompterExit: () -> Unit,
     onNavTab: (ReaderNavTab) -> Unit,
     onBookmark: () -> Unit,
+    onAddNoteToRecentBookmark: () -> Unit,
     onOpenBookmark: (String) -> Unit,
+    onEditBookmark: (ReaderBookmark) -> Unit,
+    onSaveBookmarkEdit: (title: String, note: String?, color: AnnotationColor?) -> Unit,
+    onDeleteEditingBookmark: () -> Unit,
+    onCloseBookmarkEditor: () -> Unit,
     onRemoveBookmark: (String) -> Unit,
+    onAddPageNote: () -> Unit,
+    onOpenHighlight: (String) -> Unit,
+    onEditHighlight: (ReaderHighlight) -> Unit,
+    onPreviewHighlightStyle: (AnnotationColor, AnnotationStyle) -> Unit,
+    onSaveHighlightEdit: (note: String?, color: AnnotationColor, style: AnnotationStyle) -> Unit,
+    onCopyQuote: (String) -> Unit,
+    onShareHighlight: (ReaderHighlight) -> Unit,
+    onShareDraft: (quote: String, note: String?) -> Unit,
+    onRemoveHighlight: (String) -> Unit,
+    onDeleteEditingHighlight: () -> Unit,
+    onCloseHighlightEditor: () -> Unit,
+    onExportAnnotations: () -> Unit,
     onSelectLink: (Link) -> Unit,
     onOpenSearchResult: (Locator) -> Unit,
     onSearchQuery: (String) -> Unit,
@@ -395,6 +420,9 @@ internal fun ReaderOverlay(
             ReaderStatus.Ready -> Unit
         }
 
+        val editorOpen = editingHighlight != null || editingBookmark != null
+        val anySheetOpen = panel != ReaderPanel.None || editorOpen
+
         if (status == ReaderStatus.Ready) {
             val isPagedMode = if (isPdf) appearance.pdfHorizontal else (!appearance.continuousScroll || !supportsReflowPrefs)
             TeleprompterOverlayLayer(
@@ -403,7 +431,7 @@ internal fun ReaderOverlay(
                 chrome = chrome,
                 reduceMotion = reduceMotion,
                 controlsVisible = controlsVisible,
-                panelOpen = panel != ReaderPanel.None,
+                panelOpen = anySheetOpen,
                 settingsOpen = teleprompterSettingsOpen,
                 guideYFractionProvider = teleprompterGuideFractionProvider,
                 statusHint = teleprompterHint,
@@ -419,12 +447,13 @@ internal fun ReaderOverlay(
                 onOpenReaderMenu = onTeleprompterOpenReaderMenu,
                 onExit = onTeleprompterExit,
             )
-            AnimatedVisibility(visible = controlsVisible && panel == ReaderPanel.None, enter = topBarEnter, exit = topBarExit, modifier = Modifier.align(Alignment.TopCenter)) {
+            AnimatedVisibility(visible = controlsVisible && !anySheetOpen, enter = topBarEnter, exit = topBarExit, modifier = Modifier.align(Alignment.TopCenter)) {
                 ReaderTopBar(
                     title = title,
                     chrome = chrome,
                     canBookmark = canBookmark,
                     isBookmarked = isCurrentBookmarked,
+                    currentPageNotesCount = currentPageNotesCount,
                     canToggleReadingMode = isPdf || supportsReflowPrefs,
                     isPagedMode = isPagedMode,
                     onToggleReadingMode = {
@@ -432,37 +461,47 @@ internal fun ReaderOverlay(
                         else onContinuousScroll(!appearance.continuousScroll)
                     },
                     onBack = onBack,
+                    onAddNote = onAddPageNote,
+                    onOpenAnnotations = { onOpenNavigation(ReaderNavTab.Annotations) },
                     onBookmark = onBookmark,
                     onToggleControls = onToggleControls,
                 )
             }
             AnimatedVisibility(
-                visible = controlsVisible && panel == ReaderPanel.None,
+                visible = bookmarkFeedback != null && !controlsVisible && !anySheetOpen,
+                enter = bottomBarEnter,
+                exit = bottomBarExit,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 16.dp),
+            ) {
+                if (bookmarkFeedback != null) {
+                    FeedbackPill(
+                        chrome = chrome,
+                        message = bookmarkFeedback,
+                        canAddNote = bookmarkFeedbackCanAddNote,
+                        onAddNote = onAddNoteToRecentBookmark,
+                        onView = { onOpenNavigation(if (bookmarkFeedbackCanAddNote) ReaderNavTab.Bookmarks else ReaderNavTab.Annotations) },
+                    )
+                }
+            }
+            AnimatedVisibility(
+                visible = controlsVisible && !anySheetOpen,
                 enter = bottomBarEnter,
                 exit = bottomBarExit,
                 modifier = Modifier.align(Alignment.BottomCenter),
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     if (bookmarkFeedback != null) {
-                        Surface(
-                            color = chrome.surface,
-                            contentColor = chrome.onSurface,
-                            shape = RoundedCornerShape(24.dp),
-                            tonalElevation = 4.dp,
-                            shadowElevation = 4.dp,
+                        FeedbackPill(
+                            chrome = chrome,
+                            message = bookmarkFeedback,
+                            canAddNote = bookmarkFeedbackCanAddNote,
+                            onAddNote = onAddNoteToRecentBookmark,
+                            onView = { onOpenNavigation(if (bookmarkFeedbackCanAddNote) ReaderNavTab.Bookmarks else ReaderNavTab.Annotations) },
                             modifier = Modifier.padding(bottom = 8.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(bookmarkFeedback, style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium))
-                                TextButton(onClick = { onOpenNavigation(ReaderNavTab.Bookmarks) }) {
-                                    Text(stringResource(R.string.reader_bookmark_view), color = chrome.accent)
-                                }
-                            }
-                        }
+                        )
                     }
                     if (canReturnPrevious) {
                         Surface(
@@ -512,28 +551,37 @@ internal fun ReaderOverlay(
         }
 
         AnimatedVisibility(
-            visible = panel != ReaderPanel.None,
+            visible = anySheetOpen,
             enter = scrimEnter,
             exit = scrimExit,
         ) {
             SheetScrim(
                 chrome = chrome,
-                alphaMultiplier = (1f - sheetDragFraction).coerceIn(0f, 1f),
-                onClose = onDismissAllOverlays,
+                alphaMultiplier = if (editorOpen) 1f else (1f - sheetDragFraction).coerceIn(0f, 1f),
+                onClose = {
+                    when {
+                        editingHighlight != null -> onCloseHighlightEditor()
+                        editingBookmark != null -> onCloseBookmarkEditor()
+                        else -> onDismissAllOverlays()
+                    }
+                },
             )
         }
         AnimatedVisibility(
-            visible = panel == ReaderPanel.Navigation,
+            visible = panel == ReaderPanel.Navigation && !editorOpen,
             enter = sheetEnter,
             exit = sheetExit,
-            modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.66f),
+            modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.72f),
         ) {
             NavigationSheet(
                 chrome = chrome,
+                isPdf = isPdf,
                 navTab = navTab,
                 toc = toc,
                 currentHref = currentHref,
                 bookmarks = bookmarks,
+                highlights = highlights,
+                canAddPageNote = canBookmark,
                 searchAvailable = searchAvailable,
                 searchQuery = searchQuery,
                 searchResults = searchResults,
@@ -541,7 +589,14 @@ internal fun ReaderOverlay(
                 onNavTab = onNavTab,
                 onSelectLink = onSelectLink,
                 onOpenBookmark = onOpenBookmark,
+                onEditBookmark = onEditBookmark,
                 onRemoveBookmark = onRemoveBookmark,
+                onAddPageNote = onAddPageNote,
+                onOpenHighlight = onOpenHighlight,
+                onEditHighlight = onEditHighlight,
+                onShareHighlight = onShareHighlight,
+                onRemoveHighlight = onRemoveHighlight,
+                onExportAnnotations = onExportAnnotations,
                 onOpenSearchResult = onOpenSearchResult,
                 onSearchQuery = onSearchQuery,
                 onSearchSubmit = onSearchSubmit,
@@ -551,7 +606,7 @@ internal fun ReaderOverlay(
             )
         }
         AnimatedVisibility(
-            visible = panel == ReaderPanel.Appearance,
+            visible = panel == ReaderPanel.Appearance && !editorOpen,
             enter = sheetEnter,
             exit = sheetExit,
             modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.78f),
@@ -581,6 +636,76 @@ internal fun ReaderOverlay(
                 modifier = Modifier.fillMaxSize(),
             )
         }
+        AnimatedVisibility(
+            visible = editingHighlight != null,
+            enter = sheetEnter,
+            exit = sheetExit,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            if (editingHighlight != null) {
+                HighlightEditorSheet(
+                    chrome = chrome,
+                    state = editingHighlight,
+                    onLivePreview = onPreviewHighlightStyle,
+                    onSave = onSaveHighlightEdit,
+                    onCopyQuote = onCopyQuote,
+                    onShare = onShareDraft,
+                    onDelete = if (editingHighlight.id != null) onDeleteEditingHighlight else null,
+                    onClose = onCloseHighlightEditor,
+                )
+            }
+        }
+        AnimatedVisibility(
+            visible = editingBookmark != null && editingHighlight == null,
+            enter = sheetEnter,
+            exit = sheetExit,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            if (editingBookmark != null) {
+                BookmarkEditorSheet(
+                    chrome = chrome,
+                    bookmark = editingBookmark,
+                    onSave = onSaveBookmarkEdit,
+                    onDelete = onDeleteEditingBookmark,
+                    onClose = onCloseBookmarkEditor,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeedbackPill(
+    chrome: ReaderChrome,
+    message: String,
+    canAddNote: Boolean,
+    onAddNote: () -> Unit,
+    onView: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = chrome.surface,
+        contentColor = chrome.onSurface,
+        shape = RoundedCornerShape(24.dp),
+        tonalElevation = 4.dp,
+        shadowElevation = 4.dp,
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(message, style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium))
+            if (canAddNote) {
+                TextButton(onClick = onAddNote) {
+                    Text(stringResource(R.string.bookmark_editor_add_note_action), color = chrome.accent)
+                }
+            }
+            TextButton(onClick = onView) {
+                Text(stringResource(R.string.reader_bookmark_view), color = chrome.accent)
+            }
+        }
     }
 }
 
@@ -590,10 +715,13 @@ private fun ReaderTopBar(
     chrome: ReaderChrome,
     canBookmark: Boolean,
     isBookmarked: Boolean,
+    currentPageNotesCount: Int,
     canToggleReadingMode: Boolean,
     isPagedMode: Boolean,
     onToggleReadingMode: () -> Unit,
     onBack: () -> Unit,
+    onAddNote: () -> Unit,
+    onOpenAnnotations: () -> Unit,
     onBookmark: () -> Unit,
     onToggleControls: () -> Unit,
 ) {
@@ -612,6 +740,26 @@ private fun ReaderTopBar(
                 overflow = TextOverflow.Ellipsis,
                 style = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
             )
+            if (currentPageNotesCount > 0) {
+                Surface(
+                    onClick = onOpenAnnotations,
+                    color = chrome.accent.copy(alpha = if (chrome.isLight) 0.16f else 0.24f),
+                    contentColor = chrome.accent,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.padding(end = 4.dp),
+                ) {
+                    Text(
+                        text = if (currentPageNotesCount == 1) {
+                            stringResource(R.string.reader_page_notes_count_one)
+                        } else {
+                            stringResource(R.string.reader_page_notes_count_many, currentPageNotesCount)
+                        },
+                        style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
+            }
             if (canToggleReadingMode) {
                 Surface(
                     onClick = onToggleReadingMode,
@@ -631,7 +779,15 @@ private fun ReaderTopBar(
                 }
             }
             if (canBookmark) {
-                IconButton(onClick = onBookmark, modifier = Modifier.size(44.dp)) {
+                IconButton(onClick = onAddNote, modifier = Modifier.size(42.dp)) {
+                    Icon(
+                        Icons.Filled.Edit,
+                        contentDescription = stringResource(R.string.annotation_add_page_note),
+                        tint = chrome.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(onClick = onBookmark, modifier = Modifier.size(42.dp)) {
                     Icon(
                         Icons.Filled.Star,
                         contentDescription = stringResource(R.string.reader_bookmark),
@@ -639,7 +795,7 @@ private fun ReaderTopBar(
                     )
                 }
             }
-            IconButton(onClick = onToggleControls, modifier = Modifier.size(44.dp)) {
+            IconButton(onClick = onToggleControls, modifier = Modifier.size(42.dp)) {
                 Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close_reader_controls), tint = chrome.onSurfaceVariant)
             }
         }
@@ -952,10 +1108,13 @@ private fun SheetContainer(
 @Composable
 private fun NavigationSheet(
     chrome: ReaderChrome,
+    isPdf: Boolean,
     navTab: ReaderNavTab,
     toc: List<Link>,
     currentHref: String?,
     bookmarks: List<ReaderBookmark>,
+    highlights: List<ReaderHighlight>,
+    canAddPageNote: Boolean,
     searchAvailable: Boolean,
     searchQuery: String,
     searchResults: List<Locator>,
@@ -963,7 +1122,14 @@ private fun NavigationSheet(
     onNavTab: (ReaderNavTab) -> Unit,
     onSelectLink: (Link) -> Unit,
     onOpenBookmark: (String) -> Unit,
+    onEditBookmark: (ReaderBookmark) -> Unit,
     onRemoveBookmark: (String) -> Unit,
+    onAddPageNote: () -> Unit,
+    onOpenHighlight: (String) -> Unit,
+    onEditHighlight: (ReaderHighlight) -> Unit,
+    onShareHighlight: (ReaderHighlight) -> Unit,
+    onRemoveHighlight: (String) -> Unit,
+    onExportAnnotations: () -> Unit,
     onOpenSearchResult: (Locator) -> Unit,
     onSearchQuery: (String) -> Unit,
     onSearchSubmit: () -> Unit,
@@ -996,7 +1162,28 @@ private fun NavigationSheet(
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when (navTab) {
                 ReaderNavTab.Contents -> ContentsPane(chrome, toc, currentHref, onSelectLink)
-                ReaderNavTab.Bookmarks -> BookmarksPane(chrome, bookmarks, onOpenBookmark, onRemoveBookmark)
+                ReaderNavTab.Bookmarks -> BookmarksPane(
+                    chrome = chrome,
+                    bookmarks = bookmarks,
+                    canExportAll = bookmarks.isNotEmpty() || highlights.isNotEmpty(),
+                    onExportAll = onExportAnnotations,
+                    onOpenBookmark = onOpenBookmark,
+                    onEditBookmark = onEditBookmark,
+                    onRemoveBookmark = onRemoveBookmark,
+                )
+                ReaderNavTab.Annotations -> AnnotationsPane(
+                    chrome = chrome,
+                    isPdf = isPdf,
+                    highlights = highlights,
+                    canAddPageNote = canAddPageNote,
+                    canExportAll = bookmarks.isNotEmpty() || highlights.isNotEmpty(),
+                    onAddPageNote = onAddPageNote,
+                    onExportAll = onExportAnnotations,
+                    onOpenHighlight = onOpenHighlight,
+                    onEditHighlight = onEditHighlight,
+                    onShareHighlight = onShareHighlight,
+                    onRemoveHighlight = onRemoveHighlight,
+                )
                 ReaderNavTab.Search -> SearchPane(
                     chrome = chrome,
                     searchAvailable = searchAvailable,
@@ -1014,9 +1201,10 @@ private fun NavigationSheet(
 
 @Composable
 private fun ReaderTabs(chrome: ReaderChrome, selected: ReaderNavTab, onSelect: (ReaderNavTab) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-        ReaderTab(Modifier.weight(1f), chrome, stringResource(R.string.reader_action_contents), selected == ReaderNavTab.Contents) { onSelect(ReaderNavTab.Contents) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp)) {
+        ReaderTab(Modifier.weight(1f), chrome, stringResource(R.string.reader_action_index), selected == ReaderNavTab.Contents) { onSelect(ReaderNavTab.Contents) }
         ReaderTab(Modifier.weight(1f), chrome, stringResource(R.string.reader_tab_bookmarks), selected == ReaderNavTab.Bookmarks) { onSelect(ReaderNavTab.Bookmarks) }
+        ReaderTab(Modifier.weight(1f), chrome, stringResource(R.string.reader_tab_annotations), selected == ReaderNavTab.Annotations) { onSelect(ReaderNavTab.Annotations) }
         ReaderTab(Modifier.weight(1f), chrome, stringResource(R.string.reader_action_search), selected == ReaderNavTab.Search) { onSelect(ReaderNavTab.Search) }
     }
 }
@@ -1028,7 +1216,7 @@ private fun ReaderTab(modifier: Modifier, chrome: ReaderChrome, label: String, s
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
             .clickable(role = Role.Tab, onClick = onClick)
-            .padding(vertical = 12.dp),
+            .padding(vertical = 12.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
@@ -1036,13 +1224,13 @@ private fun ReaderTab(modifier: Modifier, chrome: ReaderChrome, label: String, s
             color = if (selected) chrome.accent else chrome.onSurfaceVariant,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            style = TextStyle(fontSize = 15.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
+            style = TextStyle(fontSize = 14.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
         )
         Spacer(Modifier.height(6.dp))
         Box(
             Modifier
                 .height(3.dp)
-                .width(28.dp)
+                .width(24.dp)
                 .clip(CircleShape)
                 .background(if (selected) chrome.accent else Color.Transparent),
         )
@@ -1090,7 +1278,10 @@ private fun ContentsPane(
 private fun BookmarksPane(
     chrome: ReaderChrome,
     bookmarks: List<ReaderBookmark>,
+    canExportAll: Boolean,
+    onExportAll: () -> Unit,
     onOpenBookmark: (String) -> Unit,
+    onEditBookmark: (ReaderBookmark) -> Unit,
     onRemoveBookmark: (String) -> Unit,
 ) {
     if (bookmarks.isEmpty()) {
@@ -1098,38 +1289,108 @@ private fun BookmarksPane(
         return
     }
     val fallback = stringResource(R.string.reader_untitled_chapter)
-    LazyColumn(Modifier.fillMaxSize()) {
-        items(bookmarks.size) { index ->
-            val item = bookmarks[index]
-            val percent = remember(item.locatorJson) { bookmarkProgressPercent(item.locatorJson) }
+    Column(Modifier.fillMaxSize()) {
+        if (canExportAll) {
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.End,
             ) {
-                Column(
-                    Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(role = Role.Button) { onOpenBookmark(item.locatorJson) }
-                        .padding(vertical = 8.dp),
+                Surface(
+                    onClick = onExportAll,
+                    color = chrome.surfaceVariant,
+                    contentColor = chrome.onSurface,
+                    shape = RoundedCornerShape(14.dp),
                 ) {
-                    Text(
-                        text = readableBookmarkTitle(item.title, fallback),
-                        color = chrome.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        style = TextStyle(fontSize = 15.sp),
-                    )
-                    if (percent != null) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(15.dp))
                         Text(
-                            text = stringResource(R.string.reader_bookmark_position, percent),
-                            color = chrome.onSurfaceVariant,
-                            style = TextStyle(fontSize = 12.sp),
+                            text = stringResource(R.string.annotation_export_all),
+                            style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                            maxLines = 1,
                         )
                     }
                 }
-                IconButton(onClick = { onRemoveBookmark(item.locatorJson) }, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Filled.Delete, contentDescription = stringResource(R.string.remove_bookmark), tint = chrome.onSurfaceVariant)
+            }
+        }
+        LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
+            items(bookmarks.size) { index ->
+                val item = bookmarks[index]
+                val percent = remember(item.locatorJson) { bookmarkProgressPercent(item.locatorJson) }
+                val tagColor = AnnotationColor.fromIdOrNull(item.color)
+                val cleanNote = item.note?.trim().orEmpty()
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (tagColor != null) {
+                        Box(
+                            Modifier
+                                .width(4.dp)
+                                .height(36.dp)
+                                .clip(CircleShape)
+                                .background(tagColor.swatchColor),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                    }
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(role = Role.Button) { onOpenBookmark(item.locatorJson) }
+                            .padding(vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = readableBookmarkTitle(item.title, fallback),
+                            color = chrome.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                        )
+                        if (percent != null) {
+                            Text(
+                                text = stringResource(R.string.reader_bookmark_position, percent),
+                                color = chrome.onSurfaceVariant,
+                                style = TextStyle(fontSize = 12.sp),
+                            )
+                        }
+                        if (cleanNote.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Surface(
+                                color = chrome.surfaceVariant.copy(alpha = 0.65f),
+                                contentColor = chrome.onSurface,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = cleanNote,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = TextStyle(fontSize = 13.sp, lineHeight = 18.sp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                    IconButton(onClick = { onEditBookmark(item) }, modifier = Modifier.size(44.dp)) {
+                        Icon(
+                            Icons.Filled.Edit,
+                            contentDescription = stringResource(R.string.bookmark_edit_action),
+                            tint = chrome.onSurfaceVariant,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                    IconButton(onClick = { onRemoveBookmark(item.locatorJson) }, modifier = Modifier.size(44.dp)) {
+                        Icon(Icons.Filled.Delete, contentDescription = stringResource(R.string.remove_bookmark), tint = chrome.onSurfaceVariant)
+                    }
                 }
             }
         }

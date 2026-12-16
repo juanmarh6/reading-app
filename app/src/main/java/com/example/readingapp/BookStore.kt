@@ -19,7 +19,28 @@ import kotlinx.coroutines.flow.map
 data class Book(@PrimaryKey val id: String, val title: String, val author: String, val filePath: String, val format: String, val coverPath: String? = null, val progress: Float = 0f, val currentPage: Int = 0, val saved: Boolean = false, val importedAt: Long = System.currentTimeMillis(), val lastOpenedAt: Long? = null, val isbn: String? = null, val publisher: String? = null, val description: String? = null, val year: String? = null, val readerOffset: Float? = null, val readiumLocatorJson: String? = null)
 
 @Entity(tableName = "reader_bookmarks", primaryKeys = ["bookId", "locatorJson"], foreignKeys = [ForeignKey(entity = Book::class, parentColumns = ["id"], childColumns = ["bookId"], onDelete = ForeignKey.CASCADE)], indices = [Index("bookId")])
-data class ReaderBookmark(val bookId: String, val locatorJson: String, val title: String, val createdAt: Long = System.currentTimeMillis())
+data class ReaderBookmark(
+    val bookId: String,
+    val locatorJson: String,
+    val title: String,
+    val createdAt: Long = System.currentTimeMillis(),
+    val note: String? = null,
+    val color: String? = null,
+)
+
+@Entity(tableName = "reader_highlights", foreignKeys = [ForeignKey(entity = Book::class, parentColumns = ["id"], childColumns = ["bookId"], onDelete = ForeignKey.CASCADE)], indices = [Index("bookId")])
+data class ReaderHighlight(
+    @PrimaryKey val id: String,
+    val bookId: String,
+    val locatorJson: String,
+    val selectedText: String,
+    val note: String? = null,
+    val color: String = "yellow",
+    val style: String = "highlight",
+    val chapterTitle: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = createdAt,
+)
 
 @Dao interface BookDao {
     @Query("SELECT * FROM books ORDER BY title") fun observeAll(): Flow<List<Book>>
@@ -32,13 +53,18 @@ data class ReaderBookmark(val bookId: String, val locatorJson: String, val title
     @Query("UPDATE books SET readiumLocatorJson = :locatorJson, progress = :progress, currentPage = :page, readerOffset = :offset WHERE id = :id") suspend fun updateReadiumPosition(id: String, locatorJson: String, progress: Float, page: Int, offset: Float?)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putBookmark(bookmark: ReaderBookmark)
     @Query("SELECT * FROM reader_bookmarks WHERE bookId = :bookId ORDER BY createdAt DESC") fun observeBookmarks(bookId: String): Flow<List<ReaderBookmark>>
+    @Query("UPDATE reader_bookmarks SET title = :title, note = :note, color = :color WHERE bookId = :bookId AND locatorJson = :locatorJson") suspend fun updateBookmark(bookId: String, locatorJson: String, title: String, note: String?, color: String?)
     @Query("DELETE FROM reader_bookmarks WHERE bookId = :bookId AND locatorJson = :locatorJson") suspend fun removeBookmark(bookId: String, locatorJson: String)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putHighlight(highlight: ReaderHighlight)
+    @Query("SELECT * FROM reader_highlights WHERE bookId = :bookId ORDER BY createdAt DESC") fun observeHighlights(bookId: String): Flow<List<ReaderHighlight>>
+    @Query("UPDATE reader_highlights SET note = :note, color = :color, style = :style, updatedAt = :updatedAt WHERE id = :id") suspend fun updateHighlight(id: String, note: String?, color: String, style: String, updatedAt: Long = System.currentTimeMillis())
+    @Query("DELETE FROM reader_highlights WHERE id = :id") suspend fun removeHighlight(id: String)
     @Query("UPDATE books SET saved = :saved WHERE id = :id") suspend fun setSaved(id: String, saved: Boolean)
     @Query("UPDATE books SET lastOpenedAt = :time WHERE id = :id") suspend fun markOpened(id: String, time: Long)
     @Query("UPDATE books SET title = CASE WHEN title = '' OR title = 'Untitled book' THEN :title ELSE title END, author = CASE WHEN author = '' OR author = 'Unknown author' THEN :author ELSE author END, isbn = COALESCE(NULLIF(isbn, ''), :isbn), publisher = COALESCE(NULLIF(publisher, ''), :publisher), description = COALESCE(NULLIF(description, ''), :description), year = COALESCE(NULLIF(year, ''), :year), coverPath = COALESCE(NULLIF(coverPath, ''), :coverPath) WHERE id = :id") suspend fun enrich(id: String, title: String, author: String, isbn: String?, publisher: String?, description: String?, year: String?, coverPath: String?)
 }
 
-@Database(entities = [Book::class, ReaderBookmark::class], version = 6, exportSchema = false)
+@Database(entities = [Book::class, ReaderBookmark::class, ReaderHighlight::class], version = 7, exportSchema = false)
 abstract class ReadingDatabase : RoomDatabase() {
     abstract fun books(): BookDao
     companion object {
@@ -77,9 +103,31 @@ abstract class ReadingDatabase : RoomDatabase() {
                 database.execSQL("CREATE INDEX IF NOT EXISTS index_reader_bookmarks_bookId ON reader_bookmarks(bookId)")
             }
         }
+        internal val migration6To7 = object : Migration(6, 7) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE reader_bookmarks ADD COLUMN note TEXT")
+                database.execSQL("ALTER TABLE reader_bookmarks ADD COLUMN color TEXT")
+                database.execSQL(
+                    """CREATE TABLE IF NOT EXISTS reader_highlights (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        bookId TEXT NOT NULL,
+                        locatorJson TEXT NOT NULL,
+                        selectedText TEXT NOT NULL,
+                        note TEXT,
+                        color TEXT NOT NULL,
+                        style TEXT NOT NULL,
+                        chapterTitle TEXT NOT NULL,
+                        createdAt INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL,
+                        FOREIGN KEY(bookId) REFERENCES books(id) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )""".trimIndent()
+                )
+                database.execSQL("CREATE INDEX IF NOT EXISTS index_reader_highlights_bookId ON reader_highlights(bookId)")
+            }
+        }
         fun get(context: Context) = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context, ReadingDatabase::class.java, "reading.db")
-                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6).build().also { instance = it }
+                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6, migration6To7).build().also { instance = it }
         }
     }
 }
@@ -140,6 +188,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     private val teleprompterGuideKey = booleanPreferencesKey("teleprompter_guide")
     private val pageTurnAnimationKey = stringPreferencesKey("page_turn_animation")
     private val volumeKeyPageTurnKey = booleanPreferencesKey("volume_key_page_turn")
+    private val lastHighlightColorKey = stringPreferencesKey("last_highlight_color")
     private val catalogProvidersKey = stringPreferencesKey("catalog_providers")
     private val libgenDisclaimerVersionKey = intPreferencesKey("libgen_disclaimer_version")
     private val libgenDisclaimerAcceptedAtKey = longPreferencesKey("libgen_disclaimer_accepted_at")
@@ -191,6 +240,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
             teleprompterGuideEnabled = prefs[teleprompterGuideKey] ?: true,
             pageTurnAnimation = prefs[pageTurnAnimationKey] ?: "curl",
             volumeKeyPageTurn = prefs[volumeKeyPageTurnKey] ?: false,
+            lastHighlightColor = prefs[lastHighlightColorKey] ?: "yellow",
         )
     }.distinctUntilChanged()
 
@@ -218,6 +268,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     suspend fun setTeleprompterGuideEnabled(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[teleprompterGuideKey] = value } } }
     suspend fun setPageTurnAnimation(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[pageTurnAnimationKey] = value } } }
     suspend fun setVolumeKeyPageTurn(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[volumeKeyPageTurnKey] = value } } }
+    suspend fun setLastHighlightColor(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[lastHighlightColorKey] = value } } }
     suspend fun resetReadingTypography() {
         dataStore.updateData { stored ->
             stored.toMutablePreferences().apply {
@@ -289,6 +340,7 @@ data class ReaderSettingsSnapshot(
     val teleprompterGuideEnabled: Boolean = true,
     val pageTurnAnimation: String = "curl",
     val volumeKeyPageTurn: Boolean = false,
+    val lastHighlightColor: String = "yellow",
 )
 
 data class ReaderTheme(val background: Long, val foreground: Long)
