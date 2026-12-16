@@ -48,8 +48,11 @@ import androidx.compose.ui.unit.sp
 import com.example.readingapp.Book
 import com.example.readingapp.R
 import com.example.readingapp.data.catalog.*
+import com.example.readingapp.data.recommendations.ExternalRecommendation
+import com.example.readingapp.data.recommendations.ExternalRecommendationsStatus
 import com.example.readingapp.ui.components.CoverBitmapCache
 import com.example.readingapp.ui.components.CoverBucket
+import com.example.readingapp.ui.components.ExternalRecommendationsSection
 import kotlinx.coroutines.launch
 
 private const val DEFAULT_DISCOVER_LANGUAGE = "es"
@@ -78,6 +81,11 @@ fun DiscoverScreen(
     libraryBooks: List<Book> = emptyList(),
     sharedSearchHolder: CatalogSearchStateHolder? = null,
     downloadManager: CatalogDownloadManager? = null,
+    externalRecommendations: List<ExternalRecommendation> = emptyList(),
+    externalRecommendationsStatus: ExternalRecommendationsStatus = ExternalRecommendationsStatus.NO_SIGNALS,
+    loadExternalCover: suspend (Int) -> Bitmap? = { null },
+    onDismissExternalRecommendation: (ExternalRecommendation) -> Unit = {},
+    onRefreshExternalRecommendations: () -> Unit = {},
 ) {
     val source = remember(repository) {
         repository.sources().firstOrNull { it.id == CatalogSourceId.LIBGEN }
@@ -101,6 +109,11 @@ fun DiscoverScreen(
     val downloadTasks by activeDownloadManager.tasks.collectAsState()
     val state by holder.state.collectAsState()
     var query by rememberSaveable { mutableStateOf(state.submittedQuery) }
+    LaunchedEffect(state.submittedQuery) {
+        if (state.submittedQuery.isNotBlank() && query != state.submittedQuery) {
+            query = state.submittedQuery
+        }
+    }
     var selectedWork by remember { mutableStateOf<CatalogWork?>(null) }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -457,6 +470,17 @@ fun DiscoverScreen(
                     }
                     isBrowsingShowcase -> GenreShowcaseGrid(
                         selectedLanguage = state.selectedLanguage,
+                        externalRecommendations = externalRecommendations,
+                        externalRecommendationsStatus = externalRecommendationsStatus,
+                        loadExternalCover = loadExternalCover,
+                        onSelectRecommendation = { rec ->
+                            dismissKeyboard()
+                            val searchQuery = recommendationCatalogQuery(rec)
+                            query = searchQuery
+                            holder.submitInField(CatalogSearchField.ALL, searchQuery)
+                        },
+                        onDismissRecommendation = onDismissExternalRecommendation,
+                        onRefreshRecommendations = onRefreshExternalRecommendations,
                         modifier = Modifier.weight(1f),
                         onSelectGenre = { label ->
                             dismissKeyboard()
@@ -556,13 +580,31 @@ private fun DiscoverFilterPill(
     }
 }
 
+/** Builds a concise catalog search query from an external recommendation. */
+internal fun recommendationCatalogQuery(rec: ExternalRecommendation): String {
+    val cleanTitle = rec.title.substringBefore(':').substringBefore('(').trim().ifBlank { rec.title.trim() }
+    val cleanAuthor = rec.author.trim()
+    return if (cleanAuthor.isBlank()) cleanTitle else "$cleanTitle $cleanAuthor"
+}
+
 /** 2-column editorial genre showcase displayed when the user opens Discover before searching. */
 @Composable
 private fun GenreShowcaseGrid(
     selectedLanguage: String?,
+    externalRecommendations: List<ExternalRecommendation>,
+    externalRecommendationsStatus: ExternalRecommendationsStatus,
+    loadExternalCover: suspend (Int) -> Bitmap?,
+    onSelectRecommendation: (ExternalRecommendation) -> Unit,
+    onDismissRecommendation: (ExternalRecommendation) -> Unit,
+    onRefreshRecommendations: () -> Unit,
     modifier: Modifier = Modifier,
     onSelectGenre: (String) -> Unit,
 ) {
+    val showExternalRecs = externalRecommendationsStatus != ExternalRecommendationsStatus.NO_SIGNALS &&
+        (externalRecommendations.isNotEmpty() ||
+            externalRecommendationsStatus == ExternalRecommendationsStatus.LOADING ||
+            externalRecommendationsStatus == ExternalRecommendationsStatus.ERROR)
+
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         modifier = modifier.fillMaxWidth(),
@@ -570,6 +612,21 @@ private fun GenreShowcaseGrid(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        if (showExternalRecs) {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "personalized-recommendations") {
+                ExternalRecommendationsSection(
+                    title = stringResource(R.string.rec_external_discover_title),
+                    recommendations = externalRecommendations,
+                    status = externalRecommendationsStatus,
+                    loadCover = loadExternalCover,
+                    onSelect = onSelectRecommendation,
+                    onDismiss = onDismissRecommendation,
+                    onRefresh = onRefreshRecommendations,
+                    horizontalPadding = 0.dp,
+                    modifier = Modifier.padding(bottom = 12.dp),
+                )
+            }
+        }
         item(span = { GridItemSpan(maxLineSpan) }, key = "genre-header") {
             Column(Modifier.padding(bottom = 4.dp)) {
                 Text(

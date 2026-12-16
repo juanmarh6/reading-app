@@ -24,9 +24,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.readingapp.*
 import com.example.readingapp.R
+import com.example.readingapp.data.recommendations.SubjectNormalizer
+import com.example.readingapp.ui.components.BookRatingSelector
 import com.example.readingapp.ui.components.CoverBucket
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BookDetailScreen(
     book: Book,
@@ -37,6 +40,7 @@ fun BookDetailScreen(
     onFinished: (Boolean) -> Unit,
     onDelete: () -> Unit,
     onRetryMetadata: () -> Unit,
+    onRatingChange: (Int) -> Unit = {},
 ) {
     var confirmDelete by remember { mutableStateOf(false) }
     val titleLabel = displayTitle(book)
@@ -261,10 +265,19 @@ fun BookDetailScreen(
                     }
                 }
 
+                Spacer(Modifier.height(14.dp))
+                BookRatingSelector(
+                    rating = book.userRating,
+                    showFinishedPrompt = status == ReadingStatus.FINISHED,
+                    onRatingChange = onRatingChange,
+                )
+
+                val decodedSubjects = remember(book.subjects) { SubjectNormalizer.decodeSubjects(book.subjects) }
                 val hasEditorialDetails = !book.description.isNullOrBlank() ||
                     !book.publisher.isNullOrBlank() ||
                     !book.year.isNullOrBlank() ||
-                    !book.isbn.isNullOrBlank()
+                    !book.isbn.isNullOrBlank() ||
+                    decodedSubjects.isNotEmpty()
                 if (hasEditorialDetails) {
                     Spacer(Modifier.height(18.dp))
                     Surface(
@@ -287,6 +300,27 @@ fun BookDetailScreen(
                                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = .9f),
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
+                            }
+                            if (decodedSubjects.isNotEmpty()) {
+                                Spacer(Modifier.height(10.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    decodedSubjects.take(6).forEach { subject ->
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        ) {
+                                            Text(
+                                                text = subject,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                             val facts = buildList {
                                 book.publisher?.takeIf(String::isNotBlank)?.let { add(stringResource(R.string.publisher_value, it)) }
@@ -321,7 +355,8 @@ private fun MetadataStatus(state: MetadataUiState, book: Book, onRetry: () -> Un
     val hasMissingFields = book.coverPath.isNullOrBlank() ||
         book.description.isNullOrBlank() ||
         book.publisher.isNullOrBlank() ||
-        book.year.isNullOrBlank()
+        book.year.isNullOrBlank() ||
+        book.subjects.isNullOrBlank()
 
     when (state) {
         MetadataUiState.PENDING -> Row(

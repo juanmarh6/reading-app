@@ -2,6 +2,7 @@ package com.example.readingapp.data
 
 import com.example.readingapp.Book
 import com.example.readingapp.EpubMetadata
+import com.example.readingapp.data.recommendations.SubjectNormalizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -114,6 +115,8 @@ object LocalBookImporter {
             format = format,
             coverPath = metadata?.coverPath ?: pdfCoverPath,
             isbn = metadata?.isbn,
+            subjects = metadata?.subjects?.let(SubjectNormalizer::encodeSubjects),
+            language = metadata?.language,
         )
     }
 

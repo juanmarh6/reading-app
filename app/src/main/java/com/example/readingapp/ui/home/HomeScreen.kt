@@ -1,5 +1,6 @@
 package com.example.readingapp.ui.home
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -25,7 +26,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.readingapp.*
 import com.example.readingapp.R
+import com.example.readingapp.data.recommendations.ExternalRecommendation
+import com.example.readingapp.data.recommendations.ExternalRecommendationsStatus
+import com.example.readingapp.data.recommendations.LocalRecommendation
 import com.example.readingapp.ui.components.CoverBucket
+import com.example.readingapp.ui.components.ExternalRecommendationsSection
+import com.example.readingapp.ui.components.LocalRecommendationsRow
 import kotlin.math.roundToInt
 
 @Composable
@@ -38,6 +44,13 @@ fun HomeScreen(
     onOpenLibrary: () -> Unit,
     reduceMotion: Boolean,
     modifier: Modifier = Modifier,
+    localRecommendations: List<LocalRecommendation> = emptyList(),
+    externalRecommendations: List<ExternalRecommendation> = emptyList(),
+    externalRecommendationsStatus: ExternalRecommendationsStatus = ExternalRecommendationsStatus.NO_SIGNALS,
+    loadExternalCover: suspend (Int) -> Bitmap? = { null },
+    onSelectExternalRecommendation: (ExternalRecommendation) -> Unit = {},
+    onDismissExternalRecommendation: (ExternalRecommendation) -> Unit = {},
+    onRefreshExternalRecommendations: () -> Unit = {},
 ) {
     val sections = remember(books) {
         val continuing = books
@@ -170,6 +183,30 @@ fun HomeScreen(
                         )
                     }
                 }
+                if (localRecommendations.isNotEmpty()) {
+                    item(key = "row-local-recommendations") {
+                        LocalRecommendationsRow(
+                            recommendations = localRecommendations,
+                            onSelect = onSelect,
+                            onSeeAll = onOpenLibrary,
+                        )
+                    }
+                }
+                if (externalRecommendationsStatus != ExternalRecommendationsStatus.NO_SIGNALS &&
+                    (externalRecommendations.isNotEmpty() || externalRecommendationsStatus == ExternalRecommendationsStatus.LOADING || externalRecommendationsStatus == ExternalRecommendationsStatus.ERROR)
+                ) {
+                    item(key = "row-external-recommendations") {
+                        ExternalRecommendationsSection(
+                            title = stringResource(R.string.rec_external_title),
+                            recommendations = externalRecommendations,
+                            status = externalRecommendationsStatus,
+                            loadCover = loadExternalCover,
+                            onSelect = onSelectExternalRecommendation,
+                            onDismiss = onDismissExternalRecommendation,
+                            onRefresh = onRefreshExternalRecommendations,
+                        )
+                    }
+                }
                 if (sections.saved.isNotEmpty()) {
                     item(key = "row-saved") {
                         BookRow(
@@ -203,7 +240,7 @@ fun HomeScreen(
                         )
                     }
                 }
-                if (sections.unreadDiscovery.isNotEmpty() && books.size > 4) {
+                if (localRecommendations.isEmpty() && sections.unreadDiscovery.isNotEmpty() && books.size > 4) {
                     item(key = "row-discover-local") {
                         BookRow(
                             title = stringResource(R.string.discover_local),

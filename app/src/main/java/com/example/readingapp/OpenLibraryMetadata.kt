@@ -2,6 +2,7 @@ package com.example.readingapp
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import com.example.readingapp.data.recommendations.SubjectNormalizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -39,30 +40,42 @@ class OpenLibraryMetadata internal constructor(
             val doc = selection.edition ?: selection.candidate ?: return@withContext null
             val searchDoc = selection.candidate
 
-            // Fetch the work record (for description) and author record in parallel when missing.
+            // Fetch the work record (for description/subjects) and author record in parallel when missing.
             val workKey = doc.optJSONArray("works")?.optJSONObject(0)?.optString("key")?.takeIf { it.startsWith("/works/") }
                 ?: doc.optString("key").takeIf { it.startsWith("/works/") }
                 ?: searchDoc?.optString("key")?.takeIf { it.startsWith("/works/") }
             var description = extractDescription(doc)
+            val initialSubjects = extractSubjects(doc).ifEmpty { searchDoc?.let(::extractSubjects).orEmpty() }
             val authorRef = doc.optJSONArray("authors")?.optJSONObject(0)
-            val authorKey = authorRef?.optString("key")?.takeIf { it.startsWith("/authors/") }
+            val rawAuthorKey = authorRef?.optString("key")?.takeIf { it.startsWith("/authors/") }
                 ?: authorRef?.optJSONObject("author")?.optString("key")?.takeIf { it.startsWith("/authors/") }
+                ?: searchDoc?.optJSONArray("author_key")?.optString(0)?.takeIf(String::isNotBlank)
+                    ?.let { if (it.startsWith("/authors/")) it else "/authors/$it" }
             val existingAuthor = authorRef?.optString("name")?.takeIf(String::isNotBlank)
                 ?: searchDoc?.optJSONArray("author_name")?.optString(0)?.takeIf(String::isNotBlank)
 
             val (workJson, fetchedAuthor) = coroutineScope {
-                val workDeferred = if (description == null && workKey != null) {
+                val workDeferred = if ((description == null || initialSubjects.isEmpty()) && workKey != null) {
                     async { fetchJson("${baseUrl.trimEnd('/')}$workKey.json") }
                 } else null
-                val authorDeferred = if (existingAuthor == null && authorKey != null) {
-                    async { fetchJson("${baseUrl.trimEnd('/')}$authorKey.json")?.optString("name")?.takeIf(String::isNotBlank) }
+                val authorDeferred = if (existingAuthor == null && rawAuthorKey != null) {
+                    async { fetchJson("${baseUrl.trimEnd('/')}$rawAuthorKey.json")?.optString("name")?.takeIf(String::isNotBlank) }
                 } else null
                 workDeferred?.await() to authorDeferred?.await()
             }
             if (description == null) {
                 description = workJson?.let(::extractDescription)
             }
+            val workAuthorKey = workJson?.optJSONArray("authors")?.optJSONObject(0)
+                ?.optJSONObject("author")?.optString("key")?.takeIf { it.startsWith("/authors/") }
+            val authorKey = rawAuthorKey ?: workAuthorKey
             val remoteAuthor = existingAuthor ?: fetchedAuthor
+            val subjects = SubjectNormalizer.cleanSubjects(
+                initialSubjects + workJson?.let(::extractSubjects).orEmpty(),
+            )
+            val language = extractLanguage(doc)
+                ?: searchDoc?.let(::extractLanguage)
+                ?: workJson?.let(::extractLanguage)
 
             val resolvedIsbn = doc.optJSONArray("isbn_13")?.optString(0)?.takeIf(String::isNotBlank)
                 ?: doc.optJSONArray("isbn_10")?.optString(0)?.takeIf(String::isNotBlank)
@@ -92,6 +105,10 @@ class OpenLibraryMetadata internal constructor(
                 description = description,
                 year = doc.optString("publish_date").takeIf(String::isNotBlank)
                     ?: searchDoc?.optInt("first_publish_year", 0)?.takeIf { it > 0 }?.toString(),
+                subjects = subjects,
+                language = language,
+                workKey = workKey,
+                authorKey = authorKey,
             )
         } catch (e: CancellationException) {
             throw e
@@ -241,6 +258,35 @@ class OpenLibraryMetadata internal constructor(
             else -> raw.toString()
         }.trim()
         return text.ifBlank { null }
+    }
+
+    private fun extractSubjects(obj: JSONObject): List<String> {
+        val array = obj.optJSONArray("subjects") ?: obj.optJSONArray("subject") ?: return emptyList()
+        val raw = (0 until minOf(array.length(), 25)).mapNotNull { idx ->
+            array.optString(idx).takeIf(String::isNotBlank)
+        }
+        return SubjectNormalizer.cleanSubjects(raw)
+    }
+
+    private fun extractLanguage(obj: JSONObject): String? {
+        val languages = obj.optJSONArray("languages")
+        if (languages != null) {
+            for (i in 0 until languages.length()) {
+                val entry = languages.opt(i)
+                val raw = when (entry) {
+                    is JSONObject -> entry.optString("key")
+                    else -> entry?.toString()
+                }
+                SubjectNormalizer.normalizeLanguage(raw)?.let { return it }
+            }
+        }
+        val langArray = obj.optJSONArray("language")
+        if (langArray != null) {
+            for (i in 0 until langArray.length()) {
+                SubjectNormalizer.normalizeLanguage(langArray.optString(i))?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun cleanQuerySegment(raw: String, maxLen: Int): String =

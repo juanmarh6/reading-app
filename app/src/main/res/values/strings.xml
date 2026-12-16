@@ -463,4 +463,26 @@
     <string name="bookmark_edit_action">Editar marcador</string>
     <string name="reader_page_notes_count_one">1 nota</string>
     <string name="reader_page_notes_count_many">%1$d notas</string>
+    <string name="detail_rating_title">Tu valoración</string>
+    <string name="detail_rating_prompt_finished">¿Te gustó este libro? Tu valoración mejora las recomendaciones.</string>
+    <string name="detail_rating_like">Me gustó</string>
+    <string name="detail_rating_dislike">No me gustó</string>
+    <string name="detail_subjects_label">Temas</string>
+    <string name="rec_local_title">Recomendados en tu biblioteca</string>
+    <string name="rec_local_subtitle">Pendientes que encajan con tus lecturas</string>
+    <string name="rec_external_title">Para descubrir según tus gustos</string>
+    <string name="rec_external_discover_title">Recomendados para ti</string>
+    <string name="rec_external_subtitle">Basado en los libros que has leído y valorado</string>
+    <string name="rec_external_loading">Buscando recomendaciones para ti…</string>
+    <string name="rec_external_error">No se pudieron cargar recomendaciones ahora.</string>
+    <string name="rec_external_empty_hint">Valora o termina algún libro para afinar nuevas sugerencias.</string>
+    <string name="rec_external_refresh">Actualizar recomendaciones</string>
+    <string name="rec_external_dismiss">No me interesa</string>
+    <string name="rec_reason_liked_author">Más de %1$s</string>
+    <string name="rec_reason_because_liked">Porque te gustó %1$s</string>
+    <string name="rec_reason_shared_subject">Por %1$s</string>
+    <string name="rec_reason_popular_subject">Popular en %1$s</string>
+    <string name="rec_reason_similar_book">Similar a %1$s</string>
+    <string name="rec_reason_saved_list">En tu lista</string>
+    <string name="rec_external_search_action">Buscar en catálogo</string>
 </resources>

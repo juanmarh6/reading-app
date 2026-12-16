@@ -48,15 +48,20 @@ import com.example.readingapp.data.catalog.AcquiredFile
 import com.example.readingapp.data.catalog.CatalogEdition
 import com.example.readingapp.data.catalog.CatalogFormats
 import com.example.readingapp.data.catalog.CatalogProviderRegistry
+import com.example.readingapp.data.catalog.CatalogSearchField
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.DefaultCatalogRepository
 import com.example.readingapp.data.catalog.IdentifierScheme
 import com.example.readingapp.data.catalog.LibgenCatalog
 import com.example.readingapp.data.catalog.LibgenDisclaimer
+import com.example.readingapp.data.recommendations.BookRating
+import com.example.readingapp.data.recommendations.RecommendationStateHolder
+import com.example.readingapp.data.recommendations.SubjectNormalizer
 import com.example.readingapp.ui.catalog.CatalogDownloadManager
 import com.example.readingapp.ui.catalog.CatalogSearchStateHolder
 import com.example.readingapp.ui.catalog.DiscoverScreen
 import com.example.readingapp.ui.catalog.GlobalDownloadStatusBar
+import com.example.readingapp.ui.catalog.recommendationCatalogQuery
 import com.example.readingapp.R
 import com.example.readingapp.CatalogScreen
 import com.example.readingapp.ui.components.CoverBitmapCache
@@ -127,6 +132,12 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
         initialLanguage = "es",
     )
 
+    val recommendationHolder = RecommendationStateHolder(
+        dao = dao,
+        metadataService = metadataService,
+        scope = viewModelScope,
+    )
+
     private val _events = MutableSharedFlow<CatalogImportEvent>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
 
@@ -180,6 +191,8 @@ private fun AppRoot(
     val service = remember(context) { OpenLibraryMetadata(context) }
     val catalogRepository = catalogVm.catalogRepository
     val discoverSearchHolder = catalogVm.discoverSearchHolder
+    val recommendationHolder = catalogVm.recommendationHolder
+    val recommendationState by recommendationHolder.uiState.collectAsState()
     val downloadManager = catalogVm.downloadManager
     val downloadTasks by downloadManager.tasks.collectAsState()
     val scope = rememberCoroutineScope()
@@ -219,7 +232,8 @@ private fun AppRoot(
                         imported.description.isNullOrBlank() ||
                         imported.publisher.isNullOrBlank() ||
                         imported.year.isNullOrBlank() ||
-                        imported.isbn.isNullOrBlank()
+                        imported.isbn.isNullOrBlank() ||
+                        imported.subjects.isNullOrBlank()
                     if (missingExtra) {
                         enrichMetadata(imported, service, dao, metadataStates, metadataJobs, scope)
                     }
@@ -278,6 +292,11 @@ private fun AppRoot(
                 onFinished = { scope.launch { dao.updateProgress(current.id, if (it) 1f else 0f) } },
                 onDelete = { deleteBook(current) },
                 onRetryMetadata = { enrichMetadata(current, service, dao, metadataStates, metadataJobs, scope) },
+                onRatingChange = { rating ->
+                    val normalized = BookRating.normalize(rating)
+                    val ratedAt = if (normalized == BookRating.NONE) null else System.currentTimeMillis()
+                    scope.launch { dao.updateRating(current.id, normalized, ratedAt) }
+                },
             )
             GlobalDownloadStatusBar(
                 tasks = downloadTasks,
@@ -337,6 +356,21 @@ private fun AppRoot(
                         onOpenDiscover = { destination = Destination.DISCOVER },
                         onOpenLibrary = { destination = Destination.LIBRARY },
                         reduceMotion = reduceMotion,
+                        localRecommendations = recommendationState.localRecommendations,
+                        externalRecommendations = recommendationState.externalRecommendations,
+                        externalRecommendationsStatus = recommendationState.externalStatus,
+                        loadExternalCover = recommendationHolder::loadExternalCover,
+                        onSelectExternalRecommendation = { rec ->
+                            destination = Destination.DISCOVER
+                            if (libgenDisclaimer.isAccepted) {
+                                discoverSearchHolder.submitInField(
+                                    CatalogSearchField.ALL,
+                                    recommendationCatalogQuery(rec),
+                                )
+                            }
+                        },
+                        onDismissExternalRecommendation = recommendationHolder::dismissExternal,
+                        onRefreshExternalRecommendations = recommendationHolder::refreshExternal,
                         modifier = Modifier.padding(padding),
                     )
                 }
@@ -367,6 +401,11 @@ private fun AppRoot(
                     libraryBooks = books,
                     sharedSearchHolder = discoverSearchHolder,
                     downloadManager = downloadManager,
+                    externalRecommendations = recommendationState.externalRecommendations,
+                    externalRecommendationsStatus = recommendationState.externalStatus,
+                    loadExternalCover = recommendationHolder::loadExternalCover,
+                    onDismissExternalRecommendation = recommendationHolder::dismissExternal,
+                    onRefreshExternalRecommendations = recommendationHolder::refreshExternal,
                     onImport = { _, _ -> null },
                     modifier = Modifier.padding(padding),
                 )
@@ -392,7 +431,22 @@ private fun enrichMetadata(book: Book, service: OpenLibraryMetadata, dao: BookDa
             if (metadata == null) { states[book.id] = MetadataUiState.UNAVAILABLE; return@launch }
             val cover = if (book.coverPath.isNullOrBlank()) service.cacheCover(metadata.coverUrl, book.id) else null
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            val merged = mergeMetadata(BookMetadata(book.title, book.author, book.isbn, book.coverPath), metadata)
+            val merged = mergeMetadata(
+                BookMetadata(
+                    title = book.title,
+                    author = book.author,
+                    isbn = book.isbn,
+                    coverUrl = book.coverPath,
+                    publisher = book.publisher,
+                    description = book.description,
+                    year = book.year,
+                    subjects = SubjectNormalizer.decodeSubjects(book.subjects),
+                    language = book.language,
+                    workKey = book.openLibraryWorkKey,
+                    authorKey = book.openLibraryAuthorKey,
+                ),
+                metadata,
+            )
             dao.enrich(
                 id = book.id,
                 title = merged.title ?: book.title,
@@ -402,6 +456,10 @@ private fun enrichMetadata(book: Book, service: OpenLibraryMetadata, dao: BookDa
                 description = metadata.description,
                 year = metadata.year,
                 coverPath = cover,
+                subjects = SubjectNormalizer.encodeSubjects(merged.subjects),
+                language = merged.language,
+                openLibraryWorkKey = merged.workKey,
+                openLibraryAuthorKey = merged.authorKey,
             )
             states[book.id] = MetadataUiState.AVAILABLE
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
@@ -484,6 +542,7 @@ private fun prepareDownloadedBook(context: Context, acquired: AcquiredFile, edit
     val editionIsbn = edition.identifiers.firstOrNull {
         it.scheme == IdentifierScheme.ISBN_13 || it.scheme == IdentifierScheme.ISBN_10 || it.scheme == IdentifierScheme.ISBN
     }?.value
+    val editionLanguage = edition.languages.firstNotNullOfOrNull(SubjectNormalizer::normalizeLanguage)
     try {
         if (isPdf) {
             LocalBookImporter.requireValidPdf(acquired.file)
@@ -501,6 +560,7 @@ private fun prepareDownloadedBook(context: Context, acquired: AcquiredFile, edit
                 publisher = edition.publisher,
                 description = edition.description,
                 year = edition.year,
+                language = editionLanguage,
             )
         }
         EpubBookParser.requireValidEpub(acquired.file)
@@ -522,6 +582,8 @@ private fun prepareDownloadedBook(context: Context, acquired: AcquiredFile, edit
             publisher = edition.publisher,
             description = edition.description,
             year = edition.year,
+            subjects = SubjectNormalizer.encodeSubjects(metadata.subjects),
+            language = metadata.language ?: editionLanguage,
         )
     } catch (e: Exception) {
         cleanupFinalCopy(file)

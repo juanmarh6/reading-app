@@ -3,6 +3,7 @@ package com.example.readingapp.data
 import android.graphics.BitmapFactory
 import android.text.Html
 import com.example.readingapp.EpubMetadata
+import com.example.readingapp.data.recommendations.SubjectNormalizer
 import org.w3c.dom.Element
 import java.io.File
 import java.io.FileOutputStream
@@ -82,7 +83,21 @@ object EpubBookParser {
             .mapNotNull { element -> element.textContent?.filter(Char::isLetterOrDigit)?.takeIf { normalized ->
                 normalized.matches(Regex("(?:[0-9]{9}[0-9Xx]|[0-9]{13})"))
             } }.firstOrNull()
-        EpubMetadata(title.ifBlank { file.nameWithoutExtension }, creator, coverPath, isbn)
+        val subjectNodes = root.getElementsByTagNameNS(DC_NS, "subject")
+        val rawSubjects = (0 until subjectNodes.length)
+            .mapNotNull { subjectNodes.item(it)?.textContent?.trim()?.takeIf(String::isNotBlank) }
+        val subjects = SubjectNormalizer.cleanSubjects(rawSubjects)
+        val language = SubjectNormalizer.normalizeLanguage(
+            root.getElementsByTagNameNS(DC_NS, "language").item(0)?.textContent?.trim(),
+        )
+        EpubMetadata(
+            title = title.ifBlank { file.nameWithoutExtension },
+            author = creator,
+            coverPath = coverPath,
+            isbn = isbn,
+            subjects = subjects,
+            language = language,
+        )
     }
 
     fun chapters(file: File): List<String> = ZipFile(file).use { zip ->
