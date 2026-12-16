@@ -848,11 +848,11 @@ class BookReaderActivity : FragmentActivity() {
             return
         }
 
-        // In paged mode, give generous edge tap zones (28%, expanding to 38% in the bottom corners
-        // so one-handed thumb tapping in the bottom-right is effortless).
+        // In paged mode, give generous edge tap zones (28%, expanding to 38% in the bottom third
+        // so one-handed thumb tapping in the bottom-right is effortless with zero dead gaps).
         val edgeThreshold = when {
             !isPagedMode -> 0.20f
-            yFraction >= 0.68f -> 0.38f
+            yFraction >= 0.65f -> 0.38f
             else -> 0.28f
         }
         when {
@@ -1752,26 +1752,27 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
                     if (!dragCaptured && event.pointerCount == 1) {
                         val dx = event.x - dragDownX
                         val dy = event.y - dragDownY
-                        // In paged mode, block vertical swipes so swiping up/down never turns pages.
-                        if (abs(dy) > pageDragTriggerSlop && abs(dy) > abs(dx) * 1.35f) {
-                            verticalSwipeBlocked = true
-                            val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
-                            try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
-                            return true
-                        }
-                        // Trigger before Readium/PDFView's own touchSlop on horizontal and 45° corner drags.
-                        if (abs(dx) > pageDragTriggerSlop && abs(dx) > abs(dy) * 0.85f) {
-                            val dir = if (dx < 0f) PageTurnDirection.FORWARD else PageTurnDirection.BACKWARD
-                            if (onPageTurnBegin?.invoke(dir, dragDownX, dragDownY, event.x, event.y) == true) {
-                                dragCaptured = true
-                                dragDirection = dir
-                                dragLastX = event.x
-                                dragLastTimeMs = event.eventTime
-                                val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
-                                try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
-                                return true
+                        // Strictly partition every drag past trigger slop with ZERO dead angle:
+                        // horizontal & corner diagonals (<= ~55°) turn pages; steeper vertical swipes are blocked.
+                        if (kotlin.math.hypot(dx, dy) > pageDragTriggerSlop) {
+                            if (abs(dx) >= abs(dy) * 0.70f) {
+                                val dir = if (dx < 0f) PageTurnDirection.FORWARD else PageTurnDirection.BACKWARD
+                                if (onPageTurnBegin?.invoke(dir, dragDownX, dragDownY, event.x, event.y) == true) {
+                                    dragCaptured = true
+                                    dragDirection = dir
+                                    dragLastX = event.x
+                                    dragLastTimeMs = event.eventTime
+                                    val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                                    try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+                                    return true
+                                } else {
+                                    dragTracking = false
+                                    val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                                    try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+                                    return true
+                                }
                             } else {
-                                dragTracking = false
+                                verticalSwipeBlocked = true
                                 val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
                                 try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
                                 return true
