@@ -113,12 +113,16 @@ class BookReaderActivity : FragmentActivity() {
     private var teleprompterStatus by mutableStateOf(TeleprompterStatus.Off)
     private var teleprompterConfig by mutableStateOf(TeleprompterConfig())
     private var teleprompterSettingsOpen by mutableStateOf(false)
+    private var teleprompterGuideFraction by mutableFloatStateOf(TeleprompterMath.GUIDE_REST_FRACTION)
     private var teleprompterHint by mutableStateOf<String?>(null)
     private var teleprompterHintJob: Job? = null
     private var pendingPausedTapJob: Job? = null
     private var lastTeleprompterTapConsumedMs = 0L
     private val pixelStepAccumulator = PixelStepAccumulator()
     private var chapterBottomStallMs = 0L
+    private var confirmedRunwayKey: String? = null
+    private var pendingRunwayKey: String? = null
+    private var runwayWaitMs = 0L
     private var pdfTileRefreshAccumMs = 0L
     private var pdfBottomStallMs = 0L
     private lateinit var teleprompterDriver: TeleprompterScrollDriver
@@ -272,6 +276,7 @@ class BookReaderActivity : FragmentActivity() {
                         teleprompterStatus = teleprompterStatus,
                         teleprompterConfig = teleprompterConfig,
                         teleprompterSettingsOpen = teleprompterSettingsOpen,
+                        teleprompterGuideFraction = teleprompterGuideFraction,
                         teleprompterHint = teleprompterHint,
                         onToggleControls = {
                             controlsVisible = !controlsVisible
@@ -573,8 +578,17 @@ class BookReaderActivity : FragmentActivity() {
 
             lifecycleScope.launch {
                 fragment.currentLocator.collectLatest { locator ->
+                    val hrefChanged = currentLocator?.href != locator.href
                     currentLocator = locator
                     saveLocatorDebounced(loaded, locator)
+                    if (hrefChanged && teleprompterStatus != TeleprompterStatus.Off && supportsReflowPrefs) {
+                        teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
+                        chapterBottomStallMs = 0L
+                        runwayWaitMs = 0L
+                        findActiveEpubWebView(navigatorContainer)?.let { webView ->
+                            ensureEpubRunwayInjected(webView, epubRunwayKey(webView, locator.href))
+                        }
+                    }
                 }
             }
             status = ReaderStatus.Ready
@@ -907,11 +921,18 @@ class BookReaderActivity : FragmentActivity() {
         controlsVisible = false
         panel = ReaderPanel.None
         teleprompterSettingsOpen = false
+        teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
         pixelStepAccumulator.reset()
         chapterBottomStallMs = if (switchedToScroll) -600L else 0L
+        runwayWaitMs = 0L
         pdfTileRefreshAccumMs = 0L
         pdfBottomStallMs = if (switchedToScroll) -600L else 0L
         teleprompterStatus = TeleprompterStatus.Playing
+        if (!isPdf && supportsReflowPrefs) {
+            findActiveEpubWebView(navigatorContainer)?.let { webView ->
+                ensureEpubRunwayInjected(webView, epubRunwayKey(webView, currentLocator?.href))
+            }
+        }
         if (switchedToScroll) {
             showTeleprompterHint(getString(R.string.teleprompter_status_scroll_switched))
         }
@@ -940,6 +961,18 @@ class BookReaderActivity : FragmentActivity() {
         pixelStepAccumulator.reset()
         chapterBottomStallMs = 0L
         pdfBottomStallMs = 0L
+        if (book?.format.equals("pdf", ignoreCase = true)) {
+            if ((pdfView?.positionOffset ?: 0f) < 0.99f) {
+                teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
+            }
+        } else {
+            teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
+            if (supportsReflowPrefs) {
+                findActiveEpubWebView(navigatorContainer)?.let { webView ->
+                    ensureEpubRunwayInjected(webView, epubRunwayKey(webView, currentLocator?.href))
+                }
+            }
+        }
         teleprompterStatus = TeleprompterStatus.Playing
         syncKeepScreenOn()
         syncOverlayVisibility()
@@ -950,6 +983,7 @@ class BookReaderActivity : FragmentActivity() {
     private fun exitTeleprompter() {
         teleprompterStatus = TeleprompterStatus.Off
         teleprompterSettingsOpen = false
+        teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
         pendingPausedTapJob?.cancel()
         pendingPausedTapJob = null
         teleprompterHintJob?.cancel()
@@ -959,8 +993,44 @@ class BookReaderActivity : FragmentActivity() {
         pixelStepAccumulator.reset()
         chapterBottomStallMs = 0L
         pdfBottomStallMs = 0L
+        removeEpubRunwayFromAllWebViews()
         syncKeepScreenOn()
         syncOverlayVisibility()
+    }
+
+    private fun epubRunwayKey(webView: android.webkit.WebView, href: String?): String =
+        "${System.identityHashCode(webView)}:${href.orEmpty()}"
+
+    private fun ensureEpubRunwayInjected(webView: android.webkit.WebView, key: String) {
+        if (confirmedRunwayKey == key || pendingRunwayKey == key) return
+        pendingRunwayKey = key
+        runCatching {
+            webView.evaluateJavascript(TeleprompterMath.EPUB_INJECT_RUNWAY_JS) { raw ->
+                if (pendingRunwayKey == key) pendingRunwayKey = null
+                if (teleprompterStatus == TeleprompterStatus.Off) {
+                    runCatching { webView.evaluateJavascript(TeleprompterMath.EPUB_REMOVE_RUNWAY_JS, null) }
+                    return@evaluateJavascript
+                }
+                if (raw != null && (raw.contains("added") || raw.contains("present"))) {
+                    confirmedRunwayKey = key
+                    runwayWaitMs = 0L
+                    if (raw.contains("added")) {
+                        chapterBottomStallMs = 0L
+                    }
+                }
+            }
+        }.onFailure {
+            if (pendingRunwayKey == key) pendingRunwayKey = null
+        }
+    }
+
+    private fun removeEpubRunwayFromAllWebViews() {
+        confirmedRunwayKey = null
+        pendingRunwayKey = null
+        runwayWaitMs = 0L
+        collectAttachedWebViews(navigatorContainer).forEach { webView ->
+            runCatching { webView.evaluateJavascript(TeleprompterMath.EPUB_REMOVE_RUNWAY_JS, null) }
+        }
     }
 
     private fun syncTeleprompterDriver() {
@@ -1047,7 +1117,10 @@ class BookReaderActivity : FragmentActivity() {
                 lastTeleprompterTapConsumedMs = SystemClock.uptimeMillis()
                 pauseTeleprompter(haptic = true)
             }
-            TeleprompterGestureEffect.PauseByRewindDrag -> pauseTeleprompter(haptic = false)
+            TeleprompterGestureEffect.PauseByRewindDrag -> {
+                teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
+                pauseTeleprompter(haptic = false)
+            }
             TeleprompterGestureEffect.PausedSingleTap -> {
                 lastTeleprompterTapConsumedMs = SystemClock.uptimeMillis()
                 val tapXFraction = event.x / navigatorContainer.width.coerceAtLeast(1).toFloat()
@@ -1103,19 +1176,34 @@ class BookReaderActivity : FragmentActivity() {
             }
             val stuckAtEnd = view.positionOffset >= 0.999f || (abs(view.currentYOffset - beforeY) < 0.01f && deltaPx > 0.5f)
             if (stuckAtEnd) {
-                pdfBottomStallMs += dtMs
-                if (pdfBottomStallMs >= 450L) {
+                val nextGuide = TeleprompterMath.advanceGuideFraction(
+                    currentFraction = teleprompterGuideFraction,
+                    deltaPx = deltaPx,
+                    viewportHeightPx = view.height.toFloat(),
+                )
+                teleprompterGuideFraction = nextGuide
+                if (nextGuide >= TeleprompterMath.GUIDE_END_FRACTION - 0.001f) {
+                    pdfBottomStallMs += dtMs
+                    if (pdfBottomStallMs >= 450L) {
+                        pdfBottomStallMs = 0L
+                        view.loadPages()
+                        pauseTeleprompter(haptic = true, hint = getString(R.string.teleprompter_status_book_end))
+                    }
+                } else {
                     pdfBottomStallMs = 0L
-                    view.loadPages()
-                    pauseTeleprompter(haptic = true, hint = getString(R.string.teleprompter_status_book_end))
                 }
             } else {
                 pdfBottomStallMs = 0L
+                teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
             }
             return
         }
 
         val webView = findActiveEpubWebView(navigatorContainer) ?: return
+        val runwayKey = epubRunwayKey(webView, currentLocator?.href)
+        if (supportsReflowPrefs && confirmedRunwayKey != runwayKey) {
+            ensureEpubRunwayInjected(webView, runwayKey)
+        }
         val stepPx = pixelStepAccumulator.advance(deltaPx)
         if (stepPx <= 0) return
         if (webView.canScrollVertically(1)) {
@@ -1123,22 +1211,44 @@ class BookReaderActivity : FragmentActivity() {
             webView.scrollBy(0, stepPx)
             if (webView.scrollY > beforeScrollY) {
                 chapterBottomStallMs = 0L
-            } else {
-                handleEpubChapterEnd(dtMs)
+                teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
+                return
             }
-        } else {
-            handleEpubChapterEnd(dtMs)
         }
+
+        // Reached the end of the WebView's scroll range. Wait for the 68vh bottom runway before
+        // advancing so the final lines glide all the way up into the reading guide first.
+        if (supportsReflowPrefs && confirmedRunwayKey != runwayKey) {
+            runwayWaitMs += dtMs
+            if (runwayWaitMs < 600L) return
+        }
+
+        if (!supportsReflowPrefs) {
+            val nextGuide = TeleprompterMath.advanceGuideFraction(
+                currentFraction = teleprompterGuideFraction,
+                deltaPx = deltaPx,
+                viewportHeightPx = webView.height.toFloat(),
+            )
+            teleprompterGuideFraction = nextGuide
+            if (nextGuide < TeleprompterMath.GUIDE_END_FRACTION - 0.001f) return
+        }
+
+        handleEpubChapterEnd(dtMs, shortPage = webView.scrollY == 0)
     }
 
-    private fun handleEpubChapterEnd(dtMs: Long) {
+    private fun handleEpubChapterEnd(dtMs: Long, shortPage: Boolean) {
         chapterBottomStallMs += dtMs
-        if (chapterBottomStallMs < 750L) return
+        val dwellMs = if (shortPage) 1_600L else 900L
+        if (chapterBottomStallMs < dwellMs) return
         val pub = publication
         val href = currentLocator?.href
         val idx = pub?.readingOrder?.indexOfFirst { it.href == href } ?: -1
         if (pub != null && idx in 0 until pub.readingOrder.lastIndex) {
             chapterBottomStallMs = 0L
+            runwayWaitMs = 0L
+            confirmedRunwayKey = null
+            pendingRunwayKey = null
+            teleprompterGuideFraction = TeleprompterMath.GUIDE_REST_FRACTION
             pixelStepAccumulator.reset()
             navigator?.goForward(animated = false) {}
             teleprompterDriver.resetRamp()

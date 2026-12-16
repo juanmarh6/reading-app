@@ -77,6 +77,7 @@ internal fun TeleprompterOverlayLayer(
     controlsVisible: Boolean,
     panelOpen: Boolean,
     settingsOpen: Boolean,
+    guideYFraction: Float,
     statusHint: String?,
     onTogglePlayPause: () -> Unit,
     onSpeedLiveChange: (Float) -> Unit,
@@ -116,7 +117,7 @@ internal fun TeleprompterOverlayLayer(
             enter = enterFade,
             exit = exitFade,
         ) {
-            TeleprompterReadingGuide(chrome = chrome)
+            TeleprompterReadingGuide(chrome = chrome, yFraction = guideYFraction)
         }
 
         // Compact live-preview settings card — leaves upper screen open so user feels speed live.
@@ -251,9 +252,13 @@ internal fun TeleprompterOverlayLayer(
 }
 
 @Composable
-private fun TeleprompterReadingGuide(chrome: ReaderChrome) {
+private fun TeleprompterReadingGuide(chrome: ReaderChrome, yFraction: Float) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val topOffset = maxHeight * 0.30f
+        val clampedFraction = yFraction.coerceIn(
+            TeleprompterMath.GUIDE_REST_FRACTION,
+            TeleprompterMath.GUIDE_END_FRACTION,
+        )
+        val topOffset = (maxHeight * clampedFraction).coerceAtMost((maxHeight - 56.dp).coerceAtLeast(0.dp))
         Box(
             Modifier
                 .fillMaxWidth()
