@@ -33,6 +33,7 @@ object LocalBookImporter {
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         validateEpub: (File) -> Unit = EpubBookParser::requireValidEpub,
         parseEpubMetadata: (File) -> EpubMetadata = EpubBookParser::metadata,
+        extractPdfCover: (File) -> String? = PdfCoverExtractor::extractFirstPageCover,
         idGenerator: () -> String = { UUID.randomUUID().toString() },
     ): Book {
         val format = resolveFormat(displayName, mimeType)
@@ -48,6 +49,7 @@ object LocalBookImporter {
                     openStream = openStream,
                     validateEpub = validateEpub,
                     parseEpubMetadata = parseEpubMetadata,
+                    extractPdfCover = extractPdfCover,
                 )
             }
             currentCoroutineContext().ensureActive()
@@ -79,6 +81,7 @@ object LocalBookImporter {
         openStream: () -> InputStream,
         validateEpub: (File) -> Unit,
         parseEpubMetadata: (File) -> EpubMetadata,
+        extractPdfCover: (File) -> String?,
     ): Book {
         file.parentFile?.let { parent ->
             if (!parent.exists()) parent.mkdirs()
@@ -86,6 +89,7 @@ object LocalBookImporter {
         openStream().use { source ->
             file.outputStream().use { sink -> source.copyTo(sink) }
         }
+        var pdfCoverPath: String? = null
         val metadata = when (format) {
             "epub" -> {
                 validateEpub(file)
@@ -93,6 +97,7 @@ object LocalBookImporter {
             }
             "pdf" -> {
                 requireValidPdf(file)
+                pdfCoverPath = extractPdfCover(file)
                 null
             }
             else -> throw IllegalArgumentException("Unsupported book format: $format")
@@ -107,7 +112,7 @@ object LocalBookImporter {
             author = author,
             filePath = file.absolutePath,
             format = format,
-            coverPath = metadata?.coverPath,
+            coverPath = metadata?.coverPath ?: pdfCoverPath,
             isbn = metadata?.isbn,
         )
     }

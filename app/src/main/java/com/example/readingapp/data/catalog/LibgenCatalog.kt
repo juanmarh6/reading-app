@@ -3,10 +3,14 @@ package com.example.readingapp.data.catalog
 import com.example.readingapp.data.EpubBookParser
 import com.example.readingapp.data.LocalBookImporter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -31,6 +35,8 @@ class LibgenCatalog internal constructor(
     private val mirrorBaseUrls: List<String> = DEFAULT_MIRRORS,
     private val debug: CatalogDebug.Sink = CatalogDebug.AndroidLogSink,
     private val enricher: OpenLibraryCatalogEnricher? = OpenLibraryCatalogEnricher(),
+    private val coverHttp: CatalogHttpClient = http,
+    private val coverDiskCache: CatalogCoverDiskCache? = CatalogCoverDiskCache(File(downloadDir, "catalog_covers")),
 ) : CatalogAdapter {
 
     constructor(
@@ -39,7 +45,16 @@ class LibgenCatalog internal constructor(
         disclaimerAccepted: () -> Boolean,
         mirrorBaseUrls: List<String> = DEFAULT_MIRRORS,
         debug: CatalogDebug.Sink = CatalogDebug.AndroidLogSink,
-    ) : this(http, downloadDir, disclaimerAccepted, mirrorBaseUrls, debug, OpenLibraryCatalogEnricher())
+    ) : this(
+        http = http,
+        downloadDir = downloadDir,
+        disclaimerAccepted = disclaimerAccepted,
+        mirrorBaseUrls = mirrorBaseUrls,
+        debug = debug,
+        enricher = OpenLibraryCatalogEnricher(),
+        coverHttp = coverHttpClient(),
+        coverDiskCache = CatalogCoverDiskCache(File(downloadDir, "catalog_covers")),
+    )
 
     init {
         require(mirrorBaseUrls.isNotEmpty()) { "mirrorBaseUrls must not be empty" }
@@ -76,8 +91,22 @@ class LibgenCatalog internal constructor(
     private val locations = ConcurrentHashMap<String, ResolvedResource>()
     private val pageContinuations = ConcurrentHashMap<String, PageContinuation>()
     private val coverTargets = ConcurrentHashMap<String, CoverTarget>()
-    private val coverCache = ConcurrentHashMap<String, ByteArray>()
-    private val missingCovers = ConcurrentHashMap.newKeySet<String>()
+    private val coverCacheLock = Any()
+    private val coverCache = object : LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
+            size > MAX_COVER_CACHE_ENTRIES
+    }
+    private val missingCovers = object : LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+            size > MAX_CACHED_ITEMS
+    }
+    private val inFlightCovers = ConcurrentHashMap<String, CompletableDeferred<CoverFetchOutcome>>()
+
+    private sealed interface CoverFetchOutcome {
+        data class Found(val bytes: ByteArray) : CoverFetchOutcome
+        data object Missing : CoverFetchOutcome
+        data object LeaderCancelled : CoverFetchOutcome
+    }
 
     override val source: CatalogSource = CatalogSource(CatalogSourceId.LIBGEN, "LibGen")
 
@@ -182,7 +211,13 @@ class LibgenCatalog internal constructor(
             }
         }
 
-        val popularityHints = popularityHintsDeferred?.await().orEmpty()
+        val popularityHints = if (popularityHintsDeferred != null) {
+            val waited = withTimeoutOrNull(POPULARITY_HINTS_WAIT_MS) { popularityHintsDeferred.await() }
+            if (waited == null) popularityHintsDeferred.cancel()
+            waited.orEmpty()
+        } else {
+            emptyList()
+        }
         val ranked = rankByPopularityAndQuality(collected, query, popularityHints)
         val deduplicated = deduplicateEditions(ranked)
 
@@ -223,13 +258,15 @@ class LibgenCatalog internal constructor(
         val cached = cachedItems[workId]
             ?: return CatalogResult.Failure(CatalogError.Parse("work not found in session cache"))
 
-        // Best-effort enrichment via /json.php?object=e&ids=<editionId>; failures never block resolution.
+        // Best-effort enrichment via /json.php?object=e&ids=<editionId>; bounded timeout so slow mirrors never stall detail view.
         val enriched = cached.item.editionId?.let { editionId ->
-            val url = "${cached.mirrorBaseUrl.trimEnd('/')}/json.php?object=e&ids=$editionId"
-            when (val res = http.get(url, CatalogLimits.MAX_JSON_BYTES, requestId)) {
-                is CatalogResult.Success ->
-                    LibgenHtmlParser.parseEditionDetails(res.value.body.toString(Charsets.UTF_8), editionId)
-                is CatalogResult.Failure -> null
+            withTimeoutOrNull(RESOLVE_ENRICH_TIMEOUT_MS) {
+                val url = "${cached.mirrorBaseUrl.trimEnd('/')}/json.php?object=e&ids=$editionId"
+                when (val res = http.get(url, CatalogLimits.MAX_JSON_BYTES, requestId)) {
+                    is CatalogResult.Success ->
+                        LibgenHtmlParser.parseEditionDetails(res.value.body.toString(Charsets.UTF_8), editionId)
+                    is CatalogResult.Failure -> null
+                }
             }
         }
 
@@ -316,49 +353,149 @@ class LibgenCatalog internal constructor(
 
     /**
      * Loads a cover image using:
-     *  1. Pre-matched OpenLibrary `cover_i` (fastest, same source as the Library),
-     *  2. LibGen's own cover URL when non-empty and valid image bytes,
-     *  3. OpenLibrary ISBN / title+author lookup fallback (same pipeline as Library).
+     *  1. In-memory LRU byte cache and bounded on-disk cache,
+     *  2. In-flight request deduplication (coalescing concurrent requests for the same coverId),
+     *  3. Pre-matched OpenLibrary `cover_i` (fastest direct CDN),
+     *  4. Parallel race between LibGen native cover URL and OpenLibrary direct ISBN cover,
+     *  5. OpenLibrary title+author lookup fallback.
      */
     override suspend fun fetchCover(coverId: String): ByteArray? {
         if (!disclaimerAccepted()) return null
-        coverCache[coverId]?.let { return it }
-        if (missingCovers.contains(coverId)) return null
-        val target = coverTargets[coverId] ?: return null
-
-        // 1. Pre-matched OpenLibrary cover_i (zero search calls, direct image fetch).
-        if (target.openLibraryCoverId != null && enricher != null) {
-            enricher.fetchCoverBytes(target.openLibraryCoverId, emptyList(), target.title, target.authors)
-                ?.takeIf(::isLikelyImageBytes)
-                ?.let { bytes -> return cacheCover(coverId, bytes) }
+        synchronized(coverCacheLock) {
+            coverCache[coverId]?.let { return it }
+            if (missingCovers.containsKey(coverId)) return null
         }
 
-        // 2. Native LibGen cover URL (validates non-empty image bytes; skips 0-byte fictioncovers).
-        target.libgenCoverUrl?.let { url ->
-            val res = http.get(url, MAX_COVER_BYTES, CatalogDebug.newRequestId())
-            if (res is CatalogResult.Success) {
-                val contentType = res.value.contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
-                if (contentType.startsWith("image/") && isLikelyImageBytes(res.value.body)) {
-                    return cacheCover(coverId, res.value.body)
-                }
+        val target = coverTargets[coverId] ?: return null
+
+        // Check disk cache off the main thread before opening any network socket.
+        if (coverDiskCache != null) {
+            val diskBytes = withContext(Dispatchers.IO) { coverDiskCache.get(coverId) }
+            if (diskBytes != null && isLikelyImageBytes(diskBytes)) {
+                return cacheCoverInMemory(coverId, diskBytes)
             }
         }
 
-        // 3. OpenLibrary fallback by ISBN or title + author (exact same cover source as the Library).
-        if (enricher != null) {
-            enricher.fetchCoverBytes(null, target.isbns, target.title, target.authors)
+        // Deduplicate concurrent fetches for the same coverId across list/detail/scroll.
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val mine = CompletableDeferred<CoverFetchOutcome>()
+            val existing = inFlightCovers.putIfAbsent(coverId, mine)
+            if (existing != null) {
+                return when (val outcome = existing.await()) {
+                    is CoverFetchOutcome.Found -> outcome.bytes
+                    CoverFetchOutcome.Missing -> null
+                    CoverFetchOutcome.LeaderCancelled -> continue
+                }
+            }
+
+            try {
+                val resolved = resolveCoverFromNetwork(target)
+                if (resolved != null) {
+                    cacheCover(coverId, resolved)
+                    mine.complete(CoverFetchOutcome.Found(resolved))
+                    return resolved
+                }
+                synchronized(coverCacheLock) {
+                    missingCovers[coverId] = true
+                }
+                mine.complete(CoverFetchOutcome.Missing)
+                return null
+            } catch (c: CancellationException) {
+                mine.complete(CoverFetchOutcome.LeaderCancelled)
+                throw c
+            } catch (_: Exception) {
+                mine.complete(CoverFetchOutcome.Missing)
+                return null
+            } finally {
+                inFlightCovers.remove(coverId, mine)
+            }
+        }
+    }
+
+    private suspend fun resolveCoverFromNetwork(target: CoverTarget): ByteArray? {
+        // 1. Pre-matched OpenLibrary cover_i (zero search calls, direct CDN fetch).
+        if (target.openLibraryCoverId != null && enricher != null) {
+            enricher.fetchDirectCoverBytes(target.openLibraryCoverId, emptyList())
                 ?.takeIf(::isLikelyImageBytes)
-                ?.let { bytes -> return cacheCover(coverId, bytes) }
+                ?.let { return it }
         }
 
-        if (missingCovers.size >= MAX_CACHED_ITEMS) missingCovers.clear()
-        missingCovers.add(coverId)
+        // 2. Direct cover fetch: if both LibGen URL and ISBNs exist, race them concurrently
+        // so a dead/slow LibGen fictioncovers server never stalls OpenLibrary's fast ISBN CDN.
+        val hasLibgen = target.libgenCoverUrl != null
+        val hasIsbnFallback = enricher != null && target.isbns.isNotEmpty()
+        val directBytes = when {
+            hasLibgen && hasIsbnFallback -> raceDirectCoverSources(target)
+            hasLibgen -> fetchLibgenCoverBytes(target.libgenCoverUrl!!)
+            hasIsbnFallback -> enricher!!.fetchDirectCoverBytes(null, target.isbns)?.takeIf(::isLikelyImageBytes)
+            else -> null
+        }
+        if (directBytes != null) return directBytes
+
+        // 3. OpenLibrary fallback by title + author search (only when direct sources missed).
+        if (enricher != null) {
+            enricher.fetchSearchFallbackCoverBytes(target.title, target.authors)
+                ?.takeIf(::isLikelyImageBytes)
+                ?.let { return it }
+        }
         return null
     }
 
-    private fun cacheCover(coverId: String, bytes: ByteArray): ByteArray {
-        if (coverCache.size >= MAX_COVER_CACHE_ENTRIES) coverCache.clear()
-        coverCache[coverId] = bytes
+    private suspend fun raceDirectCoverSources(target: CoverTarget): ByteArray? = coroutineScope {
+        val libgenUrl = target.libgenCoverUrl ?: return@coroutineScope null
+        val activeEnricher = enricher ?: return@coroutineScope null
+        val resultChannel = kotlinx.coroutines.channels.Channel<ByteArray?>(capacity = 2)
+        val libgenJob = async {
+            val bytes = fetchLibgenCoverBytes(libgenUrl)
+            resultChannel.trySend(bytes)
+            bytes
+        }
+        val isbnJob = async {
+            val bytes = activeEnricher.fetchDirectCoverBytes(null, target.isbns)?.takeIf(::isLikelyImageBytes)
+            resultChannel.trySend(bytes)
+            bytes
+        }
+        try {
+            repeat(2) {
+                val candidate = resultChannel.receive()
+                if (candidate != null) {
+                    libgenJob.cancel()
+                    isbnJob.cancel()
+                    return@coroutineScope candidate
+                }
+            }
+            null
+        } finally {
+            libgenJob.cancel()
+            isbnJob.cancel()
+            resultChannel.close()
+        }
+    }
+
+    private suspend fun fetchLibgenCoverBytes(url: String): ByteArray? {
+        val res = coverHttp.get(url, MAX_COVER_BYTES, CatalogDebug.newRequestId())
+        if (res is CatalogResult.Success) {
+            val contentType = res.value.contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (contentType.startsWith("image/") && isLikelyImageBytes(res.value.body)) {
+                return res.value.body
+            }
+        }
+        return null
+    }
+
+    private fun cacheCoverInMemory(coverId: String, bytes: ByteArray): ByteArray {
+        synchronized(coverCacheLock) {
+            coverCache[coverId] = bytes
+        }
+        return bytes
+    }
+
+    private suspend fun cacheCover(coverId: String, bytes: ByteArray): ByteArray {
+        cacheCoverInMemory(coverId, bytes)
+        if (coverDiskCache != null) {
+            withContext(Dispatchers.IO) { coverDiskCache.put(coverId, bytes) }
+        }
         return bytes
     }
 
@@ -680,11 +817,13 @@ class LibgenCatalog internal constructor(
     companion object {
         const val MAX_HTML_BYTES = 2L * 1024 * 1024
         private const val MAX_COVER_BYTES = 2L * 1024 * 1024
-        private const val MAX_COVER_CACHE_ENTRIES = 100
+        private const val MAX_COVER_CACHE_ENTRIES = 80
         private const val MAX_CACHED_ITEMS = 600
         private const val MAX_CACHED_PAGES = 100
         private const val MAX_LANGUAGE_SCAN_PAGES = 3
         private const val MIN_LANGUAGE_FILTER_RESULTS = 8
+        private const val POPULARITY_HINTS_WAIT_MS = 1_500L
+        private const val RESOLVE_ENRICH_TIMEOUT_MS = 2_500L
 
         private val SPAM_TITLE_MARKERS = listOf("sampler", "summary", "resumen", "study guide", "guia de estudio")
 
@@ -748,6 +887,14 @@ class LibgenCatalog internal constructor(
         )
 
         fun httpClient(): CatalogHttpClient = CatalogHttpClient(networkConfig())
+
+        /** Fast-failing HTTP client specifically for cover thumbnails so broken image mirrors fail quickly. */
+        fun coverHttpClient(): CatalogHttpClient = CatalogHttpClient(
+            networkConfig().copy(
+                connectTimeoutMs = 3_500,
+                readTimeoutMs = 5_000,
+            ),
+        )
 
         internal fun buildSearchPath(query: CatalogSearchQuery): String {
             val rawValue = when (val v = query.value) {

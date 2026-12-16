@@ -1,11 +1,15 @@
 package com.example.readingapp.ui.theme
 
+import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 
 private val Ink = Color(0xFF101318)
 private val SurfaceInk = Color(0xFF1A1F26)
@@ -92,6 +96,16 @@ fun AppTheme(theme: String, highContrast: Boolean, content: @Composable () -> Un
             surfaceContainerHigh = Color(0xFFECE2D4),
             surfaceContainerHighest = Color(0xFFE4D8C7),
         )
+    }
+
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
+        }
     }
 
     MaterialTheme(

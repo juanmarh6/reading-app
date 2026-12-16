@@ -58,13 +58,21 @@ object EpubBookParser {
         val document = parse(zip, opfPath) ?: return@use EpubMetadata(file.nameWithoutExtension, "", null, null)
         val root = document.documentElement
         val items = root.getElementsByTagNameNS("*", "item")
-        val byId = (0 until items.length).mapNotNull { items.item(it) as? Element }.associateBy { it.getAttribute("id") }
-        val coverItem = (0 until items.length).mapNotNull { items.item(it) as? Element }
+        val itemElements = (0 until items.length).mapNotNull { items.item(it) as? Element }
+        val byId = itemElements.associateBy { it.getAttribute("id") }
+        val coverItem = itemElements
             .firstOrNull { it.getAttribute("properties").split(Regex("\\s+")).contains("cover-image") }
         val metaNodes = root.getElementsByTagNameNS("*", "meta")
         val legacyCoverId = (0 until metaNodes.length).mapNotNull { metaNodes.item(it) as? Element }
             .firstOrNull { it.getAttribute("name").equals("cover", true) }?.getAttribute("content")
-        val cover = coverItem ?: byId[legacyCoverId]
+        val heuristicCover = itemElements.firstOrNull { element ->
+            val mediaType = element.getAttribute("media-type")
+            if (!mediaType.startsWith("image/", ignoreCase = true)) return@firstOrNull false
+            val id = element.getAttribute("id").lowercase()
+            val hrefName = element.getAttribute("href").substringAfterLast('/').substringBeforeLast('.').lowercase()
+            id == "cover" || id == "cover-image" || hrefName == "cover" || hrefName == "cover-image"
+        }
+        val cover = coverItem ?: byId[legacyCoverId] ?: heuristicCover
         val coverPath = cover?.getAttribute("href")?.let { resolveInsidePackage(opfPath, it) }
             ?.let { extractImage(zip, it, file) }
         val title = root.getElementsByTagNameNS(DC_NS, "title").item(0)?.textContent?.trim().orEmpty()
@@ -122,12 +130,39 @@ object EpubBookParser {
     private fun extractImage(zip: ZipFile, path: String, source: File): String? = runCatching {
         val entry = zip.getEntry(path) ?: return null
         require(entry.size in 1..(12L * 1024 * 1024))
-        val target = File(source.parentFile, "${source.nameWithoutExtension}-cover.${path.substringAfterLast('.', "img")}")
         val bytes = zip.getInputStream(entry).use { it.readNBytes(12 * 1024 * 1024 + 1) }
         require(bytes.size in 1..(12 * 1024 * 1024))
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         require(bounds.outWidth > 0 && bounds.outHeight > 0)
+
+        // Downsample very large embedded EPUB covers on import so Library/Home decode stays instant.
+        if (bounds.outWidth > 1024 || bounds.outHeight > 1400 || bytes.size > 400 * 1024) {
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 720 && bounds.outHeight / (sample * 2) >= 1024) sample *= 2
+            val decoded = BitmapFactory.decodeByteArray(
+                bytes,
+                0,
+                bytes.size,
+                BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                },
+            )
+            if (decoded != null) {
+                val target = File(source.parentFile, "${source.nameWithoutExtension}-cover.jpg")
+                try {
+                    FileOutputStream(target).use { out ->
+                        decoded.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out)
+                    }
+                    return@runCatching target.absolutePath
+                } finally {
+                    decoded.recycle()
+                }
+            }
+        }
+
+        val target = File(source.parentFile, "${source.nameWithoutExtension}-cover.${path.substringAfterLast('.', "img")}")
         FileOutputStream(target).use { it.write(bytes) }
         target.absolutePath
     }.onFailure { android.util.Log.w("ReadingMetadata", "bookId=${source.nameWithoutExtension} reason=cover_extract_invalid") }.getOrNull()

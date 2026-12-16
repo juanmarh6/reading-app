@@ -38,26 +38,31 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -106,6 +111,9 @@ internal data class ReaderAppearanceState(
     val pageMarginDp: Float = 18f,
     val justified: Boolean = false,
     val continuousScroll: Boolean = true,
+    val keepScreenOn: Boolean = false,
+    val pdfNightMode: Boolean = false,
+    val pdfHorizontal: Boolean = false,
 )
 
 /** Page ink/paper colors. Independent from the app accent so the book keeps its own identity. */
@@ -243,6 +251,12 @@ internal fun ReaderOverlay(
     navTab: ReaderNavTab,
     chapterLabel: String,
     progressPercent: Int,
+    pdfPage: Int,
+    pdfPageCount: Int,
+    canScrubProgress: Boolean,
+    canReturnPrevious: Boolean,
+    isCurrentBookmarked: Boolean,
+    bookmarkFeedback: String?,
     toc: List<Link>,
     currentHref: String?,
     bookmarks: List<ReaderBookmark>,
@@ -255,6 +269,11 @@ internal fun ReaderOverlay(
     onToggleControls: () -> Unit,
     onClosePanel: () -> Unit,
     onBack: () -> Unit,
+    onRetry: () -> Unit,
+    onReturnPrevious: () -> Unit,
+    onScrubProgress: (Float) -> Unit,
+    onStepBackward: () -> Unit,
+    onStepForward: () -> Unit,
     onOpenNavigation: (ReaderNavTab) -> Unit,
     onOpenAppearance: () -> Unit,
     onNavTab: (ReaderNavTab) -> Unit,
@@ -273,6 +292,11 @@ internal fun ReaderOverlay(
     onPageMarginCommit: (Float) -> Unit,
     onJustified: (Boolean) -> Unit,
     onContinuousScroll: (Boolean) -> Unit,
+    onKeepScreenOn: (Boolean) -> Unit,
+    onResetAppearance: () -> Unit,
+    onPdfNightMode: (Boolean) -> Unit,
+    onPdfHorizontal: (Boolean) -> Unit,
+    onPdfFitWidth: () -> Unit,
 ) {
     val enter: EnterTransition = if (reduceMotion) EnterTransition.None else fadeIn()
     val exit: ExitTransition = if (reduceMotion) ExitTransition.None else fadeOut()
@@ -287,11 +311,35 @@ internal fun ReaderOverlay(
                 Spacer(Modifier.height(16.dp))
                 Text(stringResource(R.string.reader_loading), color = chrome.onSurface)
             }
-            ReaderStatus.Error -> Text(
-                stringResource(R.string.reader_load_error),
-                Modifier.align(Alignment.Center).padding(24.dp),
-                color = chrome.onSurface,
-            )
+            ReaderStatus.Error -> Column(
+                Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    stringResource(R.string.reader_load_error),
+                    color = chrome.onSurface,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    style = TextStyle(fontSize = 16.sp, lineHeight = 22.sp),
+                )
+                Spacer(Modifier.height(20.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedButton(onClick = onBack, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(stringResource(R.string.reader_error_back), color = chrome.onSurface)
+                    }
+                    Button(
+                        onClick = onRetry,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = chrome.accent,
+                            contentColor = chrome.accentOn,
+                        ),
+                    ) {
+                        Text(stringResource(R.string.retry))
+                    }
+                }
+            }
             ReaderStatus.Ready -> Unit
         }
 
@@ -300,7 +348,10 @@ internal fun ReaderOverlay(
                 ReaderTopBar(
                     title = title,
                     chrome = chrome,
+                    canBookmark = canBookmark,
+                    isBookmarked = isCurrentBookmarked,
                     onBack = onBack,
+                    onBookmark = onBookmark,
                     onToggleControls = onToggleControls,
                 )
             }
@@ -310,15 +361,69 @@ internal fun ReaderOverlay(
                 exit = if (reduceMotion) ExitTransition.None else slideOutVertically { it } + fadeOut(),
                 modifier = Modifier.align(Alignment.BottomCenter),
             ) {
-                ReaderControlShelf(
-                    chrome = chrome,
-                    chapterLabel = chapterLabel,
-                    progressPercent = progressPercent,
-                    canBookmark = canBookmark,
-                    onOpenNavigation = onOpenNavigation,
-                    onOpenAppearance = onOpenAppearance,
-                    onBookmark = onBookmark,
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (bookmarkFeedback != null) {
+                        Surface(
+                            color = chrome.surface,
+                            contentColor = chrome.onSurface,
+                            shape = RoundedCornerShape(24.dp),
+                            tonalElevation = 4.dp,
+                            shadowElevation = 4.dp,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(bookmarkFeedback, style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium))
+                                TextButton(onClick = { onOpenNavigation(ReaderNavTab.Bookmarks) }) {
+                                    Text(stringResource(R.string.reader_bookmark_view), color = chrome.accent)
+                                }
+                            }
+                        }
+                    }
+                    if (canReturnPrevious) {
+                        Surface(
+                            onClick = onReturnPrevious,
+                            color = chrome.surface,
+                            contentColor = chrome.accent,
+                            shape = RoundedCornerShape(24.dp),
+                            tonalElevation = 3.dp,
+                            shadowElevation = 3.dp,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Text(
+                                    stringResource(R.string.reader_return_previous),
+                                    style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                                )
+                            }
+                        }
+                    }
+                    ReaderControlShelf(
+                        chrome = chrome,
+                        isPdf = isPdf,
+                        chapterLabel = chapterLabel,
+                        progressPercent = progressPercent,
+                        pdfPage = pdfPage,
+                        pdfPageCount = pdfPageCount,
+                        canScrubProgress = canScrubProgress,
+                        canBookmark = canBookmark,
+                        isBookmarked = isCurrentBookmarked,
+                        onScrubProgress = onScrubProgress,
+                        onStepBackward = onStepBackward,
+                        onStepForward = onStepForward,
+                        onOpenNavigation = onOpenNavigation,
+                        onOpenAppearance = onOpenAppearance,
+                        onBookmark = onBookmark,
+                    )
+                }
             }
         }
 
@@ -342,7 +447,7 @@ internal fun ReaderOverlay(
                 onSearchQuery = onSearchQuery,
                 onSearchSubmit = onSearchSubmit,
                 onClose = onClosePanel,
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.62f),
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.66f),
             )
         }
         if (panel == ReaderPanel.Appearance) {
@@ -360,6 +465,11 @@ internal fun ReaderOverlay(
                 onPageMarginCommit = onPageMarginCommit,
                 onJustified = onJustified,
                 onContinuousScroll = onContinuousScroll,
+                onKeepScreenOn = onKeepScreenOn,
+                onResetAppearance = onResetAppearance,
+                onPdfNightMode = onPdfNightMode,
+                onPdfHorizontal = onPdfHorizontal,
+                onPdfFitWidth = onPdfFitWidth,
                 onClose = onClosePanel,
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxHeight(0.78f),
             )
@@ -368,9 +478,16 @@ internal fun ReaderOverlay(
 }
 
 @Composable
-private fun ReaderTopBar(title: String, chrome: ReaderChrome, onBack: () -> Unit, onToggleControls: () -> Unit) {
-    var menuOpen by remember { mutableStateOf(false) }
-    Surface(color = chrome.surface, contentColor = chrome.onSurface) {
+private fun ReaderTopBar(
+    title: String,
+    chrome: ReaderChrome,
+    canBookmark: Boolean,
+    isBookmarked: Boolean,
+    onBack: () -> Unit,
+    onBookmark: () -> Unit,
+    onToggleControls: () -> Unit,
+) {
+    Surface(color = chrome.surface, contentColor = chrome.onSurface, shadowElevation = 2.dp) {
         Row(
             Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 56.dp).padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -385,16 +502,17 @@ private fun ReaderTopBar(title: String, chrome: ReaderChrome, onBack: () -> Unit
                 overflow = TextOverflow.Ellipsis,
                 style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold),
             )
-            Box {
-                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.more_options), tint = chrome.onSurface)
-                }
-                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.close_reader_controls)) },
-                        onClick = { menuOpen = false; onToggleControls() },
+            if (canBookmark) {
+                IconButton(onClick = onBookmark, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        Icons.Filled.Star,
+                        contentDescription = stringResource(R.string.reader_bookmark),
+                        tint = if (isBookmarked) chrome.accent else chrome.onSurfaceVariant,
                     )
                 }
+            }
+            IconButton(onClick = onToggleControls, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close_reader_controls), tint = chrome.onSurfaceVariant)
             }
         }
     }
@@ -403,37 +521,93 @@ private fun ReaderTopBar(title: String, chrome: ReaderChrome, onBack: () -> Unit
 @Composable
 private fun ReaderControlShelf(
     chrome: ReaderChrome,
+    isPdf: Boolean,
     chapterLabel: String,
     progressPercent: Int,
+    pdfPage: Int,
+    pdfPageCount: Int,
+    canScrubProgress: Boolean,
     canBookmark: Boolean,
+    isBookmarked: Boolean,
+    onScrubProgress: (Float) -> Unit,
+    onStepBackward: () -> Unit,
+    onStepForward: () -> Unit,
     onOpenNavigation: (ReaderNavTab) -> Unit,
     onOpenAppearance: () -> Unit,
     onBookmark: () -> Unit,
 ) {
-    Surface(color = chrome.surface, contentColor = chrome.onSurface) {
+    val baseProgress = if (isPdf && pdfPageCount > 1) {
+        (pdfPage.toFloat() / (pdfPageCount - 1).toFloat()).coerceIn(0f, 1f)
+    } else {
+        (progressPercent / 100f).coerceIn(0f, 1f)
+    }
+    var scrubbing by remember { mutableStateOf(false) }
+    var scrubValue by remember(baseProgress) { mutableFloatStateOf(baseProgress) }
+    val shownProgress = if (scrubbing) scrubValue else baseProgress
+    val shownPercent = (shownProgress * 100f).roundToInt().coerceIn(0, 100)
+    val shownLabel = if (scrubbing && isPdf && pdfPageCount > 0) {
+        val targetPage = (scrubValue * (pdfPageCount - 1)).roundToInt().coerceIn(0, pdfPageCount - 1) + 1
+        stringResource(R.string.page_count, targetPage, pdfPageCount)
+    } else {
+        chapterLabel
+    }
+
+    Surface(color = chrome.surface, contentColor = chrome.onSurface, shadowElevation = 4.dp) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp)) {
                 Text(
-                    text = chapterLabel,
+                    text = shownLabel,
                     modifier = Modifier.weight(1f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Medium),
                 )
                 Text(
-                    text = stringResource(R.string.reader_progress_percent, progressPercent),
+                    text = stringResource(R.string.reader_progress_percent, shownPercent),
                     color = chrome.onSurfaceVariant,
-                    style = TextStyle(fontSize = 13.sp),
+                    style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium),
                 )
             }
-            Spacer(Modifier.height(6.dp))
-            LinearProgressIndicator(
-                progress = { progressPercent / 100f },
-                modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
-                color = chrome.accent,
-                trackColor = chrome.surfaceVariant,
-            )
-            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = onStepBackward,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                        contentDescription = stringResource(R.string.reader_prev_step),
+                        tint = chrome.onSurface,
+                    )
+                }
+                Slider(
+                    value = shownProgress,
+                    onValueChange = {
+                        scrubbing = true
+                        scrubValue = it
+                    },
+                    onValueChangeFinished = {
+                        scrubbing = false
+                        onScrubProgress(scrubValue)
+                    },
+                    enabled = canScrubProgress,
+                    valueRange = 0f..1f,
+                    modifier = Modifier.weight(1f),
+                    colors = readerSliderColors(chrome),
+                )
+                IconButton(
+                    onClick = onStepForward,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = stringResource(R.string.reader_next_step),
+                        tint = chrome.onSurface,
+                    )
+                }
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 ShelfAction(
                     modifier = Modifier.weight(1f),
@@ -453,7 +627,17 @@ private fun ReaderControlShelf(
                     modifier = Modifier.weight(1f),
                     chrome = chrome,
                     label = stringResource(R.string.reader_action_bookmark),
-                    icon = { Icon(Icons.Filled.Star, contentDescription = null, tint = if (canBookmark) chrome.onSurface else chrome.onSurfaceVariant.copy(alpha = 0.5f)) },
+                    icon = {
+                        Icon(
+                            Icons.Filled.Star,
+                            contentDescription = null,
+                            tint = when {
+                                !canBookmark -> chrome.onSurfaceVariant.copy(alpha = 0.5f)
+                                isBookmarked -> chrome.accent
+                                else -> chrome.onSurface
+                            },
+                        )
+                    },
                     enabled = canBookmark,
                     onClick = onBookmark,
                 )
@@ -857,6 +1041,11 @@ private fun AppearanceSheet(
     onPageMarginCommit: (Float) -> Unit,
     onJustified: (Boolean) -> Unit,
     onContinuousScroll: (Boolean) -> Unit,
+    onKeepScreenOn: (Boolean) -> Unit,
+    onResetAppearance: () -> Unit,
+    onPdfNightMode: (Boolean) -> Unit,
+    onPdfHorizontal: (Boolean) -> Unit,
+    onPdfFitWidth: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -880,10 +1069,48 @@ private fun AppearanceSheet(
                     .padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
             ) {
                 if (isPdf) {
+                    ReaderSwitchRow(
+                        chrome = chrome,
+                        title = stringResource(R.string.reader_pdf_night_mode),
+                        subtitle = stringResource(R.string.reader_pdf_night_mode_desc),
+                        checked = appearance.pdfNightMode,
+                        onCheckedChange = onPdfNightMode,
+                    )
+                    SectionLabel(chrome, stringResource(R.string.reader_pdf_direction_label))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ToggleChip(
+                            Modifier.weight(1f),
+                            chrome,
+                            stringResource(R.string.reader_pdf_direction_vertical),
+                            !appearance.pdfHorizontal,
+                        ) { onPdfHorizontal(false) }
+                        ToggleChip(
+                            Modifier.weight(1f),
+                            chrome,
+                            stringResource(R.string.reader_pdf_direction_horizontal),
+                            appearance.pdfHorizontal,
+                        ) { onPdfHorizontal(true) }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    OutlinedButton(
+                        onClick = { onPdfFitWidth(); onClose() },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.reader_pdf_fit_width), color = chrome.onSurface)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    ReaderSwitchRow(
+                        chrome = chrome,
+                        title = stringResource(R.string.keep_screen_on),
+                        subtitle = stringResource(R.string.reader_keep_screen_on_desc),
+                        checked = appearance.keepScreenOn,
+                        onCheckedChange = onKeepScreenOn,
+                    )
                     Text(
                         stringResource(R.string.reader_pdf_appearance_note),
                         color = chrome.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 12.dp),
+                        style = TextStyle(fontSize = 13.sp),
+                        modifier = Modifier.padding(top = 12.dp),
                     )
                 } else {
                     SectionLabel(chrome, stringResource(R.string.reader_theme_label))
@@ -914,8 +1141,13 @@ private fun AppearanceSheet(
                             ToggleChip(Modifier.weight(1f), chrome, stringResource(R.string.font_family_sans), appearance.fontFamily == "sans") { onFontFamily("sans") }
                         }
 
-                        SectionLabel(chrome, stringResource(R.string.reader_line_height_label))
                         var lineSlider by remember(appearance.lineHeight) { mutableFloatStateOf(appearance.lineHeight) }
+                        val lineLabel = when {
+                            lineSlider < 1.38f -> stringResource(R.string.reader_spacing_compact)
+                            lineSlider > 1.78f -> stringResource(R.string.reader_spacing_wide)
+                            else -> stringResource(R.string.reader_spacing_normal)
+                        }
+                        SectionLabel(chrome, "${stringResource(R.string.reader_line_height_label)} · $lineLabel")
                         Slider(
                             value = lineSlider,
                             onValueChange = { lineSlider = it },
@@ -924,8 +1156,13 @@ private fun AppearanceSheet(
                             colors = readerSliderColors(chrome),
                         )
 
-                        SectionLabel(chrome, stringResource(R.string.reader_margins_label))
                         var marginSlider by remember(appearance.pageMarginDp) { mutableFloatStateOf(appearance.pageMarginDp) }
+                        val marginLabel = when {
+                            marginSlider < 12f -> stringResource(R.string.reader_margin_narrow)
+                            marginSlider > 28f -> stringResource(R.string.reader_margin_wide)
+                            else -> stringResource(R.string.reader_margin_normal)
+                        }
+                        SectionLabel(chrome, "${stringResource(R.string.reader_margins_label)} · $marginLabel")
                         Slider(
                             value = marginSlider,
                             onValueChange = { marginSlider = it },
@@ -945,10 +1182,64 @@ private fun AppearanceSheet(
                             ToggleChip(Modifier.weight(1f), chrome, stringResource(R.string.reader_mode_paged), !appearance.continuousScroll) { onContinuousScroll(false) }
                             ToggleChip(Modifier.weight(1f), chrome, stringResource(R.string.reader_mode_scroll), appearance.continuousScroll) { onContinuousScroll(true) }
                         }
+
+                        Spacer(Modifier.height(12.dp))
+                        ReaderSwitchRow(
+                            chrome = chrome,
+                            title = stringResource(R.string.keep_screen_on),
+                            subtitle = stringResource(R.string.reader_keep_screen_on_desc),
+                            checked = appearance.keepScreenOn,
+                            onCheckedChange = onKeepScreenOn,
+                        )
+
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(
+                            onClick = onResetAppearance,
+                            modifier = Modifier.align(Alignment.CenterHorizontally).heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, tint = chrome.accent, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.reader_reset_appearance), color = chrome.accent)
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ReaderSwitchRow(
+    chrome: ReaderChrome,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Switch) { onCheckedChange(!checked) }
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, color = chrome.onSurface, style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Medium))
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, color = chrome.onSurfaceVariant, style = TextStyle(fontSize = 12.sp))
+            }
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = chrome.accentOn,
+                checkedTrackColor = chrome.accent,
+                uncheckedThumbColor = chrome.onSurfaceVariant,
+                uncheckedTrackColor = chrome.surfaceVariant,
+            ),
+        )
     }
 }
 
@@ -964,15 +1255,27 @@ private fun SectionLabel(chrome: ReaderChrome, label: String) {
 
 @Composable
 private fun ThemeRow(chrome: ReaderChrome, selected: ReaderPalette, onPalette: (ReaderPalette) -> Unit) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         ReaderPalette.entries.forEach { option ->
-            ThemePreview(chrome, option, option == selected) { onPalette(option) }
+            ThemePreview(
+                chrome = chrome,
+                option = option,
+                selected = option == selected,
+                modifier = Modifier.weight(1f),
+                onClick = { onPalette(option) },
+            )
         }
     }
 }
 
 @Composable
-private fun ThemePreview(chrome: ReaderChrome, option: ReaderPalette, selected: Boolean, onClick: () -> Unit) {
+private fun ThemePreview(
+    chrome: ReaderChrome,
+    option: ReaderPalette,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val paper = readerPaper(option, highContrast = false)
     val label = stringResource(
         when (option) {
@@ -982,30 +1285,52 @@ private fun ThemePreview(chrome: ReaderChrome, option: ReaderPalette, selected: 
             ReaderPalette.AMOLED -> R.string.reader_theme_amoled_label
         },
     )
+    val shortName = stringResource(
+        when (option) {
+            ReaderPalette.LIGHT -> R.string.reader_theme_short_light
+            ReaderPalette.SEPIA -> R.string.reader_theme_short_sepia
+            ReaderPalette.DARK -> R.string.reader_theme_short_dark
+            ReaderPalette.AMOLED -> R.string.reader_theme_short_amoled
+        },
+    )
     val description = if (selected) "$label, ${stringResource(R.string.reader_selected)}" else label
-    Box(
-        Modifier
-            .size(56.dp)
+    Column(
+        modifier = modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(paper.background)
-            .border(
-                width = if (selected) 2.dp else 1.dp,
-                color = if (selected) chrome.accent else chrome.surfaceVariant,
-                shape = RoundedCornerShape(14.dp),
-            )
             .clickable(role = Role.RadioButton, onClick = onClick)
             .semantics { contentDescription = description },
-        contentAlignment = Alignment.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text("Aa", color = paper.foreground, style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold))
-        if (selected) {
-            Icon(
-                Icons.Filled.Check,
-                contentDescription = null,
-                tint = chrome.accent,
-                modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).size(16.dp),
-            )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(paper.background)
+                .border(
+                    width = if (selected) 2.dp else 1.dp,
+                    color = if (selected) chrome.accent else chrome.surfaceVariant,
+                    shape = RoundedCornerShape(14.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("Aa", color = paper.foreground, style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold))
+            if (selected) {
+                Icon(
+                    Icons.Filled.Check,
+                    contentDescription = null,
+                    tint = chrome.accent,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).size(15.dp),
+                )
+            }
         }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = shortName,
+            color = if (selected) chrome.accent else chrome.onSurfaceVariant,
+            style = TextStyle(fontSize = 12.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
+            maxLines = 1,
+        )
     }
 }
 
@@ -1015,17 +1340,17 @@ private fun TextSizeRow(chrome: ReaderChrome, fontSize: Float, onDelta: (Float) 
     val increaseLabel = stringResource(R.string.reader_font_increase)
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = { onDelta(-1f) }, modifier = Modifier.size(48.dp).semantics { contentDescription = decreaseLabel }) {
-            Text("A−", color = chrome.onSurface, style = TextStyle(fontSize = 18.sp))
+            Text("A−", color = chrome.onSurface, style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.Medium))
         }
         Text(
-            text = stringResource(R.string.font_size, fontSize.roundToInt()),
+            text = stringResource(R.string.reader_font_size_value, fontSize.roundToInt()),
             modifier = Modifier.weight(1f),
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             color = chrome.onSurface,
-            style = TextStyle(fontSize = 14.sp),
+            style = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Medium),
         )
         IconButton(onClick = { onDelta(1f) }, modifier = Modifier.size(48.dp).semantics { contentDescription = increaseLabel }) {
-            Text("A+", color = chrome.onSurface, style = TextStyle(fontSize = 18.sp))
+            Text("A+", color = chrome.onSurface, style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.Medium))
         }
     }
 }

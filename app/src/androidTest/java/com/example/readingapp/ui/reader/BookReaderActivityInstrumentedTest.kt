@@ -310,7 +310,7 @@ class BookReaderActivityInstrumentedTest {
     fun legacyEpubChapterAndOffsetRestoreThroughNativeNavigator() = runBlocking {
         val id = "epub-legacy-restore-it-${System.currentTimeMillis()}"
         val file = File(context.filesDir, "$id.epub")
-        createEpub(file)
+        createEpub(file, longChapterTwo = true)
         dao.put(Book(id, "Legacy EPUB fixture", "", file.absolutePath, "epub", currentPage = 1, readerOffset = .4f))
         try {
             val scenario = ActivityScenario.launch<BookReaderActivity>(
@@ -442,14 +442,19 @@ class BookReaderActivityInstrumentedTest {
         } finally { pdf.close() }
     }
 
-    private fun createEpub(file: File) {
+    private fun createEpub(file: File, longChapterTwo: Boolean = false) {
+        val extraParagraphs = if (longChapterTwo) {
+            (1..60).joinToString("") { idx ->
+                "<p>Paragraph $idx of chapter two with enough readable body text to span multiple viewport screens during scroll restoration.</p>"
+            }
+        } else ""
         ZipOutputStream(file.outputStream()).use { zip ->
             zip.putText("mimetype", "application/epub+zip", stored = true)
             zip.putText("META-INF/container.xml", """<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""")
             zip.putText("OEBPS/content.opf", """<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" prefix="rendition: http://www.idpf.org/vocab/rendition/#" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">reader-it</dc:identifier><dc:title>Reader fixture</dc:title><dc:language>es</dc:language><meta property="rendition:layout">reflowable</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="chapter1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="chapter2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>""")
             zip.putText("OEBPS/nav.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body><nav epub:type="toc"><ol><li><a href="chapter1.xhtml">Chapter One</a></li><li><a href="chapter2.xhtml">Chapter Two</a></li></ol></nav></body></html>""")
             zip.putText("OEBPS/chapter1.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter One</title></head><body><h1>Chapter One</h1><p>First fixture page content. <a id="note-link" href="chapter2.xhtml#note">Note</a></p></body></html>""")
-            zip.putText("OEBPS/chapter2.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter Two</title></head><body><h1>Chapter Two</h1><aside id="note"><p>Fixture note.</p></aside><p>Second fixture page content.</p></body></html>""")
+            zip.putText("OEBPS/chapter2.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter Two</title></head><body><h1>Chapter Two</h1><aside id="note"><p>Fixture note.</p></aside><p>Second fixture page content.</p>$extraParagraphs</body></html>""")
         }
     }
 

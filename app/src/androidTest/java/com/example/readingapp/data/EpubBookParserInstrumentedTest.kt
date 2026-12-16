@@ -78,6 +78,12 @@ class EpubBookParserInstrumentedTest {
                     renderer.openPage(0).use { renderedPage -> assertTrue(renderedPage.width > 0 && renderedPage.height > 0) }
                 }
             }
+
+            val coverPath = PdfCoverExtractor.extractFirstPageCover(pdf)
+            assertTrue("PDF first-page cover should be extracted", !coverPath.isNullOrBlank())
+            val coverFile = File(coverPath!!)
+            assertTrue("Extracted PDF cover file must exist and be non-empty", coverFile.isFile && coverFile.length() > 100L)
+            coverFile.delete()
         } finally {
             document.close()
             pdf.delete()
