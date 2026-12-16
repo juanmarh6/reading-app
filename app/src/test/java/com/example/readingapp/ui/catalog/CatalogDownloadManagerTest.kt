@@ -131,14 +131,31 @@ class CatalogDownloadManagerTest {
             val manager = CatalogDownloadManager(repo, managerScope) { _, _ -> importedBook }
             manager.start(sampleEdition, sampleLocation)
             awaitCondition { manager.taskFor(sampleEdition)?.status == CatalogDownloadStatus.FAILED }
+            assertEquals(CatalogDownloadPhase.FAILED, manager.taskFor(sampleEdition)?.phase)
 
-            manager.start(sampleEdition, sampleLocation)
+            manager.retry(CatalogDownloadManager.editionKey(sampleEdition.sourceId, sampleEdition.workId, sampleEdition.id))
             awaitCondition { manager.taskFor(sampleEdition)?.status == CatalogDownloadStatus.COMPLETED }
             assertEquals(2, attempts.get())
             assertEquals(importedBook, manager.taskFor(sampleEdition)?.importedBook)
+            assertEquals(CatalogDownloadPhase.COMPLETED, manager.taskFor(sampleEdition)?.phase)
+
+            val key = CatalogDownloadManager.editionKey(sampleEdition.sourceId, sampleEdition.workId, sampleEdition.id)
+            manager.dismissBanner(key)
+            assertEquals(true, manager.taskFor(sampleEdition)?.bannerDismissed)
+
+            manager.clearFinished()
+            assertNull(manager.taskFor(sampleEdition))
         } finally {
             managerScope.cancel()
         }
+    }
+
+    @Test
+    fun `formats bytes into human-readable B, KB and MB labels`() {
+        assertEquals("512 B", CatalogDownloadManager.formatBytes(512L))
+        assertEquals("10 KB", CatalogDownloadManager.formatBytes(10 * 1024L))
+        val mbLabel = CatalogDownloadManager.formatBytes(2L * 1024L * 1024L + 512L * 1024L)
+        assert(mbLabel.endsWith("MB") && mbLabel.startsWith("2")) { "Unexpected MB format: $mbLabel" }
     }
 
     private suspend fun awaitCondition(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {

@@ -363,4 +363,16 @@
     <string name="catalog_cancel_download">Cancelar descarga</string>
     <string name="catalog_downloading_banner_single">Descargando «%1$s»</string>
     <string name="catalog_downloading_banner_multi">Descargando %1$d libros…</string>
+    <string name="download_phase_connecting">Conectando con el servidor…</string>
+    <string name="download_phase_progress_known">%1$d%% · %2$s de %3$s</string>
+    <string name="download_phase_progress_unknown">Descargando · %1$s</string>
+    <string name="download_phase_importing">Preparando libro y portada…</string>
+    <string name="download_phase_completed">Listo en tu biblioteca</string>
+    <string name="download_phase_failed">No se pudo descargar</string>
+    <string name="download_sheet_title">Descargas</string>
+    <string name="download_multi_active">%1$d descargas en curso</string>
+    <string name="download_tap_details">Toca para ver detalles</string>
+    <string name="download_dismiss">Ocultar</string>
+    <string name="download_clear_finished">Limpiar completadas</string>
+    <string name="download_read_short">Leer</string>
 </resources>

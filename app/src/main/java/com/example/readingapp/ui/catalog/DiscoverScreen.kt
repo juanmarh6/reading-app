@@ -1269,20 +1269,21 @@ private fun CatalogEditionDetail(
                 }
                 Spacer(Modifier.height(12.dp))
                 val p = progress
-                val buttonText = when {
-                    importing && p != null && p > 0f -> stringResource(R.string.catalog_importing_percent, (p * 100f).toInt().coerceIn(1, 99))
-                    importing -> stringResource(R.string.catalog_importing)
-                    else -> stringResource(R.string.catalog_import)
+                val activeTask = downloadTask?.takeIf { it.status == CatalogDownloadStatus.DOWNLOADING }
+                val buttonText = if (activeTask != null) {
+                    downloadPhaseLabel(activeTask)
+                } else {
+                    stringResource(R.string.catalog_import)
                 }
                 Button(
                     onClick = { startImport() },
                     enabled = canImport,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                 ) {
-                    Text(buttonText, style = MaterialTheme.typography.titleSmall)
+                    Text(buttonText, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (importing) {
-                    if (p != null && p > 0f) {
+                if (activeTask != null) {
+                    if (p != null && p > 0f && activeTask.phase == CatalogDownloadPhase.DOWNLOADING) {
                         LinearProgressIndicator({ p }, Modifier.fillMaxWidth().padding(top = 10.dp).clip(CircleShape))
                     } else {
                         LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 10.dp).clip(CircleShape))

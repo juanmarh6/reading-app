@@ -54,10 +54,9 @@ import com.example.readingapp.data.catalog.IdentifierScheme
 import com.example.readingapp.data.catalog.LibgenCatalog
 import com.example.readingapp.data.catalog.LibgenDisclaimer
 import com.example.readingapp.ui.catalog.CatalogDownloadManager
-import com.example.readingapp.ui.catalog.CatalogDownloadStatus
-import com.example.readingapp.ui.catalog.CatalogDownloadTask
 import com.example.readingapp.ui.catalog.CatalogSearchStateHolder
 import com.example.readingapp.ui.catalog.DiscoverScreen
+import com.example.readingapp.ui.catalog.GlobalDownloadStatusBar
 import com.example.readingapp.R
 import com.example.readingapp.CatalogScreen
 import com.example.readingapp.ui.components.CoverBitmapCache
@@ -183,9 +182,6 @@ private fun AppRoot(
     val discoverSearchHolder = catalogVm.discoverSearchHolder
     val downloadManager = catalogVm.downloadManager
     val downloadTasks by downloadManager.tasks.collectAsState()
-    val activeDownloads = remember(downloadTasks) {
-        downloadTasks.values.filter { it.status == CatalogDownloadStatus.DOWNLOADING }
-    }
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val metadataStates = remember { mutableStateMapOf<String, MetadataUiState>() }
@@ -272,27 +268,40 @@ private fun AppRoot(
             !current.isbn.isNullOrBlank()
         val detailMetadataState = metadataStates[current.id]
             ?: if (hasSavedMetadata) MetadataUiState.AVAILABLE else MetadataUiState.IDLE
-        BookDetailScreen(
-            book = current,
-            metadataState = detailMetadataState,
-            onBack = { selected = null },
-            onOpen = { openReader(current) },
-            onSaved = { scope.launch { dao.setSaved(current.id, it) } },
-            onFinished = { scope.launch { dao.updateProgress(current.id, if (it) 1f else 0f) } },
-            onDelete = { deleteBook(current) },
-            onRetryMetadata = { enrichMetadata(current, service, dao, metadataStates, metadataJobs, scope) },
-        )
+        Box(Modifier.fillMaxSize()) {
+            BookDetailScreen(
+                book = current,
+                metadataState = detailMetadataState,
+                onBack = { selected = null },
+                onOpen = { openReader(current) },
+                onSaved = { scope.launch { dao.setSaved(current.id, it) } },
+                onFinished = { scope.launch { dao.updateProgress(current.id, if (it) 1f else 0f) } },
+                onDelete = { deleteBook(current) },
+                onRetryMetadata = { enrichMetadata(current, service, dao, metadataStates, metadataJobs, scope) },
+            )
+            GlobalDownloadStatusBar(
+                tasks = downloadTasks,
+                onReadNow = { openReader(it) },
+                onRetry = { downloadManager.retry(it) },
+                onCancel = { downloadManager.cancel(it) },
+                onDismissBanner = { downloadManager.dismissBanner(it) },
+                onClearFinished = { downloadManager.clearFinished() },
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
+            )
+        }
         return
     }
     val openPicker = { picker.launch(arrayOf("application/epub+zip", "application/pdf")) }
     Scaffold(snackbarHost = { SnackbarHost(snackbar) }, bottomBar = {
         Column {
-            if (activeDownloads.isNotEmpty()) {
-                ActiveDownloadsBanner(
-                    downloads = activeDownloads,
-                    onCancel = { key -> downloadManager.cancel(key) },
-                )
-            }
+            GlobalDownloadStatusBar(
+                tasks = downloadTasks,
+                onReadNow = { openReader(it) },
+                onRetry = { downloadManager.retry(it) },
+                onCancel = { downloadManager.cancel(it) },
+                onDismissBanner = { downloadManager.dismissBanner(it) },
+                onClearFinished = { downloadManager.clearFinished() },
+            )
             NavigationBar {
                 listOf(Destination.HOME to Icons.Filled.Home, Destination.LIBRARY to null,
                     Destination.DISCOVER to Icons.Filled.Search, Destination.SETTINGS to Icons.Filled.Settings).forEach { (route, icon) ->
@@ -365,66 +374,6 @@ private fun AppRoot(
                     onBack = { destination = Destination.HOME },
                     modifier = Modifier.padding(padding),
                     preferences = preferences,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ActiveDownloadsBanner(
-    downloads: List<CatalogDownloadTask>,
-    onCancel: (String) -> Unit,
-) {
-    val first = downloads.firstOrNull() ?: return
-    val progress = first.progress
-    val label = if (downloads.size == 1) {
-        val base = stringResource(R.string.catalog_downloading_banner_single, first.title.ifBlank { stringResource(R.string.untitled_book) })
-        if (progress != null && progress > 0f) "$base · ${(progress * 100f).toInt().coerceIn(1, 99)}%" else base
-    } else {
-        stringResource(R.string.catalog_downloading_banner_multi, downloads.size)
-    }
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        tonalElevation = 2.dp,
-    ) {
-        Column(Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (downloads.size == 1) {
-                    IconButton(
-                        onClick = { onCancel(first.key) },
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            Icons.Filled.Close,
-                            contentDescription = stringResource(R.string.catalog_cancel_download),
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
-            if (downloads.size == 1 && progress != null && progress > 0f) {
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
-                )
-            } else {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth().height(3.dp),
                 )
             }
         }
