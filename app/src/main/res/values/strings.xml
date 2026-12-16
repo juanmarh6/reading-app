@@ -351,7 +351,7 @@
     <string name="settings_continuous_scroll_desc">Desliza verticalmente en lugar de pasar página.</string>
     <string name="settings_justified_desc">Alinea el texto en ambos márgenes.</string>
     <string name="settings_about_local_note">Todos tus libros, marcadores y progreso se guardan únicamente en este dispositivo.</string>
-    <string name="settings_version_label">Versión 1.0</string>
+    <string name="settings_version_label">Versión %1$s</string>
     <string name="catalog_searching">Buscando libros…</string>
     <string name="catalog_loading_details">Cargando detalles…</string>
     <string name="catalog_importing_percent">Descargando… %1$d%%</string>
