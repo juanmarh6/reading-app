@@ -44,6 +44,7 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -266,6 +267,10 @@ internal fun ReaderOverlay(
     searchResults: List<Locator>,
     searchInProgress: Boolean,
     appearance: ReaderAppearanceState,
+    teleprompterStatus: TeleprompterStatus,
+    teleprompterConfig: TeleprompterConfig,
+    teleprompterSettingsOpen: Boolean,
+    teleprompterHint: String?,
     onToggleControls: () -> Unit,
     onClosePanel: () -> Unit,
     onBack: () -> Unit,
@@ -276,6 +281,16 @@ internal fun ReaderOverlay(
     onStepForward: () -> Unit,
     onOpenNavigation: (ReaderNavTab) -> Unit,
     onOpenAppearance: () -> Unit,
+    onToggleTeleprompter: () -> Unit,
+    onTeleprompterTogglePlayPause: () -> Unit,
+    onTeleprompterSpeedLive: (Float) -> Unit,
+    onTeleprompterSpeedCommit: (Float) -> Unit,
+    onTeleprompterSpeedStep: (Int) -> Unit,
+    onTeleprompterTapToPause: (Boolean) -> Unit,
+    onTeleprompterSwipeToResume: (Boolean) -> Unit,
+    onTeleprompterGuide: (Boolean) -> Unit,
+    onTeleprompterToggleSettings: (Boolean) -> Unit,
+    onTeleprompterExit: () -> Unit,
     onNavTab: (ReaderNavTab) -> Unit,
     onBookmark: () -> Unit,
     onOpenBookmark: (String) -> Unit,
@@ -344,6 +359,25 @@ internal fun ReaderOverlay(
         }
 
         if (status == ReaderStatus.Ready) {
+            TeleprompterOverlayLayer(
+                status = teleprompterStatus,
+                config = teleprompterConfig,
+                chrome = chrome,
+                reduceMotion = reduceMotion,
+                controlsVisible = controlsVisible,
+                panelOpen = panel != ReaderPanel.None,
+                settingsOpen = teleprompterSettingsOpen,
+                statusHint = teleprompterHint,
+                onTogglePlayPause = onTeleprompterTogglePlayPause,
+                onSpeedLiveChange = onTeleprompterSpeedLive,
+                onSpeedCommit = onTeleprompterSpeedCommit,
+                onSpeedStep = onTeleprompterSpeedStep,
+                onTapToPauseChange = onTeleprompterTapToPause,
+                onSwipeToResumeChange = onTeleprompterSwipeToResume,
+                onGuideEnabledChange = onTeleprompterGuide,
+                onToggleSettings = onTeleprompterToggleSettings,
+                onExit = onTeleprompterExit,
+            )
             AnimatedVisibility(visible = controlsVisible, enter = enter, exit = exit, modifier = Modifier.align(Alignment.TopCenter)) {
                 ReaderTopBar(
                     title = title,
@@ -416,11 +450,13 @@ internal fun ReaderOverlay(
                         canScrubProgress = canScrubProgress,
                         canBookmark = canBookmark,
                         isBookmarked = isCurrentBookmarked,
+                        teleprompterActive = teleprompterStatus != TeleprompterStatus.Off,
                         onScrubProgress = onScrubProgress,
                         onStepBackward = onStepBackward,
                         onStepForward = onStepForward,
                         onOpenNavigation = onOpenNavigation,
                         onOpenAppearance = onOpenAppearance,
+                        onToggleTeleprompter = onToggleTeleprompter,
                         onBookmark = onBookmark,
                     )
                 }
@@ -529,11 +565,13 @@ private fun ReaderControlShelf(
     canScrubProgress: Boolean,
     canBookmark: Boolean,
     isBookmarked: Boolean,
+    teleprompterActive: Boolean,
     onScrubProgress: (Float) -> Unit,
     onStepBackward: () -> Unit,
     onStepForward: () -> Unit,
     onOpenNavigation: (ReaderNavTab) -> Unit,
     onOpenAppearance: () -> Unit,
+    onToggleTeleprompter: () -> Unit,
     onBookmark: () -> Unit,
 ) {
     val baseProgress = if (isPdf && pdfPageCount > 1) {
@@ -608,7 +646,7 @@ private fun ReaderControlShelf(
                     )
                 }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 ShelfAction(
                     modifier = Modifier.weight(1f),
                     chrome = chrome,
@@ -622,6 +660,20 @@ private fun ReaderControlShelf(
                     label = stringResource(R.string.reader_action_search),
                     icon = { Icon(Icons.Filled.Search, contentDescription = null, tint = chrome.onSurface) },
                     onClick = { onOpenNavigation(ReaderNavTab.Search) },
+                )
+                ShelfAction(
+                    modifier = Modifier.weight(1f),
+                    chrome = chrome,
+                    label = stringResource(R.string.reader_action_teleprompter),
+                    icon = {
+                        Icon(
+                            Icons.Filled.PlayArrow,
+                            contentDescription = null,
+                            tint = if (teleprompterActive) chrome.accent else chrome.onSurface,
+                        )
+                    },
+                    highlighted = teleprompterActive,
+                    onClick = onToggleTeleprompter,
                 )
                 ShelfAction(
                     modifier = Modifier.weight(1f),
@@ -661,6 +713,7 @@ private fun ShelfAction(
     icon: @Composable () -> Unit,
     onClick: () -> Unit,
     enabled: Boolean = true,
+    highlighted: Boolean = false,
 ) {
     Column(
         modifier
@@ -676,8 +729,12 @@ private fun ShelfAction(
             text = label,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            color = if (enabled) chrome.onSurface else chrome.onSurfaceVariant.copy(alpha = 0.5f),
-            style = TextStyle(fontSize = 12.sp),
+            color = when {
+                !enabled -> chrome.onSurfaceVariant.copy(alpha = 0.5f)
+                highlighted -> chrome.accent
+                else -> chrome.onSurface
+            },
+            style = TextStyle(fontSize = 11.sp, fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Normal),
         )
     }
 }
