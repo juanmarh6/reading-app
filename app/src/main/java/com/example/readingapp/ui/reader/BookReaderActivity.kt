@@ -1675,6 +1675,7 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
     private var previousSpan = 0f
     private var dragTracking = false
     private var dragCaptured = false
+    private var verticalSwipeBlocked = false
     private var dragDirection = PageTurnDirection.FORWARD
     private var dragDownX = 0f
     private var dragDownY = 0f
@@ -1712,6 +1713,7 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             doubleTapCaptured = shouldCaptureTeleprompterDoubleTap?.invoke(event) == true
             dragCaptured = false
+            verticalSwipeBlocked = false
             dragTracking = !doubleTapCaptured && pageTurnEnabled?.invoke() == true
             dragDownX = event.x
             dragDownY = event.y
@@ -1738,12 +1740,21 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
         if (dragTracking && !pinchCaptured) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_MOVE -> {
+                    if (verticalSwipeBlocked) {
+                        return true
+                    }
                     if (!dragCaptured && event.pointerCount == 1) {
                         val dx = event.x - dragDownX
                         val dy = event.y - dragDownY
-                        // Trigger before Readium/PDFView's own touchSlop and allow diagonal corner drags
-                        // so paged mode never accidentally falls back to a flat native swipe.
-                        if (abs(dx) > pageDragTriggerSlop && abs(dx) > abs(dy) * 0.55f) {
+                        // In paged mode, block vertical swipes so swiping up/down never turns pages.
+                        if (abs(dy) > pageDragTriggerSlop && abs(dy) > abs(dx) * 1.35f) {
+                            verticalSwipeBlocked = true
+                            val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                            try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+                            return true
+                        }
+                        // Trigger before Readium/PDFView's own touchSlop on horizontal and 45° corner drags.
+                        if (abs(dx) > pageDragTriggerSlop && abs(dx) > abs(dy) * 0.85f) {
                             val dir = if (dx < 0f) PageTurnDirection.FORWARD else PageTurnDirection.BACKWARD
                             if (onPageTurnBegin?.invoke(dir, dragDownX, dragDownY, event.x, event.y) == true) {
                                 dragCaptured = true
@@ -1771,6 +1782,10 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     dragTracking = false
+                    if (verticalSwipeBlocked) {
+                        verticalSwipeBlocked = false
+                        return true
+                    }
                     if (dragCaptured) {
                         dragCaptured = false
                         val totalDx = event.x - dragDownX
