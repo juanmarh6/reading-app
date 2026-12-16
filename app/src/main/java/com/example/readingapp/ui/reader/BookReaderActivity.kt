@@ -2,7 +2,11 @@ package com.example.readingapp.ui.reader
 
 import android.content.pm.ActivityInfo
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
@@ -34,6 +38,7 @@ import com.example.readingapp.readiumProgress
 import com.github.barteksc.pdfviewer.PDFView
 import org.readium.adapters.pdfium.document.PdfiumDocumentFactory
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -105,6 +110,18 @@ class BookReaderActivity : FragmentActivity() {
     private var searchInProgress by mutableStateOf(false)
     private var bookmarkItems by mutableStateOf<List<ReaderBookmark>>(emptyList())
     private var bookmarkFeedback by mutableStateOf<String?>(null)
+    private var teleprompterStatus by mutableStateOf(TeleprompterStatus.Off)
+    private var teleprompterConfig by mutableStateOf(TeleprompterConfig())
+    private var teleprompterSettingsOpen by mutableStateOf(false)
+    private var teleprompterHint by mutableStateOf<String?>(null)
+    private var teleprompterHintJob: Job? = null
+    private var lastTeleprompterTapConsumedMs = 0L
+    private val pixelStepAccumulator = PixelStepAccumulator()
+    private var chapterBottomStallMs = 0L
+    private var pdfTileRefreshAccumMs = 0L
+    private var pdfBottomStallMs = 0L
+    private lateinit var teleprompterDriver: TeleprompterScrollDriver
+    private lateinit var teleprompterGestures: TeleprompterGestureClassifier
     private var pdfTocLinks by mutableStateOf<List<Link>>(emptyList())
     private var reduceMotion by mutableStateOf(false)
     private var previousOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -132,12 +149,31 @@ class BookReaderActivity : FragmentActivity() {
         activeBookId = bookId
 
         host = FrameLayout(this)
-        navigatorContainer = PinchGestureContainer(this).apply { id = View.generateViewId() }
+        val density = resources.displayMetrics.density
+        teleprompterGestures = TeleprompterGestureClassifier(
+            touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop.toFloat(),
+            resumeSwipeThresholdPx = TeleprompterMath.RESUME_SWIPE_THRESHOLD_DP * density,
+        )
+        teleprompterDriver = TeleprompterScrollDriver(
+            density = density,
+            speedDpPerSec = { teleprompterConfig.speedDpPerSec },
+            reduceMotion = { reduceMotion },
+            onScrollDelta = ::performTeleprompterScrollStep,
+        )
+        navigatorContainer = PinchGestureContainer(this).apply {
+            id = View.generateViewId()
+            setTeleprompterTouchListener(::handleTeleprompterTouchEvent)
+        }
         host.addView(navigatorContainer, FrameLayout.LayoutParams(-1, -1))
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
                     panel != ReaderPanel.None -> closePanel()
+                    teleprompterSettingsOpen -> {
+                        teleprompterSettingsOpen = false
+                        syncTeleprompterDriver()
+                    }
+                    teleprompterStatus != TeleprompterStatus.Off -> exitTeleprompter()
                     else -> {
                         val previousLocator = locatorHistory.pop()
                         when {
@@ -145,6 +181,7 @@ class BookReaderActivity : FragmentActivity() {
                             controlsVisible -> {
                                 controlsVisible = false
                                 syncOverlayVisibility()
+                                syncTeleprompterDriver()
                             }
                             else -> finish()
                         }
@@ -226,7 +263,15 @@ class BookReaderActivity : FragmentActivity() {
                             pdfNightMode = selectedPdfNightMode,
                             pdfHorizontal = selectedPdfHorizontal,
                         ),
-                        onToggleControls = { controlsVisible = !controlsVisible; syncOverlayVisibility() },
+                        teleprompterStatus = teleprompterStatus,
+                        teleprompterConfig = teleprompterConfig,
+                        teleprompterSettingsOpen = teleprompterSettingsOpen,
+                        teleprompterHint = teleprompterHint,
+                        onToggleControls = {
+                            controlsVisible = !controlsVisible
+                            syncOverlayVisibility()
+                            syncTeleprompterDriver()
+                        },
                         onClosePanel = { closePanel() },
                         onBack = { finish() },
                         onRetry = {
@@ -239,8 +284,56 @@ class BookReaderActivity : FragmentActivity() {
                         onScrubProgress = { fraction -> scrubToProgress(fraction) },
                         onStepBackward = { stepBackward() },
                         onStepForward = { stepForward() },
-                        onOpenNavigation = { tab -> navigationTab = tab; panel = ReaderPanel.Navigation; invalidateSearch() },
-                        onOpenAppearance = { panel = ReaderPanel.Appearance; invalidateSearch() },
+                        onOpenNavigation = { tab ->
+                            navigationTab = tab
+                            panel = ReaderPanel.Navigation
+                            teleprompterSettingsOpen = false
+                            invalidateSearch()
+                            syncTeleprompterDriver()
+                        },
+                        onOpenAppearance = {
+                            panel = ReaderPanel.Appearance
+                            teleprompterSettingsOpen = false
+                            invalidateSearch()
+                            syncTeleprompterDriver()
+                        },
+                        onToggleTeleprompter = { toggleTeleprompterFromShelf() },
+                        onTeleprompterTogglePlayPause = {
+                            if (teleprompterStatus == TeleprompterStatus.Playing) {
+                                pauseTeleprompter(haptic = true)
+                            } else {
+                                resumeTeleprompter(haptic = true)
+                            }
+                        },
+                        onTeleprompterSpeedLive = { speed ->
+                            teleprompterConfig = teleprompterConfig.copy(speedDpPerSec = TeleprompterMath.clampSpeed(speed))
+                        },
+                        onTeleprompterSpeedCommit = { speed ->
+                            val clamped = TeleprompterMath.clampSpeed(speed)
+                            teleprompterConfig = teleprompterConfig.copy(speedDpPerSec = clamped)
+                            lifecycleScope.launch { preferences.setTeleprompterSpeed(clamped) }
+                        },
+                        onTeleprompterSpeedStep = { deltaSteps ->
+                            val next = TeleprompterMath.stepSpeed(teleprompterConfig.speedDpPerSec, deltaSteps)
+                            teleprompterConfig = teleprompterConfig.copy(speedDpPerSec = next)
+                            lifecycleScope.launch { preferences.setTeleprompterSpeed(next) }
+                        },
+                        onTeleprompterTapToPause = { enabled ->
+                            teleprompterConfig = teleprompterConfig.copy(tapToPause = enabled)
+                            lifecycleScope.launch { preferences.setTeleprompterTapToPause(enabled) }
+                        },
+                        onTeleprompterSwipeToResume = { enabled ->
+                            teleprompterConfig = teleprompterConfig.copy(swipeToResume = enabled)
+                            lifecycleScope.launch { preferences.setTeleprompterSwipeToResume(enabled) }
+                        },
+                        onTeleprompterGuide = { enabled ->
+                            teleprompterConfig = teleprompterConfig.copy(guideEnabled = enabled)
+                            lifecycleScope.launch { preferences.setTeleprompterGuideEnabled(enabled) }
+                        },
+                        onTeleprompterToggleSettings = { open ->
+                            teleprompterSettingsOpen = open
+                        },
+                        onTeleprompterExit = { exitTeleprompter() },
                         onNavTab = { tab -> navigationTab = tab; if (tab == ReaderNavTab.Search) invalidateSearch() },
                         onBookmark = { toggleCurrentBookmark() },
                         onOpenBookmark = { json ->
@@ -339,14 +432,19 @@ class BookReaderActivity : FragmentActivity() {
         selectedPdfHorizontal = snapshot.pdfHorizontal
         highContrast = snapshot.highContrast
         reduceMotion = snapshot.reduceMotion
+        teleprompterConfig = TeleprompterConfig(
+            speedDpPerSec = snapshot.teleprompterSpeedDpPerSec,
+            tapToPause = snapshot.teleprompterTapToPause,
+            swipeToResume = snapshot.teleprompterSwipeToResume,
+            guideEnabled = snapshot.teleprompterGuideEnabled,
+        )
 
         requestedOrientation = when (snapshot.readerOrientation) {
             "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             "landscape" -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
             else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
-        if (snapshot.keepScreenAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        syncKeepScreenOn()
 
         // Apply live EPUB preference updates only when they differ from what was already submitted.
         val activeEpub = epubFragment
@@ -426,10 +524,17 @@ class BookReaderActivity : FragmentActivity() {
                     }
 
                     override fun onTap(point: android.graphics.PointF): Boolean {
+                        if (SystemClock.uptimeMillis() - lastTeleprompterTapConsumedMs < 400L) {
+                            return true
+                        }
                         val width = navigatorContainer.width.toFloat().coerceAtLeast(1f)
                         if (point.x < width * .2f) navigator?.goBackward(true) {}
                         else if (point.x > width * .8f) navigator?.goForward(true) {}
-                        else { controlsVisible = !controlsVisible; syncOverlayVisibility() }
+                        else {
+                            controlsVisible = !controlsVisible
+                            syncOverlayVisibility()
+                            syncTeleprompterDriver()
+                        }
                         return true
                     }
                 },
@@ -519,8 +624,15 @@ class BookReaderActivity : FragmentActivity() {
                 }
             }
             .onTap { event ->
+                if (SystemClock.uptimeMillis() - lastTeleprompterTapConsumedMs < 400L) {
+                    return@onTap true
+                }
                 val fraction = event.x / view.width.coerceAtLeast(1).toFloat()
-                if (fraction in .2f.. .8f) { controlsVisible = !controlsVisible; syncOverlayVisibility() }
+                if (fraction in .2f.. .8f) {
+                    controlsVisible = !controlsVisible
+                    syncOverlayVisibility()
+                    syncTeleprompterDriver()
+                }
                 else if (fraction < .2f) view.jumpTo((view.currentPage - 1).coerceAtLeast(0))
                 else view.jumpTo((view.currentPage + 1).coerceAtMost(view.pageCount - 1))
                 true
@@ -742,6 +854,7 @@ class BookReaderActivity : FragmentActivity() {
     private fun closePanel() {
         panel = ReaderPanel.None
         invalidateSearch()
+        syncTeleprompterDriver()
     }
 
     private fun invalidateSearch() {
@@ -751,9 +864,235 @@ class BookReaderActivity : FragmentActivity() {
         searchInProgress = false
     }
 
+    private fun syncKeepScreenOn() {
+        val keepAwake = selectedKeepScreenOn || teleprompterStatus == TeleprompterStatus.Playing
+        if (keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
     private fun syncOverlayVisibility() {
-        val hidden = status == ReaderStatus.Ready && !controlsVisible && panel == ReaderPanel.None && locatorHistorySize == 0
+        val hidden = status == ReaderStatus.Ready &&
+            !controlsVisible &&
+            panel == ReaderPanel.None &&
+            locatorHistorySize == 0 &&
+            teleprompterStatus == TeleprompterStatus.Off
         overlayView?.visibility = if (hidden) View.GONE else View.VISIBLE
+    }
+
+    private fun toggleTeleprompterFromShelf() {
+        if (teleprompterStatus != TeleprompterStatus.Off) {
+            exitTeleprompter()
+            return
+        }
+        val isPdf = book?.format.equals("pdf", ignoreCase = true)
+        var switchedToScroll = false
+        if (isPdf && selectedPdfHorizontal) {
+            switchedToScroll = true
+            lifecycleScope.launch { preferences.setPdfHorizontal(false) }
+        } else if (!isPdf && supportsReflowPrefs && !selectedContinuousScroll) {
+            switchedToScroll = true
+            lifecycleScope.launch { preferences.setContinuousScroll(true) }
+        }
+        controlsVisible = false
+        panel = ReaderPanel.None
+        teleprompterSettingsOpen = false
+        pixelStepAccumulator.reset()
+        chapterBottomStallMs = if (switchedToScroll) -600L else 0L
+        pdfTileRefreshAccumMs = 0L
+        pdfBottomStallMs = if (switchedToScroll) -600L else 0L
+        teleprompterStatus = TeleprompterStatus.Playing
+        if (switchedToScroll) {
+            showTeleprompterHint(getString(R.string.teleprompter_status_scroll_switched))
+        }
+        syncOverlayVisibility()
+        syncKeepScreenOn()
+        syncTeleprompterDriver()
+        performSubtleHaptic()
+    }
+
+    private fun pauseTeleprompter(haptic: Boolean, hint: String? = null) {
+        if (teleprompterStatus == TeleprompterStatus.Off) return
+        teleprompterStatus = TeleprompterStatus.Paused
+        teleprompterDriver.stop()
+        if (hint != null) showTeleprompterHint(hint, durationMs = 3_600L)
+        syncKeepScreenOn()
+        syncOverlayVisibility()
+        if (haptic) performSubtleHaptic()
+    }
+
+    private fun resumeTeleprompter(haptic: Boolean) {
+        if (teleprompterStatus == TeleprompterStatus.Off) return
+        teleprompterHintJob?.cancel()
+        teleprompterHint = null
+        pixelStepAccumulator.reset()
+        chapterBottomStallMs = 0L
+        pdfBottomStallMs = 0L
+        teleprompterStatus = TeleprompterStatus.Playing
+        syncKeepScreenOn()
+        syncOverlayVisibility()
+        syncTeleprompterDriver()
+        if (haptic) performSubtleHaptic()
+    }
+
+    private fun exitTeleprompter() {
+        teleprompterStatus = TeleprompterStatus.Off
+        teleprompterSettingsOpen = false
+        teleprompterHintJob?.cancel()
+        teleprompterHint = null
+        teleprompterDriver.stop()
+        teleprompterGestures.reset()
+        pixelStepAccumulator.reset()
+        chapterBottomStallMs = 0L
+        pdfBottomStallMs = 0L
+        syncKeepScreenOn()
+        syncOverlayVisibility()
+    }
+
+    private fun syncTeleprompterDriver() {
+        val shouldScroll = status == ReaderStatus.Ready &&
+            teleprompterStatus == TeleprompterStatus.Playing &&
+            !controlsVisible &&
+            panel == ReaderPanel.None
+        if (shouldScroll) {
+            teleprompterDriver.start()
+        } else {
+            teleprompterDriver.stop()
+        }
+    }
+
+    private fun showTeleprompterHint(message: String, durationMs: Long = 2_800L) {
+        teleprompterHintJob?.cancel()
+        teleprompterHint = message
+        teleprompterHintJob = lifecycleScope.launch {
+            delay(durationMs)
+            teleprompterHint = null
+        }
+    }
+
+    private fun performSubtleHaptic() {
+        runCatching {
+            navigatorContainer.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    private fun handleTeleprompterTouchEvent(event: MotionEvent) {
+        if (status != ReaderStatus.Ready ||
+            teleprompterStatus == TeleprompterStatus.Off ||
+            controlsVisible ||
+            panel != ReaderPanel.None
+        ) {
+            return
+        }
+        val effect = when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> teleprompterGestures.onDown(
+                x = event.x,
+                y = event.y,
+                uptimeMs = event.eventTime,
+                status = teleprompterStatus,
+            )
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                teleprompterGestures.onMultiTouch()
+                TeleprompterGestureEffect.None
+            }
+            MotionEvent.ACTION_MOVE -> {
+                teleprompterGestures.onMove(event.x, event.y)
+                TeleprompterGestureEffect.None
+            }
+            MotionEvent.ACTION_UP -> teleprompterGestures.onUp(
+                x = event.x,
+                y = event.y,
+                uptimeMs = event.eventTime,
+                config = teleprompterConfig,
+            )
+            MotionEvent.ACTION_CANCEL -> teleprompterGestures.onCancel()
+            else -> TeleprompterGestureEffect.None
+        }
+        when (effect) {
+            TeleprompterGestureEffect.None -> Unit
+            TeleprompterGestureEffect.SuspendScroll -> teleprompterDriver.setTouchSuspended(true)
+            TeleprompterGestureEffect.ReleaseSuspend -> teleprompterDriver.setTouchSuspended(false)
+            TeleprompterGestureEffect.PauseByTap -> {
+                lastTeleprompterTapConsumedMs = SystemClock.uptimeMillis()
+                pauseTeleprompter(haptic = true)
+            }
+            TeleprompterGestureEffect.PauseByRewindDrag -> pauseTeleprompter(haptic = false)
+            TeleprompterGestureEffect.ResumeBySwipe -> resumeTeleprompter(haptic = true)
+        }
+    }
+
+    private fun performTeleprompterScrollStep(deltaPx: Float, dtMs: Long) {
+        val currentBook = book ?: return
+        if (currentBook.format.equals("pdf", ignoreCase = true)) {
+            val view = pdfView ?: return
+            if (!view.isSwipeVertical || view.pageCount <= 0) return
+            val beforeY = view.currentYOffset
+            view.moveRelativeTo(0f, -deltaPx)
+            pdfTileRefreshAccumMs += dtMs
+            if (pdfTileRefreshAccumMs >= 180L) {
+                pdfTileRefreshAccumMs = 0L
+                view.loadPages()
+                val trackedPage = view.getPageAtPositionOffset(view.positionOffset).coerceIn(0, (view.pageCount - 1).coerceAtLeast(0))
+                if (trackedPage != pdfPage) {
+                    pdfPage = trackedPage
+                    val progression = trackedPage.toDouble() / (view.pageCount - 1).coerceAtLeast(1)
+                    val locator = Locator(
+                        href = File(currentBook.filePath).name,
+                        type = "application/pdf",
+                        title = currentBook.title,
+                        locations = Locator.Locations(
+                            fragments = listOf("page=${trackedPage + 1}"),
+                            totalProgression = progression,
+                        ),
+                    )
+                    currentLocator = locator
+                    saveLocatorDebounced(currentBook, locator)
+                }
+            }
+            val stuckAtEnd = view.positionOffset >= 0.999f || (abs(view.currentYOffset - beforeY) < 0.01f && deltaPx > 0.5f)
+            if (stuckAtEnd) {
+                pdfBottomStallMs += dtMs
+                if (pdfBottomStallMs >= 450L) {
+                    pdfBottomStallMs = 0L
+                    view.loadPages()
+                    pauseTeleprompter(haptic = true, hint = getString(R.string.teleprompter_status_book_end))
+                }
+            } else {
+                pdfBottomStallMs = 0L
+            }
+            return
+        }
+
+        val webView = findActiveEpubWebView(navigatorContainer) ?: return
+        val stepPx = pixelStepAccumulator.advance(deltaPx)
+        if (stepPx <= 0) return
+        if (webView.canScrollVertically(1)) {
+            val beforeScrollY = webView.scrollY
+            webView.scrollBy(0, stepPx)
+            if (webView.scrollY > beforeScrollY) {
+                chapterBottomStallMs = 0L
+            } else {
+                handleEpubChapterEnd(dtMs)
+            }
+        } else {
+            handleEpubChapterEnd(dtMs)
+        }
+    }
+
+    private fun handleEpubChapterEnd(dtMs: Long) {
+        chapterBottomStallMs += dtMs
+        if (chapterBottomStallMs < 750L) return
+        val pub = publication
+        val href = currentLocator?.href
+        val idx = pub?.readingOrder?.indexOfFirst { it.href == href } ?: -1
+        if (pub != null && idx in 0 until pub.readingOrder.lastIndex) {
+            chapterBottomStallMs = 0L
+            pixelStepAccumulator.reset()
+            navigator?.goForward(animated = false) {}
+            teleprompterDriver.resetRamp()
+        } else {
+            chapterBottomStallMs = 0L
+            pauseTeleprompter(haptic = true, hint = getString(R.string.teleprompter_status_book_end))
+        }
     }
 
     private fun goToLocator(locator: Locator, addToHistory: Boolean = true) {
@@ -835,6 +1174,13 @@ class BookReaderActivity : FragmentActivity() {
         }
     }
 
+    override fun onPause() {
+        if (teleprompterStatus == TeleprompterStatus.Playing) {
+            pauseTeleprompter(haptic = false)
+        }
+        super.onPause()
+    }
+
     override fun onStop() {
         flushPendingPinchFontSize()
         val pendingSave = saveJob
@@ -856,6 +1202,8 @@ class BookReaderActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        if (::teleprompterDriver.isInitialized) teleprompterDriver.stop()
+        teleprompterHintJob?.cancel()
         saveJob?.cancel()
         searchJob?.cancel()
         pinchPersistJob?.cancel()
@@ -886,6 +1234,7 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
     private var pinchEnabled: (() -> Boolean)? = null
     private var onScale: ((Float) -> Unit)? = null
     private var onScaleEnd: (() -> Unit)? = null
+    private var teleprompterTouchListener: ((MotionEvent) -> Unit)? = null
     private var pinchCaptured = false
     private var previousSpan = 0f
 
@@ -895,7 +1244,12 @@ internal class PinchGestureContainer(context: android.content.Context) : FrameLa
         this.onScaleEnd = onScaleEnd
     }
 
+    fun setTeleprompterTouchListener(listener: ((MotionEvent) -> Unit)?) {
+        teleprompterTouchListener = listener
+    }
+
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        teleprompterTouchListener?.invoke(event)
         if (pinchEnabled?.invoke() == true && onScale != null) {
             if (event.actionMasked == android.view.MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
                 pinchCaptured = true

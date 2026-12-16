@@ -430,6 +430,56 @@ class BookReaderActivityInstrumentedTest {
         } finally { dao.deleteById(id); file.delete() }
     }
 
+    @Test
+    fun epubTeleprompterAutoScrollsPausesOnTapAndResumesOnLightSwipe() = runBlocking {
+        val id = "epub-teleprompter-it-${System.currentTimeMillis()}"
+        val file = File(context.filesDir, "$id.epub")
+        createEpub(file, longChapterOne = true)
+        dao.put(Book(id, "Teleprompter EPUB fixture", "", file.absolutePath, "epub"))
+        try {
+            val scenario = ActivityScenario.launch<BookReaderActivity>(
+                Intent(context, BookReaderActivity::class.java).putExtra(BookReaderActivity.EXTRA_BOOK_ID, id)
+            )
+            try {
+                val fragment = awaitFragment(scenario)
+                val webView = awaitReadyEpubWebView(scenario, fragment, "chapter1")
+                val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+
+                // Reveal reader controls and activate Teleprompter ("Auto")
+                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                awaitView<ComposeView>(scenario) { it is ComposeView && it.visibility == View.VISIBLE }
+                val autoLabel = context.getString(com.example.readingapp.R.string.reader_action_teleprompter)
+                waitFor { device.findObject(By.text(autoLabel)) != null }
+                device.findObject(By.text(autoLabel)).click()
+
+                // Verify WebView scrolls automatically
+                val startScrollY = viewValue { webView.scrollY }
+                waitFor { viewValue { webView.scrollY } > startScrollY + 40 }
+
+                // Tap screen once -> should pause immediately and show paused hint
+                dispatchTapThroughWindow(scenario, webView, .5f, .5f)
+                val pausedHint = context.getString(com.example.readingapp.R.string.teleprompter_status_paused_swipe)
+                waitFor { device.findObject(By.text(pausedHint)) != null }
+                val pausedScrollY = viewValue { webView.scrollY }
+                Thread.sleep(350)
+                val settledScrollY = viewValue { webView.scrollY }
+                assertTrue("Expected teleprompter to remain paused (before=$pausedScrollY, after=$settledScrollY)",
+                    kotlin.math.abs(settledScrollY - pausedScrollY) <= 4)
+
+                // Light upward swipe (~12% of screen height) -> should resume auto-scrolling
+                dispatchGestureThroughWindow(scenario, webView, .5f, .62f, .5f, .48f)
+                val afterSwipeScrollY = viewValue { webView.scrollY }
+                waitFor { viewValue { webView.scrollY } > afterSwipeScrollY + 40 }
+                scenario.close()
+            } finally {
+                runCatching { scenario.close() }
+            }
+        } finally {
+            dao.deleteById(id)
+            file.delete()
+        }
+    }
+
     private fun createPdf(file: File, pageCount: Int = 2) {
         val pdf = PdfDocument()
         try {
@@ -442,7 +492,12 @@ class BookReaderActivityInstrumentedTest {
         } finally { pdf.close() }
     }
 
-    private fun createEpub(file: File, longChapterTwo: Boolean = false) {
+    private fun createEpub(file: File, longChapterTwo: Boolean = false, longChapterOne: Boolean = false) {
+        val extraChapterOne = if (longChapterOne) {
+            (1..60).joinToString("") { idx ->
+                "<p>Paragraph $idx of chapter one with enough readable body text to span multiple viewport screens for teleprompter verification.</p>"
+            }
+        } else ""
         val extraParagraphs = if (longChapterTwo) {
             (1..60).joinToString("") { idx ->
                 "<p>Paragraph $idx of chapter two with enough readable body text to span multiple viewport screens during scroll restoration.</p>"
@@ -453,7 +508,7 @@ class BookReaderActivityInstrumentedTest {
             zip.putText("META-INF/container.xml", """<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""")
             zip.putText("OEBPS/content.opf", """<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" prefix="rendition: http://www.idpf.org/vocab/rendition/#" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">reader-it</dc:identifier><dc:title>Reader fixture</dc:title><dc:language>es</dc:language><meta property="rendition:layout">reflowable</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="chapter1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="chapter2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>""")
             zip.putText("OEBPS/nav.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body><nav epub:type="toc"><ol><li><a href="chapter1.xhtml">Chapter One</a></li><li><a href="chapter2.xhtml">Chapter Two</a></li></ol></nav></body></html>""")
-            zip.putText("OEBPS/chapter1.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter One</title></head><body><h1>Chapter One</h1><p>First fixture page content. <a id="note-link" href="chapter2.xhtml#note">Note</a></p></body></html>""")
+            zip.putText("OEBPS/chapter1.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter One</title></head><body><h1>Chapter One</h1><p>First fixture page content. <a id="note-link" href="chapter2.xhtml#note">Note</a></p>$extraChapterOne</body></html>""")
             zip.putText("OEBPS/chapter2.xhtml", """<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter Two</title></head><body><h1>Chapter Two</h1><aside id="note"><p>Fixture note.</p></aside><p>Second fixture page content.</p>$extraParagraphs</body></html>""")
         }
     }
