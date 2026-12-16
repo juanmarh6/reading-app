@@ -12,6 +12,7 @@ import com.example.readingapp.data.catalog.CatalogProviderRegistry
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.LibgenDisclaimer
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
 @Entity(tableName = "books")
@@ -130,30 +131,55 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     private val sortRecentKey = booleanPreferencesKey("library_sort_recent")
     private val continuousKey = booleanPreferencesKey("continuous_scroll")
     private val orientationKey = stringPreferencesKey("reader_orientation")
+    private val pdfNightModeKey = booleanPreferencesKey("pdf_night_mode")
+    private val pdfHorizontalKey = booleanPreferencesKey("pdf_horizontal")
     private val catalogProvidersKey = stringPreferencesKey("catalog_providers")
     private val libgenDisclaimerVersionKey = intPreferencesKey("libgen_disclaimer_version")
     private val libgenDisclaimerAcceptedAtKey = longPreferencesKey("libgen_disclaimer_accepted_at")
-    val appTheme = dataStore.data.map { it[appThemeKey] ?: "system" }
-    val highContrast = dataStore.data.map { it[highContrastKey] ?: false }
-    val reduceMotion = dataStore.data.map { it[reduceMotionKey] ?: false }
-    val libraryLayout = dataStore.data.map { it[layoutKey] ?: "grid" }
-    val hideFinished = dataStore.data.map { it[hideFinishedKey] ?: false }
-    val sortRecent = dataStore.data.map { it[sortRecentKey] ?: true }
-    val continuousScroll = dataStore.data.map { it[continuousKey] ?: true }
-    val readerOrientation = dataStore.data.map { it[orientationKey] ?: "auto" }
-    val catalogProviders = dataStore.data.map { CatalogProviderRegistry.decode(it[catalogProvidersKey]) }
+    val appTheme = dataStore.data.map { it[appThemeKey] ?: "system" }.distinctUntilChanged()
+    val highContrast = dataStore.data.map { it[highContrastKey] ?: false }.distinctUntilChanged()
+    val reduceMotion = dataStore.data.map { it[reduceMotionKey] ?: false }.distinctUntilChanged()
+    val libraryLayout = dataStore.data.map { it[layoutKey] ?: "grid" }.distinctUntilChanged()
+    val hideFinished = dataStore.data.map { it[hideFinishedKey] ?: false }.distinctUntilChanged()
+    val sortRecent = dataStore.data.map { it[sortRecentKey] ?: true }.distinctUntilChanged()
+    val continuousScroll = dataStore.data.map { it[continuousKey] ?: true }.distinctUntilChanged()
+    val readerOrientation = dataStore.data.map { it[orientationKey] ?: "auto" }.distinctUntilChanged()
+    val pdfNightMode = dataStore.data.map { it[pdfNightModeKey] ?: false }.distinctUntilChanged()
+    val pdfHorizontal = dataStore.data.map { it[pdfHorizontalKey] ?: false }.distinctUntilChanged()
+    val catalogProviders = dataStore.data.map { CatalogProviderRegistry.decode(it[catalogProvidersKey]) }.distinctUntilChanged()
     val libgenDisclaimer: Flow<LibgenDisclaimer.Acceptance> = dataStore.data.map { prefs ->
         val version = prefs[libgenDisclaimerVersionKey] ?: 0
         val timestamp = prefs[libgenDisclaimerAcceptedAtKey]
         if (version > 0) LibgenDisclaimer.Acceptance(version, timestamp) else LibgenDisclaimer.NOT_ACCEPTED
-    }
-    val fontSize = dataStore.data.map { it[size] ?: 18f }
-    val readerTheme = dataStore.data.map { ReaderPalette.fromName(it[theme]) }
-    val fontFamily = dataStore.data.map { it[family] ?: "system" }
-    val lineHeightMultiplier = dataStore.data.map { it[lineHeight] ?: 1.55f }
-    val pageMarginDp = dataStore.data.map { it[pageMargin] ?: 18f }
-    val justifiedText = dataStore.data.map { it[justified] ?: false }
-    val keepScreenAwake = dataStore.data.map { it[keepScreenOn] ?: false }
+    }.distinctUntilChanged()
+    val fontSize = dataStore.data.map { it[size] ?: 18f }.distinctUntilChanged()
+    val readerTheme = dataStore.data.map { ReaderPalette.fromName(it[theme]) }.distinctUntilChanged()
+    val fontFamily = dataStore.data.map { it[family] ?: "system" }.distinctUntilChanged()
+    val lineHeightMultiplier = dataStore.data.map { it[lineHeight] ?: 1.55f }.distinctUntilChanged()
+    val pageMarginDp = dataStore.data.map { it[pageMargin] ?: 18f }.distinctUntilChanged()
+    val justifiedText = dataStore.data.map { it[justified] ?: false }.distinctUntilChanged()
+    val keepScreenAwake = dataStore.data.map { it[keepScreenOn] ?: false }.distinctUntilChanged()
+
+    /** Single consolidated reader snapshot so the reader observes DataStore once instead of 9+ separate flows. */
+    val readerSettings: Flow<ReaderSettingsSnapshot> = dataStore.data.map { prefs ->
+        val palette = ReaderPalette.entries.firstOrNull { it.name == prefs[theme] } ?: ReaderPalette.LIGHT
+        ReaderSettingsSnapshot(
+            fontSize = prefs[size] ?: 18f,
+            palette = palette,
+            fontFamily = prefs[family] ?: "system",
+            lineHeightMultiplier = prefs[lineHeight] ?: 1.55f,
+            pageMarginDp = prefs[pageMargin] ?: 18f,
+            justifiedText = prefs[justified] ?: false,
+            continuousScroll = prefs[continuousKey] ?: true,
+            highContrast = prefs[highContrastKey] ?: false,
+            reduceMotion = prefs[reduceMotionKey] ?: false,
+            keepScreenAwake = prefs[keepScreenOn] ?: false,
+            readerOrientation = prefs[orientationKey] ?: "auto",
+            pdfNightMode = prefs[pdfNightModeKey] ?: false,
+            pdfHorizontal = prefs[pdfHorizontalKey] ?: false,
+        )
+    }.distinctUntilChanged()
+
     suspend fun setFontSize(value: Float) { dataStore.updateData { it.toMutablePreferences().apply { this[size] = value } } }
     suspend fun setReaderTheme(value: ReaderPalette) { dataStore.updateData { it.toMutablePreferences().apply { this[theme] = value.name } } }
     suspend fun setFontFamily(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[family] = value } } }
@@ -169,6 +195,20 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     suspend fun setSortRecent(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[sortRecentKey] = value } } }
     suspend fun setContinuousScroll(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[continuousKey] = value } } }
     suspend fun setReaderOrientation(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[orientationKey] = value } } }
+    suspend fun setPdfNightMode(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[pdfNightModeKey] = value } } }
+    suspend fun setPdfHorizontal(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[pdfHorizontalKey] = value } } }
+    suspend fun resetReadingTypography() {
+        dataStore.updateData { stored ->
+            stored.toMutablePreferences().apply {
+                this[size] = 18f
+                this[family] = "system"
+                this[lineHeight] = 1.55f
+                this[pageMargin] = 18f
+                this[justified] = false
+                this[continuousKey] = true
+            }
+        }
+    }
     /**
      * Persists one user-desired provider toggle. The stored value is the registry-encoded
      * desired set, so a pending provider is remembered as intent only: nothing here
@@ -206,6 +246,22 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
         }
     }
 }
+
+data class ReaderSettingsSnapshot(
+    val fontSize: Float = 18f,
+    val palette: ReaderPalette = ReaderPalette.LIGHT,
+    val fontFamily: String = "system",
+    val lineHeightMultiplier: Float = 1.55f,
+    val pageMarginDp: Float = 18f,
+    val justifiedText: Boolean = false,
+    val continuousScroll: Boolean = true,
+    val highContrast: Boolean = false,
+    val reduceMotion: Boolean = false,
+    val keepScreenAwake: Boolean = false,
+    val readerOrientation: String = "auto",
+    val pdfNightMode: Boolean = false,
+    val pdfHorizontal: Boolean = false,
+)
 
 data class ReaderTheme(val background: Long, val foreground: Long)
 enum class ReaderPalette(val colors: ReaderTheme) {
