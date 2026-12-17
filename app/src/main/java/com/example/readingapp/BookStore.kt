@@ -281,7 +281,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     val highContrast = dataStore.data.map { it[highContrastKey] ?: false }.distinctUntilChanged()
     val reduceMotion = dataStore.data.map { it[reduceMotionKey] ?: false }.distinctUntilChanged()
     val libraryLayout = dataStore.data.map { it[layoutKey] ?: "grid" }.distinctUntilChanged()
-    val homeLayout = dataStore.data.map { it[homeLayoutKey] ?: "spines" }.distinctUntilChanged()
+    val homeLayout = dataStore.data.map { it[homeLayoutKey] ?: "covers" }.distinctUntilChanged()
     val homeShelfMode = dataStore.data.map { it[homeShelfModeKey] ?: "main" }.distinctUntilChanged()
     val hideFinished = dataStore.data.map { it[hideFinishedKey] ?: false }.distinctUntilChanged()
     val sortRecent = dataStore.data.map { it[sortRecentKey] ?: true }.distinctUntilChanged()

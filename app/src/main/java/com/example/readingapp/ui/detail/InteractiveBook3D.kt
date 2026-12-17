@@ -36,6 +36,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -54,9 +55,11 @@ import androidx.compose.ui.zIndex
 import com.example.readingapp.Book
 import com.example.readingapp.Cover
 import com.example.readingapp.R
+import com.example.readingapp.ReadingStatus
 import com.example.readingapp.data.recommendations.BookRating
 import com.example.readingapp.data.recommendations.SubjectNormalizer
 import com.example.readingapp.displayTitle
+import com.example.readingapp.readingStatus
 import com.example.readingapp.ui.components.CoverBucket
 import com.example.readingapp.ui.components.SpineAppearance
 import com.example.readingapp.ui.components.SpinePalette
@@ -71,80 +74,157 @@ enum class BookInspectFace(val targetAngle: Float) {
     FRONT(0f),
     SPINE_3D(38f),
     BACK(180f),
+    PAGES_3D(322f),
 }
 
+internal enum class BookFaceKind { FRONT, SPINE, BACK, PAGES }
+
 /**
- * Exact shared-hinge 3D projection parameters for a hardcover book rotating continuously
- * from Front Cover (0°) through 3D Spine (38°..90°) to Back Cover (180°).
+ * Exact 360° 4-sided welded prism projection state for a hardcover book.
  *
- * Both the active cover and the spine pivot around the exact same vertical hinge line (z = 0)
- * using subpixel GPU translation so perspective joins them seamlessly without pixel jitter.
+ * At every angle in [0°, 360°), at most TWO vertical faces of the book prism are visible and meet
+ * along one shared vertical hinge line (`z = 0`):
+ *  - Q1 [0°, 90°]:   SPINE (left)  + FRONT (right)
+ *  - Q2 (90°, 180°]: BACK (left)   + SPINE (right)
+ *  - Q3 (180°, 270°]: PAGES (left) + BACK (right)
+ *  - Q4 (270°, 360°): FRONT (left) + PAGES (right)
+ *
+ * Rendering only the 2 visible faces keeps GPU/CPU work identical to a 2-face flip while giving
+ * a complete, continuous 360° physical book (Portada, Lomo, Reverso y Canto de páginas).
  */
 internal data class Book3DHingeState(
-    val isBackHemisphere: Boolean,
+    val leftFace: BookFaceKind,
+    val rightFace: BookFaceKind,
+    val leftWidthIsCover: Boolean,
     val hingeOffsetFromCenter: Float,
-    val coverRotationY: Float,
-    val spineRotationY: Float,
-    val showCover: Boolean,
-    val showSpine: Boolean,
-    val coverShadeAlpha: Float,
-    val spineShadeAlpha: Float,
-    val pageEdgeAlpha: Float,
+    val leftRotationY: Float,
+    val rightRotationY: Float,
+    val showLeft: Boolean,
+    val showRight: Boolean,
+    val leftShadeAlpha: Float,
+    val rightShadeAlpha: Float,
 )
+
+internal fun normalizeAngle360(degrees: Float): Float {
+    val mod = degrees % 360f
+    return if (mod < 0f) mod + 360f else mod
+}
+
+internal fun shortestAngleTarget(currentDegrees: Float, targetNormalized: Float): Float {
+    val currentNorm = normalizeAngle360(currentDegrees)
+    var delta = targetNormalized - currentNorm
+    if (delta > 180f) delta -= 360f
+    if (delta < -180f) delta += 360f
+    return currentDegrees + delta
+}
 
 internal fun computeBook3DHinge(
     angleDegrees: Float,
     coverWidth: Float,
     spineWidth: Float,
 ): Book3DHingeState {
-    val theta = angleDegrees.coerceIn(0f, 180f)
-    return if (theta <= 90f) {
-        val rad = theta * PI / 180.0
-        val cosT = cos(rad).toFloat()
-        val sinT = sin(rad).toFloat()
-        val hingeOffset = (spineWidth * sinT - coverWidth * cosT) * 0.5f
-        Book3DHingeState(
-            isBackHemisphere = false,
-            hingeOffsetFromCenter = hingeOffset,
-            coverRotationY = -theta,
-            spineRotationY = 90f - theta,
-            showCover = theta < 89.4f,
-            showSpine = theta > 0.8f,
-            coverShadeAlpha = ((1f - cosT) * 0.24f).coerceIn(0f, 0.30f),
-            spineShadeAlpha = ((1f - sinT) * 0.30f).coerceIn(0f, 0.36f),
-            pageEdgeAlpha = ((14f - theta) / 14f).coerceIn(0f, 1f),
-        )
-    } else {
-        val alpha = 180f - theta
-        val rad = alpha * PI / 180.0
-        val cosA = cos(rad).toFloat()
-        val sinA = sin(rad).toFloat()
-        val hingeOffset = (coverWidth * cosA - spineWidth * sinA) * 0.5f
-        Book3DHingeState(
-            isBackHemisphere = true,
-            hingeOffsetFromCenter = hingeOffset,
-            coverRotationY = alpha,
-            spineRotationY = alpha - 90f,
-            showCover = alpha < 89.4f,
-            showSpine = alpha > 0.8f,
-            coverShadeAlpha = ((1f - cosA) * 0.24f).coerceIn(0f, 0.30f),
-            spineShadeAlpha = ((1f - sinA) * 0.30f).coerceIn(0f, 0.36f),
-            pageEdgeAlpha = 0f,
-        )
+    val theta = normalizeAngle360(angleDegrees)
+    return when {
+        // Q1 [0°, 90°]: Spine on LEFT of hinge, Front Cover on RIGHT of hinge
+        theta <= 90f -> {
+            val rad = theta * PI / 180.0
+            val cosT = cos(rad).toFloat()
+            val sinT = sin(rad).toFloat()
+            Book3DHingeState(
+                leftFace = BookFaceKind.SPINE,
+                rightFace = BookFaceKind.FRONT,
+                leftWidthIsCover = false,
+                hingeOffsetFromCenter = (spineWidth * sinT - coverWidth * cosT) * 0.5f,
+                leftRotationY = 90f - theta,
+                rightRotationY = -theta,
+                showLeft = theta > 0.6f,
+                showRight = theta < 89.4f,
+                leftShadeAlpha = ((1f - sinT) * 0.30f).coerceIn(0f, 0.36f),
+                rightShadeAlpha = ((1f - cosT) * 0.24f).coerceIn(0f, 0.30f),
+            )
+        }
+        // Q2 (90°, 180°]: Back Cover on LEFT of hinge, Spine on RIGHT of hinge
+        theta <= 180f -> {
+            val alpha = 180f - theta
+            val rad = alpha * PI / 180.0
+            val cosA = cos(rad).toFloat()
+            val sinA = sin(rad).toFloat()
+            Book3DHingeState(
+                leftFace = BookFaceKind.BACK,
+                rightFace = BookFaceKind.SPINE,
+                leftWidthIsCover = true,
+                hingeOffsetFromCenter = (coverWidth * cosA - spineWidth * sinA) * 0.5f,
+                leftRotationY = alpha,
+                rightRotationY = alpha - 90f,
+                showLeft = alpha < 89.4f,
+                showRight = alpha > 0.6f,
+                leftShadeAlpha = ((1f - cosA) * 0.24f).coerceIn(0f, 0.30f),
+                rightShadeAlpha = ((1f - sinA) * 0.30f).coerceIn(0f, 0.36f),
+            )
+        }
+        // Q3 (180°, 270°]: Pages block on LEFT of hinge, Back Cover on RIGHT of hinge
+        theta <= 270f -> {
+            val beta = theta - 180f
+            val rad = beta * PI / 180.0
+            val cosB = cos(rad).toFloat()
+            val sinB = sin(rad).toFloat()
+            Book3DHingeState(
+                leftFace = BookFaceKind.PAGES,
+                rightFace = BookFaceKind.BACK,
+                leftWidthIsCover = false,
+                hingeOffsetFromCenter = (spineWidth * sinB - coverWidth * cosB) * 0.5f,
+                leftRotationY = 90f - beta,
+                rightRotationY = -beta,
+                showLeft = beta > 0.6f,
+                showRight = beta < 89.4f,
+                leftShadeAlpha = ((1f - sinB) * 0.26f).coerceIn(0f, 0.32f),
+                rightShadeAlpha = ((1f - cosB) * 0.24f).coerceIn(0f, 0.30f),
+            )
+        }
+        // Q4 (270°, 360°): Front Cover on LEFT of hinge, Pages block on RIGHT of hinge
+        else -> {
+            val gamma = 360f - theta
+            val rad = gamma * PI / 180.0
+            val cosG = cos(rad).toFloat()
+            val sinG = sin(rad).toFloat()
+            Book3DHingeState(
+                leftFace = BookFaceKind.FRONT,
+                rightFace = BookFaceKind.PAGES,
+                leftWidthIsCover = true,
+                hingeOffsetFromCenter = (coverWidth * cosG - spineWidth * sinG) * 0.5f,
+                leftRotationY = gamma,
+                rightRotationY = gamma - 90f,
+                showLeft = gamma < 89.4f,
+                showRight = gamma > 0.6f,
+                leftShadeAlpha = ((1f - cosG) * 0.24f).coerceIn(0f, 0.30f),
+                rightShadeAlpha = ((1f - sinG) * 0.26f).coerceIn(0f, 0.32f),
+            )
+        }
     }
 }
 
 internal fun snapInspectFace(angleDegrees: Float, velocityPxPerSec: Float = 0f): BookInspectFace {
-    // Fast horizontal flick jumps directly toward the swipe direction.
+    val norm = normalizeAngle360(angleDegrees)
     if (velocityPxPerSec > 900f) {
-        return if (angleDegrees < 52f) BookInspectFace.SPINE_3D else BookInspectFace.BACK
+        return when {
+            norm < 30f || norm >= 335f -> BookInspectFace.SPINE_3D
+            norm < 165f -> BookInspectFace.BACK
+            norm < 290f -> BookInspectFace.PAGES_3D
+            else -> BookInspectFace.FRONT
+        }
     }
     if (velocityPxPerSec < -900f) {
-        return if (angleDegrees > 118f) BookInspectFace.SPINE_3D else BookInspectFace.FRONT
+        return when {
+            norm > 330f || norm <= 25f -> BookInspectFace.PAGES_3D
+            norm > 195f -> BookInspectFace.BACK
+            norm > 70f -> BookInspectFace.SPINE_3D
+            else -> BookInspectFace.FRONT
+        }
     }
     return when {
-        angleDegrees >= 104f -> BookInspectFace.BACK
-        angleDegrees >= 18f -> BookInspectFace.SPINE_3D
+        norm in 18f..104f -> BookInspectFace.SPINE_3D
+        norm in 104f..256f -> BookInspectFace.BACK
+        norm in 256f..342f -> BookInspectFace.PAGES_3D
         else -> BookInspectFace.FRONT
     }
 }
@@ -190,10 +270,21 @@ private val SpineCurvatureBrush = Brush.horizontalGradient(
     1.0f to Color.Black.copy(alpha = 0.34f),
 )
 
+private val PagesBlockShadingBrush = Brush.horizontalGradient(
+    0.0f to Color.Black.copy(alpha = 0.22f),
+    0.12f to Color.Transparent,
+    0.88f to Color.Transparent,
+    1.0f to Color.Black.copy(alpha = 0.22f),
+)
+
+private val PageCreamBase = Color(0xFFF1E8D6)
+private val PageSheetLineDark = Color(0xFFD1C3A7)
+private val PageSheetLineLight = Color(0xFFFAF5EA)
+private val RibbonGold = Color(0xFFE6B96A)
+
 /**
- * Interactive 3D hardcover book showcase allowing the user to inspect Front Cover, a welded
- * zero-gap 3D Spine angle, and an editorial Back Cover (contraportada) via tap, horizontal drag,
- * quick face pills, or an optional full-screen floating 3D inspection overlay.
+ * Interactive full-360° 4-sided 3D hardcover book showcase allowing the user to inspect
+ * Front Cover, Spine, Back Cover (contraportada), and the recessed Pages fore-edge.
  */
 @Composable
 fun InteractiveBook3D(
@@ -224,13 +315,15 @@ fun InteractiveBook3D(
             if (reduceMotion) {
                 angle.snapTo(face.targetAngle)
             } else {
+                val target = shortestAngleTarget(angle.value, face.targetAngle)
                 angle.animateTo(
-                    targetValue = face.targetAngle,
+                    targetValue = target,
                     animationSpec = spring(
                         dampingRatio = 0.88f,
                         stiffness = Spring.StiffnessMediumLow,
                     ),
                 )
+                angle.snapTo(normalizeAngle360(angle.value))
             }
         }
     }
@@ -309,26 +402,10 @@ fun InteractiveBook3D(
 
         Spacer(Modifier.height(8.dp))
 
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            FacePillButton(
-                label = stringResource(R.string.detail_face_front),
-                selected = selectedFace == BookInspectFace.FRONT,
-                onClick = { animateToFace(BookInspectFace.FRONT) },
-            )
-            FacePillButton(
-                label = stringResource(R.string.detail_face_spine),
-                selected = selectedFace == BookInspectFace.SPINE_3D,
-                onClick = { animateToFace(BookInspectFace.SPINE_3D) },
-            )
-            FacePillButton(
-                label = stringResource(R.string.detail_face_back),
-                selected = selectedFace == BookInspectFace.BACK,
-                onClick = { animateToFace(BookInspectFace.BACK) },
-            )
-        }
+        FaceSelectorRow(
+            selectedFace = selectedFace,
+            onSelect = { animateToFace(it) },
+        )
 
         Spacer(Modifier.height(5.dp))
         Text(
@@ -340,7 +417,7 @@ fun InteractiveBook3D(
 }
 
 /**
- * Full-screen floating 3D book inspection overlay where the hardcover floats freely above the
+ * Full-screen floating 360° 3D book inspection overlay where the hardcover floats freely above the
  * dimmed screen with zero scroll clipping and generous room to read the back cover up close.
  */
 @Composable
@@ -379,13 +456,15 @@ fun FullscreenBook3DOverlay(
                 if (reduceMotion) {
                     angle.snapTo(face.targetAngle)
                 } else {
+                    val target = shortestAngleTarget(angle.value, face.targetAngle)
                     angle.animateTo(
-                        targetValue = face.targetAngle,
+                        targetValue = target,
                         animationSpec = spring(
                             dampingRatio = 0.88f,
                             stiffness = Spring.StiffnessMediumLow,
                         ),
                     )
+                    angle.snapTo(normalizeAngle360(angle.value))
                 }
             }
         }
@@ -468,26 +547,10 @@ fun FullscreenBook3DOverlay(
                 )
 
                 Spacer(Modifier.height(22.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FacePillButton(
-                        label = stringResource(R.string.detail_face_front),
-                        selected = selectedFace == BookInspectFace.FRONT,
-                        onClick = { animateToFace(BookInspectFace.FRONT) },
-                    )
-                    FacePillButton(
-                        label = stringResource(R.string.detail_face_spine),
-                        selected = selectedFace == BookInspectFace.SPINE_3D,
-                        onClick = { animateToFace(BookInspectFace.SPINE_3D) },
-                    )
-                    FacePillButton(
-                        label = stringResource(R.string.detail_face_back),
-                        selected = selectedFace == BookInspectFace.BACK,
-                        onClick = { animateToFace(BookInspectFace.BACK) },
-                    )
-                }
+                FaceSelectorRow(
+                    selectedFace = selectedFace,
+                    onSelect = { animateToFace(it) },
+                )
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = stringResource(R.string.detail_book_flip_hint),
@@ -496,6 +559,38 @@ fun FullscreenBook3DOverlay(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun FaceSelectorRow(
+    selectedFace: BookInspectFace,
+    onSelect: (BookInspectFace) -> Unit,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FacePillButton(
+            label = stringResource(R.string.detail_face_front),
+            selected = selectedFace == BookInspectFace.FRONT,
+            onClick = { onSelect(BookInspectFace.FRONT) },
+        )
+        FacePillButton(
+            label = stringResource(R.string.detail_face_spine),
+            selected = selectedFace == BookInspectFace.SPINE_3D,
+            onClick = { onSelect(BookInspectFace.SPINE_3D) },
+        )
+        FacePillButton(
+            label = stringResource(R.string.detail_face_back),
+            selected = selectedFace == BookInspectFace.BACK,
+            onClick = { onSelect(BookInspectFace.BACK) },
+        )
+        FacePillButton(
+            label = stringResource(R.string.detail_face_pages),
+            selected = selectedFace == BookInspectFace.PAGES_3D,
+            onClick = { onSelect(BookInspectFace.PAGES_3D) },
+        )
     }
 }
 
@@ -525,6 +620,7 @@ private fun Book3DRotatableStage(
     val spineWidthPx = with(density) { spineWidthDp.toPx() }
     val cameraDistancePx = 18f * density.density
     val currentAngle = if (reduceMotion) selectedFace.targetAngle else angle.value
+    val isReading = readingStatus(book) == ReadingStatus.READING
 
     Box(
         modifier = Modifier
@@ -545,8 +641,9 @@ private fun Book3DRotatableStage(
                         change.consume()
                         velocityTracker.addPosition(change.uptimeMillis, change.position)
                         scope.launch {
+                            // Unbounded continuous 360° rotation in either direction.
                             val deltaDegrees = dragAmount * 0.52f
-                            angle.snapTo((angle.value + deltaDegrees).coerceIn(0f, 180f))
+                            angle.snapTo(angle.value + deltaDegrees)
                         }
                     },
                     onDragEnd = {
@@ -562,7 +659,6 @@ private fun Book3DRotatableStage(
             },
         contentAlignment = Alignment.Center,
     ) {
-        // Ground contact shadow softens and widens slightly while the book lifts during rotation
         val shadowAlpha = (0.30f - (liftScale - 1f) * 1.4f).coerceIn(0.16f, 0.30f)
         Canvas(
             modifier = Modifier
@@ -605,14 +701,25 @@ private fun Book3DRotatableStage(
                         )
                         HardcoverFrontFace(
                             book = book,
-                            pageEdgeAlpha = 0f,
                             shadeAlpha = 0f,
                             modifier = Modifier.size(coverWidthDp - 16.dp, bookHeightDp),
                         )
                     }
+                    BookInspectFace.PAGES_3D -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        HardcoverFrontFace(
+                            book = book,
+                            shadeAlpha = 0f,
+                            modifier = Modifier.size(coverWidthDp - 16.dp, bookHeightDp),
+                        )
+                        WeldedPagesFace(
+                            palette = palette,
+                            showBookmarkRibbon = isReading,
+                            shadeAlpha = 0.06f,
+                            modifier = Modifier.size(spineWidthDp, bookHeightDp),
+                        )
+                    }
                     BookInspectFace.FRONT -> HardcoverFrontFace(
                         book = book,
-                        pageEdgeAlpha = 1f,
                         shadeAlpha = 0f,
                         modifier = Modifier.size(coverWidthDp, bookHeightDp),
                     )
@@ -628,44 +735,83 @@ private fun Book3DRotatableStage(
                 cameraDistancePx = cameraDistancePx,
                 liftScale = liftScale,
                 tiltX = tiltX,
-                spineContent = {
-                    WeldedSpineFace(
-                        title = titleLabel,
+                leftContent = {
+                    BookFaceContent(
+                        kind = hinge.leftFace,
+                        book = book,
+                        titleLabel = titleLabel,
                         monogram = monogram,
                         palette = palette,
-                        shadeAlpha = hinge.spineShadeAlpha,
-                        modifier = Modifier.fillMaxSize(),
+                        subjects = subjects,
+                        isEnrichingMetadata = metadataState == MetadataUiState.PENDING,
+                        isReading = isReading,
+                        shadeAlpha = hinge.leftShadeAlpha,
                     )
                 },
-                coverContent = {
-                    if (!hinge.isBackHemisphere) {
-                        HardcoverFrontFace(
-                            book = book,
-                            pageEdgeAlpha = hinge.pageEdgeAlpha,
-                            shadeAlpha = hinge.coverShadeAlpha,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
-                        HardcoverBackFace(
-                            book = book,
-                            title = titleLabel,
-                            palette = palette,
-                            subjects = subjects,
-                            isEnrichingMetadata = metadataState == MetadataUiState.PENDING,
-                            shadeAlpha = hinge.coverShadeAlpha,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
+                rightContent = {
+                    BookFaceContent(
+                        kind = hinge.rightFace,
+                        book = book,
+                        titleLabel = titleLabel,
+                        monogram = monogram,
+                        palette = palette,
+                        subjects = subjects,
+                        isEnrichingMetadata = metadataState == MetadataUiState.PENDING,
+                        isReading = isReading,
+                        shadeAlpha = hinge.rightShadeAlpha,
+                    )
                 },
             )
         }
     }
 }
 
+@Composable
+private fun BookFaceContent(
+    kind: BookFaceKind,
+    book: Book,
+    titleLabel: String,
+    monogram: String,
+    palette: SpinePalette,
+    subjects: List<String>,
+    isEnrichingMetadata: Boolean,
+    isReading: Boolean,
+    shadeAlpha: Float,
+) {
+    when (kind) {
+        BookFaceKind.FRONT -> HardcoverFrontFace(
+            book = book,
+            shadeAlpha = shadeAlpha,
+            modifier = Modifier.fillMaxSize(),
+        )
+        BookFaceKind.SPINE -> WeldedSpineFace(
+            title = titleLabel,
+            monogram = monogram,
+            palette = palette,
+            shadeAlpha = shadeAlpha,
+            modifier = Modifier.fillMaxSize(),
+        )
+        BookFaceKind.BACK -> HardcoverBackFace(
+            book = book,
+            title = titleLabel,
+            palette = palette,
+            subjects = subjects,
+            isEnrichingMetadata = isEnrichingMetadata,
+            shadeAlpha = shadeAlpha,
+            modifier = Modifier.fillMaxSize(),
+        )
+        BookFaceKind.PAGES -> WeldedPagesFace(
+            palette = palette,
+            showBookmarkRibbon = isReading,
+            shadeAlpha = shadeAlpha,
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
 /**
- * Places the spine and active cover using subpixel GPU `translationX` on the exact same vertical
- * hinge line with `clip = false`, so the rotating 3D book floats cleanly over adjacent UI without
- * pixel-rounding jitter or bounding-box clipping.
+ * Places the two currently visible adjacent faces on the exact same vertical hinge line using
+ * subpixel GPU `translationX` and `clip = false`, yielding a zero-gap, 360° solid hardcover prism.
  */
 @Composable
 private fun Welded3DBookAssembly(
@@ -676,9 +822,12 @@ private fun Welded3DBookAssembly(
     cameraDistancePx: Float,
     liftScale: Float,
     tiltX: Float,
-    spineContent: @Composable () -> Unit,
-    coverContent: @Composable () -> Unit,
+    leftContent: @Composable () -> Unit,
+    rightContent: @Composable () -> Unit,
 ) {
+    val leftWidthDp = if (hinge.leftWidthIsCover) coverWidthDp else spineWidthDp
+    val rightWidthDp = if (hinge.leftWidthIsCover) spineWidthDp else coverWidthDp
+
     Layout(
         modifier = Modifier
             .fillMaxWidth()
@@ -691,74 +840,49 @@ private fun Welded3DBookAssembly(
                 cameraDistance = cameraDistancePx
             },
         content = {
-            Box(Modifier.size(spineWidthDp, bookHeightDp)) { spineContent() }
-            Box(Modifier.size(coverWidthDp, bookHeightDp)) { coverContent() }
+            Box(Modifier.size(leftWidthDp, bookHeightDp)) { leftContent() }
+            Box(Modifier.size(rightWidthDp, bookHeightDp)) { rightContent() }
         },
     ) { measurables, constraints ->
-        val spinePxW = spineWidthDp.roundToPx()
-        val coverPxW = coverWidthDp.roundToPx()
+        val leftPxW = leftWidthDp.roundToPx()
+        val rightPxW = rightWidthDp.roundToPx()
         val heightPx = bookHeightDp.roundToPx()
-        val spinePlaceable = measurables[0].measure(Constraints.fixed(spinePxW, heightPx))
-        val coverPlaceable = measurables[1].measure(Constraints.fixed(coverPxW, heightPx))
+        val leftPlaceable = measurables[0].measure(Constraints.fixed(leftPxW, heightPx))
+        val rightPlaceable = measurables[1].measure(Constraints.fixed(rightPxW, heightPx))
 
         val totalWidth = constraints.maxWidth
         val centerX = totalWidth / 2
         val seamOverlapPx = 1.5f
+        val leftZ = if (hinge.leftWidthIsCover) 1f else 0f
+        val rightZ = if (hinge.leftWidthIsCover) 0f else 1f
+        val leftOverlap = if (hinge.leftWidthIsCover) 0f else seamOverlapPx
+        val rightOverlap = if (hinge.leftWidthIsCover) -seamOverlapPx else 0f
 
         layout(totalWidth, heightPx) {
-            if (!hinge.isBackHemisphere) {
-                if (hinge.showSpine) {
-                    spinePlaceable.placeWithLayer(
-                        x = centerX - spinePxW,
-                        y = 0,
-                        zIndex = 0f,
-                    ) {
-                        clip = false
-                        cameraDistance = cameraDistancePx
-                        translationX = hinge.hingeOffsetFromCenter + seamOverlapPx
-                        transformOrigin = TransformOrigin(1f, 0.5f)
-                        rotationY = hinge.spineRotationY
-                    }
+            if (hinge.showLeft) {
+                leftPlaceable.placeWithLayer(
+                    x = centerX - leftPxW,
+                    y = 0,
+                    zIndex = leftZ,
+                ) {
+                    clip = false
+                    cameraDistance = cameraDistancePx
+                    translationX = hinge.hingeOffsetFromCenter + leftOverlap
+                    transformOrigin = TransformOrigin(1f, 0.5f)
+                    rotationY = hinge.leftRotationY
                 }
-                if (hinge.showCover) {
-                    coverPlaceable.placeWithLayer(
-                        x = centerX,
-                        y = 0,
-                        zIndex = 1f,
-                    ) {
-                        clip = false
-                        cameraDistance = cameraDistancePx
-                        translationX = hinge.hingeOffsetFromCenter
-                        transformOrigin = TransformOrigin(0f, 0.5f)
-                        rotationY = hinge.coverRotationY
-                    }
-                }
-            } else {
-                if (hinge.showSpine) {
-                    spinePlaceable.placeWithLayer(
-                        x = centerX,
-                        y = 0,
-                        zIndex = 0f,
-                    ) {
-                        clip = false
-                        cameraDistance = cameraDistancePx
-                        translationX = hinge.hingeOffsetFromCenter - seamOverlapPx
-                        transformOrigin = TransformOrigin(0f, 0.5f)
-                        rotationY = hinge.spineRotationY
-                    }
-                }
-                if (hinge.showCover) {
-                    coverPlaceable.placeWithLayer(
-                        x = centerX - coverPxW,
-                        y = 0,
-                        zIndex = 1f,
-                    ) {
-                        clip = false
-                        cameraDistance = cameraDistancePx
-                        translationX = hinge.hingeOffsetFromCenter
-                        transformOrigin = TransformOrigin(1f, 0.5f)
-                        rotationY = hinge.coverRotationY
-                    }
+            }
+            if (hinge.showRight) {
+                rightPlaceable.placeWithLayer(
+                    x = centerX,
+                    y = 0,
+                    zIndex = rightZ,
+                ) {
+                    clip = false
+                    cameraDistance = cameraDistancePx
+                    translationX = hinge.hingeOffsetFromCenter + rightOverlap
+                    transformOrigin = TransformOrigin(0f, 0.5f)
+                    rotationY = hinge.rightRotationY
                 }
             }
         }
@@ -780,13 +904,14 @@ private fun FacePillButton(
     ) {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
             )
         }
     }
@@ -795,47 +920,103 @@ private fun FacePillButton(
 @Composable
 private fun HardcoverFrontFace(
     book: Book,
-    pageEdgeAlpha: Float,
     shadeAlpha: Float,
     modifier: Modifier = Modifier,
 ) {
-    // Sharp 0dp corners on the left spine hinge so it welds flush to the spine; rounded outer fore-edge.
-    val coverShape = RoundedCornerShape(topStart = 0.dp, bottomStart = 0.dp, topEnd = 10.dp, bottomEnd = 10.dp)
-    Box(modifier = modifier) {
-        // Cover keeps constant full width at every angle (no 4dp snap jump mid-rotation).
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clip(coverShape)
-                .drawWithContent {
-                    drawContent()
-                    drawRect(brush = FrontCoverHingeBrush)
-                    if (shadeAlpha > 0.005f) {
-                        drawRect(color = Color.Black.copy(alpha = shadeAlpha))
-                    }
-                    // Subtle cream page-block edge fades smoothly along outer fore-edge when flat.
-                    if (pageEdgeAlpha > 0.01f) {
-                        val edgeW = 4.dp.toPx()
-                        val leftX = size.width - edgeW
-                        drawRect(
-                            color = Color(0xFFEDE4D2).copy(alpha = pageEdgeAlpha * 0.92f),
-                            topLeft = Offset(leftX, size.height * 0.02f),
-                            size = Size(edgeW, size.height * 0.96f),
-                        )
-                        drawLine(
-                            color = Color(0xFFB5A78F).copy(alpha = pageEdgeAlpha * 0.8f),
-                            start = Offset(leftX, size.height * 0.02f),
-                            end = Offset(leftX, size.height * 0.98f),
-                            strokeWidth = 0.9.dp.toPx(),
-                        )
-                    }
-                },
-        ) {
-            Cover(
-                book = book,
-                modifier = Modifier.fillMaxSize(),
-                bucket = CoverBucket.DETAIL,
+    // Crisp square vertical edges so both the left spine and right page-block weld cleanly.
+    val coverShape = RoundedCornerShape(2.dp)
+    Box(
+        modifier = modifier
+            .clip(coverShape)
+            .drawWithContent {
+                drawContent()
+                drawRect(brush = FrontCoverHingeBrush)
+                if (shadeAlpha > 0.005f) {
+                    drawRect(color = Color.Black.copy(alpha = shadeAlpha))
+                }
+            },
+    ) {
+        Cover(
+            book = book,
+            modifier = Modifier.fillMaxSize(),
+            bucket = CoverBucket.DETAIL,
+        )
+    }
+}
+
+/**
+ * Lightweight Canvas-rendered physical page block (fore-edge) framed by hardcover top/bottom board
+ * lips, crisp layered paper sheets, subtle inner board shadow, and an optional bookmark ribbon tail.
+ */
+@Composable
+private fun WeldedPagesFace(
+    palette: SpinePalette,
+    showBookmarkRibbon: Boolean,
+    shadeAlpha: Float,
+    modifier: Modifier = Modifier,
+) {
+    val boardColor = Color(palette.baseArgb)
+    Canvas(modifier = modifier) {
+        val boardThickness = 3.dp.toPx()
+        val insetTopBottom = 3.5.dp.toPx()
+
+        // Hardcover outer board rim framing the recessed pages at top, bottom, and side edges
+        drawRect(color = boardColor)
+
+        // Recessed cream page block between the front & back hardcover boards
+        val pageLeft = boardThickness
+        val pageRight = (size.width - boardThickness).coerceAtLeast(pageLeft + 2f)
+        val pageTop = insetTopBottom
+        val pageHeight = (size.height - insetTopBottom * 2f).coerceAtLeast(4f)
+        val pageWidth = pageRight - pageLeft
+
+        drawRect(
+            color = PageCreamBase,
+            topLeft = Offset(pageLeft, pageTop),
+            size = Size(pageWidth, pageHeight),
+        )
+
+        // Individual layered paper sheet lines across the thickness of the book
+        val stepPx = 2.4.dp.toPx().coerceAtLeast(2f)
+        var x = pageLeft + stepPx
+        var toggle = false
+        while (x < pageRight - 1f) {
+            drawLine(
+                color = if (toggle) PageSheetLineLight else PageSheetLineDark,
+                start = Offset(x, pageTop),
+                end = Offset(x, pageTop + pageHeight),
+                strokeWidth = 0.85.dp.toPx(),
             )
+            toggle = !toggle
+            x += stepPx
+        }
+
+        // Subtle inner edge shadows cast by the front & back hardcover boards onto the paper block
+        drawRect(
+            brush = PagesBlockShadingBrush,
+            topLeft = Offset(pageLeft, pageTop),
+            size = Size(pageWidth, pageHeight),
+        )
+
+        // Small golden ribbon bookmark tucked into the lower pages for books currently being read
+        if (showBookmarkRibbon) {
+            val ribbonW = (pageWidth * 0.36f).coerceIn(4.dp.toPx(), 10.dp.toPx())
+            val ribbonLeft = pageLeft + (pageWidth - ribbonW) * 0.5f
+            val ribbonTop = pageTop + pageHeight * 0.78f
+            val ribbonBottom = size.height + 6.dp.toPx()
+            val path = Path().apply {
+                moveTo(ribbonLeft, ribbonTop)
+                lineTo(ribbonLeft + ribbonW, ribbonTop)
+                lineTo(ribbonLeft + ribbonW, ribbonBottom)
+                lineTo(ribbonLeft + ribbonW * 0.5f, ribbonBottom - 5.dp.toPx())
+                lineTo(ribbonLeft, ribbonBottom)
+                close()
+            }
+            drawPath(path = path, color = RibbonGold)
+        }
+
+        if (shadeAlpha > 0.005f) {
+            drawRect(color = Color.Black.copy(alpha = shadeAlpha))
         }
     }
 }
@@ -955,7 +1136,7 @@ private fun HardcoverBackFace(
     val accentColor = Color(palette.accentArgb)
     val textColor = Color(palette.textArgb)
     val secondaryTextColor = Color(palette.secondaryTextArgb)
-    val backShape = RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp, topEnd = 0.dp, bottomEnd = 0.dp)
+    val backShape = RoundedCornerShape(2.dp)
     val liked = BookRating.normalize(book.userRating) == BookRating.LIKED
 
     val darkerShade = remember(palette.baseArgb) {

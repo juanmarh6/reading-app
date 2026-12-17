@@ -71,10 +71,12 @@ class ShelfGrouperTest {
     }
 
     @Test
-    fun `snapInspectFace respects fast horizontal flick velocity`() {
+    fun `snapInspectFace respects fast horizontal flick velocity across 360 degrees`() {
         assertEquals(BookInspectFace.SPINE_3D, snapInspectFace(12f, velocityPxPerSec = 1_200f))
         assertEquals(BookInspectFace.BACK, snapInspectFace(60f, velocityPxPerSec = 1_200f))
+        assertEquals(BookInspectFace.PAGES_3D, snapInspectFace(200f, velocityPxPerSec = 1_200f))
+        assertEquals(BookInspectFace.PAGES_3D, snapInspectFace(5f, velocityPxPerSec = -1_200f))
         assertEquals(BookInspectFace.SPINE_3D, snapInspectFace(150f, velocityPxPerSec = -1_200f))
-        assertEquals(BookInspectFace.FRONT, snapInspectFace(80f, velocityPxPerSec = -1_200f))
+        assertEquals(BookInspectFace.FRONT, snapInspectFace(50f, velocityPxPerSec = -1_200f))
     }
 }

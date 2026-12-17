@@ -4,9 +4,11 @@ import com.example.readingapp.Book
 import com.example.readingapp.BookMetadata
 import com.example.readingapp.data.EpubBookParser
 import com.example.readingapp.mergeMetadata
+import com.example.readingapp.ui.detail.BookFaceKind
 import com.example.readingapp.ui.detail.BookInspectFace
 import com.example.readingapp.ui.detail.computeBook3DHinge
 import com.example.readingapp.ui.detail.generateBarcodePattern
+import com.example.readingapp.ui.detail.shortestAngleTarget
 import com.example.readingapp.ui.detail.snapInspectFace
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -185,38 +187,63 @@ class SpineAppearanceTest {
     }
 
     @Test
-    fun `computeBook3DHinge keeps spine perpendicular to cover and continuous across 90 degrees`() {
+    fun `computeBook3DHinge forms a continuous 360 degree 4-sided prism across all quadrants`() {
         val coverW = 180f
         val spineW = 34f
 
+        // 0°: flat front cover centered
         val front = computeBook3DHinge(0f, coverW, spineW)
-        assertFalse(front.isBackHemisphere)
-        assertEquals(0f, front.coverRotationY, 0.01f)
+        assertEquals(BookFaceKind.FRONT, front.rightFace)
+        assertEquals(0f, front.rightRotationY, 0.01f)
         assertEquals(-coverW / 2f, front.hingeOffsetFromCenter, 0.01f)
-        assertTrue(front.showCover)
-        assertFalse(front.showSpine)
+        assertTrue(front.showRight)
+        assertFalse(front.showLeft)
 
-        val angled = computeBook3DHinge(38f, coverW, spineW)
-        assertFalse(angled.isBackHemisphere)
-        assertEquals(90f, abs(angled.spineRotationY - angled.coverRotationY), 0.01f)
-        assertTrue(angled.showCover)
-        assertTrue(angled.showSpine)
+        // 38° (Q1): Spine + Front cover perpendicular at shared hinge
+        val q1 = computeBook3DHinge(38f, coverW, spineW)
+        assertEquals(BookFaceKind.SPINE, q1.leftFace)
+        assertEquals(BookFaceKind.FRONT, q1.rightFace)
+        assertEquals(90f, abs(q1.leftRotationY - q1.rightRotationY), 0.01f)
+        assertTrue(q1.showLeft && q1.showRight)
 
-        // Continuity across the 90-degree hemisphere transition: spine remains centered at 0°!
+        // 90° continuity (Q1 -> Q2): Spine centered flat at 0°
         val before90 = computeBook3DHinge(90f, coverW, spineW)
         val after90 = computeBook3DHinge(90.001f, coverW, spineW)
-        assertEquals(0f, before90.spineRotationY, 0.05f)
-        assertEquals(0f, after90.spineRotationY, 0.05f)
-        // Before 90° spine sits left of hinge (+S/2); after 90° spine sits right of hinge (-S/2) -> identical screen span!
+        assertEquals(0f, before90.leftRotationY, 0.05f)
+        assertEquals(0f, after90.rightRotationY, 0.05f)
         assertEquals(spineW / 2f, before90.hingeOffsetFromCenter, 0.05f)
         assertEquals(-spineW / 2f, after90.hingeOffsetFromCenter, 0.05f)
 
-        val back = computeBook3DHinge(180f, coverW, spineW)
-        assertTrue(back.isBackHemisphere)
-        assertEquals(0f, back.coverRotationY, 0.01f)
-        assertEquals(coverW / 2f, back.hingeOffsetFromCenter, 0.01f)
-        assertTrue(back.showCover)
-        assertFalse(back.showSpine)
+        // 180° continuity (Q2 -> Q3): Back cover centered flat at 0°
+        val before180 = computeBook3DHinge(180f, coverW, spineW)
+        val after180 = computeBook3DHinge(180.001f, coverW, spineW)
+        assertEquals(BookFaceKind.BACK, before180.leftFace)
+        assertEquals(BookFaceKind.BACK, after180.rightFace)
+        assertEquals(0f, before180.leftRotationY, 0.05f)
+        assertEquals(0f, after180.rightRotationY, 0.05f)
+        assertEquals(coverW / 2f, before180.hingeOffsetFromCenter, 0.05f)
+        assertEquals(-coverW / 2f, after180.hingeOffsetFromCenter, 0.05f)
+
+        // 270° continuity (Q3 -> Q4): Pages fore-edge centered flat at 0°
+        val before270 = computeBook3DHinge(270f, coverW, spineW)
+        val after270 = computeBook3DHinge(270.001f, coverW, spineW)
+        assertEquals(BookFaceKind.PAGES, before270.leftFace)
+        assertEquals(BookFaceKind.PAGES, after270.rightFace)
+        assertEquals(0f, before270.leftRotationY, 0.05f)
+        assertEquals(0f, after270.rightRotationY, 0.05f)
+        assertEquals(spineW / 2f, before270.hingeOffsetFromCenter, 0.05f)
+        assertEquals(-spineW / 2f, after270.hingeOffsetFromCenter, 0.05f)
+
+        // 322° (Q4): Front Cover + Pages block perpendicular at shared hinge
+        val q4 = computeBook3DHinge(322f, coverW, spineW)
+        assertEquals(BookFaceKind.FRONT, q4.leftFace)
+        assertEquals(BookFaceKind.PAGES, q4.rightFace)
+        assertEquals(90f, abs(q4.leftRotationY - q4.rightRotationY), 0.01f)
+        assertTrue(q4.showLeft && q4.showRight)
+
+        // Shortest arc helper takes -38° from 0° to 322° (never spins +322° the long way)
+        assertEquals(-38f, shortestAngleTarget(0f, 322f), 0.01f)
+        assertEquals(360f, shortestAngleTarget(322f, 0f), 0.01f)
     }
 
     @Test

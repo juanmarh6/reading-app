@@ -67,7 +67,7 @@ fun HomeScreen(
     isImporting: Boolean = false,
     isDetectingGenres: Boolean = false,
     openingBookId: String? = null,
-    homeLayout: String = "spines",
+    homeLayout: String = "covers",
     onToggleHomeLayout: () -> Unit = {},
     homeShelfMode: HomeShelfMode = HomeShelfMode.MAIN,
     onSelectHomeShelfMode: (HomeShelfMode) -> Unit = {},
@@ -816,12 +816,12 @@ private fun HomeViewModeToggle(
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             ViewModeChipLabel(
-                text = stringResource(R.string.home_view_spines),
-                selected = isBookshelfMode,
-            )
-            ViewModeChipLabel(
                 text = stringResource(R.string.home_view_covers),
                 selected = !isBookshelfMode,
+            )
+            ViewModeChipLabel(
+                text = stringResource(R.string.home_view_spines),
+                selected = isBookshelfMode,
             )
         }
     }

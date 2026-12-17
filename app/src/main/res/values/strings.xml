@@ -498,9 +498,10 @@
     <string name="shelf_spine_a11y_reading">%1$s de %2$s, en lectura al %3$d por ciento</string>
     <string name="shelf_spine_a11y_finished">%1$s de %2$s, terminado</string>
     <string name="detail_face_front">Portada</string>
-    <string name="detail_face_spine">Lomo 3D</string>
+    <string name="detail_face_spine">Lomo</string>
     <string name="detail_face_back">Reverso</string>
-    <string name="detail_book_flip_hint">Toca o desliza el libro para ver portada, lomo y reverso</string>
+    <string name="detail_face_pages">Páginas</string>
+    <string name="detail_book_flip_hint">Desliza 360° o toca para ver portada, lomo, reverso y páginas</string>
     <string name="detail_back_cover_kicker">Contraportada</string>
     <string name="detail_back_cover_liked">Te gustó</string>
     <string name="detail_back_cover_no_synopsis">Sin sinopsis disponible todavía. Puedes completar los datos de esta edición más abajo.</string>

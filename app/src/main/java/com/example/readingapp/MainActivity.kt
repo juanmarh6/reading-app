@@ -258,7 +258,7 @@ private fun AppRoot(
     }
     val hideFinished by preferences.hideFinished.collectAsState(initial = false)
     val reduceMotion by preferences.reduceMotion.collectAsState(initial = false)
-    val homeLayout by preferences.homeLayout.collectAsState(initial = "spines")
+    val homeLayout by preferences.homeLayout.collectAsState(initial = "covers")
     val homeShelfModePref by preferences.homeShelfMode.collectAsState(initial = HomeShelfMode.MAIN.prefValue)
     val homeShelfMode = remember(homeShelfModePref) { HomeShelfMode.fromPref(homeShelfModePref) }
     val providerSelection by preferences.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
