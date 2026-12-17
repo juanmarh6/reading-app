@@ -89,6 +89,7 @@ import com.example.readingapp.ui.components.SpinePaletteCache
 import com.example.readingapp.ui.detail.BookDetailScreen
 import com.example.readingapp.ui.detail.MetadataUiState
 import com.example.readingapp.ui.home.HomeScreen
+import com.example.readingapp.ui.home.HomeShelfMode
 import com.example.readingapp.ui.settings.SettingsScreen
 import com.example.readingapp.ui.theme.AppTheme
 import kotlinx.coroutines.Dispatchers
@@ -258,6 +259,8 @@ private fun AppRoot(
     val hideFinished by preferences.hideFinished.collectAsState(initial = false)
     val reduceMotion by preferences.reduceMotion.collectAsState(initial = false)
     val homeLayout by preferences.homeLayout.collectAsState(initial = "spines")
+    val homeShelfModePref by preferences.homeShelfMode.collectAsState(initial = HomeShelfMode.MAIN.prefValue)
+    val homeShelfMode = remember(homeShelfModePref) { HomeShelfMode.fromPref(homeShelfModePref) }
     val providerSelection by preferences.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
     val libgenDisclaimer by preferences.libgenDisclaimer.collectAsState(initial = LibgenDisclaimer.NOT_ACCEPTED)
     SideEffect { catalogVm.setLibgenAccepted(libgenDisclaimer.isAccepted) }
@@ -275,6 +278,7 @@ private fun AppRoot(
     var selectedExternalRec by remember { mutableStateOf<ExternalRecommendation?>(null) }
     var destination by rememberSaveable { mutableStateOf(Destination.HOME) }
     var isImportingLocal by remember { mutableStateOf(false) }
+    var isDetectingGenres by remember { mutableStateOf(false) }
     var openingBookId by remember { mutableStateOf<String?>(null) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -432,11 +436,31 @@ private fun AppRoot(
                             reduceMotion = reduceMotion,
                             isLoading = isLibraryLoading,
                             isImporting = isImportingLocal,
+                            isDetectingGenres = isDetectingGenres,
                             openingBookId = openingBookId,
                             homeLayout = homeLayout,
                             onToggleHomeLayout = {
                                 val next = if (homeLayout == "covers") "spines" else "covers"
                                 scope.launch { preferences.setHomeLayout(next) }
+                            },
+                            homeShelfMode = homeShelfMode,
+                            onSelectHomeShelfMode = { mode ->
+                                scope.launch { preferences.setHomeShelfMode(mode.prefValue) }
+                            },
+                            onDetectMissingGenres = { missing ->
+                                if (!isDetectingGenres && missing.isNotEmpty()) {
+                                    isDetectingGenres = true
+                                    scope.launch {
+                                        try {
+                                            for (target in missing.take(8)) {
+                                                enrichMetadata(target, service, dao, metadataStates, metadataJobs, scope)
+                                                metadataJobs[target.id]?.join()
+                                            }
+                                        } finally {
+                                            isDetectingGenres = false
+                                        }
+                                    }
+                                }
                             },
                             localRecommendations = recommendationState.localRecommendations,
                             externalRecommendations = recommendationState.externalRecommendations,

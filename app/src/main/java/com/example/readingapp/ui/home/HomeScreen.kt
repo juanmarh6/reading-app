@@ -16,6 +16,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -23,8 +25,8 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,9 +65,13 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
     isLoading: Boolean = false,
     isImporting: Boolean = false,
+    isDetectingGenres: Boolean = false,
     openingBookId: String? = null,
     homeLayout: String = "spines",
     onToggleHomeLayout: () -> Unit = {},
+    homeShelfMode: HomeShelfMode = HomeShelfMode.MAIN,
+    onSelectHomeShelfMode: (HomeShelfMode) -> Unit = {},
+    onDetectMissingGenres: (List<Book>) -> Unit = {},
     localRecommendations: List<LocalRecommendation> = emptyList(),
     externalRecommendations: List<ExternalRecommendation> = emptyList(),
     externalRecommendationsStatus: ExternalRecommendationsStatus = ExternalRecommendationsStatus.NO_SIGNALS,
@@ -80,6 +86,9 @@ fun HomeScreen(
         books.isEmpty() -> HomeContentState.EMPTY
         else -> HomeContentState.CONTENT
     }
+
+    var selectedGenreId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedTypeName by rememberSaveable { mutableStateOf<String?>(null) }
 
     val sections = remember(books) {
         val allReading = books
@@ -126,6 +135,21 @@ fun HomeScreen(
         )
     }
 
+    val genreGroups = remember(books) { ShelfGrouper.groupByGenre(books) }
+    val typeGroups = remember(books) { ShelfGrouper.groupByType(books) }
+
+    // Clear filter chip if its group disappeared after deleting/editing books.
+    LaunchedEffect(genreGroups) {
+        if (selectedGenreId != null && genreGroups.none { it.id == selectedGenreId }) {
+            selectedGenreId = null
+        }
+    }
+    LaunchedEffect(typeGroups) {
+        if (selectedTypeName != null && typeGroups.none { it.kind.name == selectedTypeName }) {
+            selectedTypeName = null
+        }
+    }
+
     Column(
         Modifier
             .fillMaxSize()
@@ -147,10 +171,26 @@ fun HomeScreen(
                     fontFamily = FontFamily.Serif,
                     fontWeight = FontWeight.Bold,
                 )
+                val subtitle = if (!isLoading && books.isNotEmpty()) {
+                    val countPart = if (books.size == 1) {
+                        stringResource(R.string.shelf_volume_count_one)
+                    } else {
+                        stringResource(R.string.shelf_volume_count_many, books.size)
+                    }
+                    if (sections.allReading.isNotEmpty()) {
+                        stringResource(R.string.home_summary_volumes_reading, countPart, sections.allReading.size)
+                    } else {
+                        countPart
+                    }
+                } else {
+                    stringResource(R.string.app_tagline)
+                }
                 Text(
-                    stringResource(R.string.app_tagline),
+                    subtitle,
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = .72f),
                     style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             if (!isLoading && books.isNotEmpty()) {
@@ -211,129 +251,341 @@ fun HomeScreen(
                     onImport = onImport,
                     onOpenDiscover = onOpenDiscover,
                 )
-                HomeContentState.CONTENT -> AnimatedContent(
-                    targetState = isBookshelfMode,
-                    modifier = Modifier.fillMaxSize(),
-                    transitionSpec = {
-                        if (reduceMotion) {
-                            EnterTransition.None togetherWith ExitTransition.None
-                        } else {
-                            fadeIn(tween(220)) togetherWith fadeOut(tween(160))
+                HomeContentState.CONTENT -> Column(Modifier.fillMaxSize()) {
+                    // Quick 1-tap bookshelf organization bar: Principal · Por género · Por tipo
+                    HomeShelfModeBar(
+                        selected = homeShelfMode,
+                        onSelect = onSelectHomeShelfMode,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                    )
+
+                    AnimatedContent(
+                        targetState = Pair(homeShelfMode, isBookshelfMode),
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        transitionSpec = {
+                            if (reduceMotion) {
+                                EnterTransition.None togetherWith ExitTransition.None
+                            } else {
+                                fadeIn(tween(200)) togetherWith fadeOut(tween(140))
+                            }
+                        },
+                        label = "homeShelfModeAndLayoutTransition",
+                    ) { (shelfMode, bookshelfMode) ->
+                        when (shelfMode) {
+                            HomeShelfMode.MAIN -> MainHomeBookshelves(
+                                books = books,
+                                sections = sections,
+                                isBookshelfMode = bookshelfMode,
+                                reduceMotion = reduceMotion,
+                                openingBookId = openingBookId,
+                                onSelect = onSelect,
+                                onContinueReading = onContinueReading,
+                                onOpenLibrary = onOpenLibrary,
+                                localRecommendations = localRecommendations,
+                                externalRecommendations = externalRecommendations,
+                                externalRecommendationsStatus = externalRecommendationsStatus,
+                                loadExternalCover = loadExternalCover,
+                                onSelectExternalRecommendation = onSelectExternalRecommendation,
+                                onDismissExternalRecommendation = onDismissExternalRecommendation,
+                                onRefreshExternalRecommendations = onRefreshExternalRecommendations,
+                            )
+                            HomeShelfMode.GENRE -> GenreHomeBookshelves(
+                                groups = genreGroups,
+                                selectedGenreId = selectedGenreId,
+                                onSelectGenreId = { selectedGenreId = it },
+                                isBookshelfMode = bookshelfMode,
+                                reduceMotion = reduceMotion,
+                                isDetectingGenres = isDetectingGenres,
+                                onDetectMissingGenres = onDetectMissingGenres,
+                                onSelect = onSelect,
+                                onOpenLibrary = onOpenLibrary,
+                            )
+                            HomeShelfMode.TYPE -> TypeHomeBookshelves(
+                                groups = typeGroups,
+                                selectedTypeName = selectedTypeName,
+                                onSelectTypeName = { selectedTypeName = it },
+                                isBookshelfMode = bookshelfMode,
+                                reduceMotion = reduceMotion,
+                                onSelect = onSelect,
+                                onOpenLibrary = onOpenLibrary,
+                            )
                         }
-                    },
-                    label = "homeLayoutModeTransition",
-                ) { bookshelfMode ->
-                    LazyColumn(
-                        Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 96.dp),
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeShelfModeBar(
+    selected: HomeShelfMode,
+    onSelect: (HomeShelfMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            val items = listOf(
+                HomeShelfMode.MAIN to R.string.home_mode_main,
+                HomeShelfMode.GENRE to R.string.home_mode_genre,
+                HomeShelfMode.TYPE to R.string.home_mode_type,
+            )
+            items.forEach { (mode, labelRes) ->
+                val active = selected == mode
+                Surface(
+                    onClick = { onSelect(mode) },
+                    shape = RoundedCornerShape(11.dp),
+                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0f),
+                    modifier = Modifier.weight(1f).heightIn(min = 36.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp)) {
+                        Text(
+                            text = stringResource(labelRes),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MainHomeBookshelves(
+    books: List<Book>,
+    sections: HomeSections,
+    isBookshelfMode: Boolean,
+    reduceMotion: Boolean,
+    openingBookId: String?,
+    onSelect: (Book) -> Unit,
+    onContinueReading: (Book) -> Unit,
+    onOpenLibrary: () -> Unit,
+    localRecommendations: List<LocalRecommendation>,
+    externalRecommendations: List<ExternalRecommendation>,
+    externalRecommendationsStatus: ExternalRecommendationsStatus,
+    loadExternalCover: suspend (Int) -> Bitmap?,
+    onSelectExternalRecommendation: (ExternalRecommendation) -> Unit,
+    onDismissExternalRecommendation: (ExternalRecommendation) -> Unit,
+    onRefreshExternalRecommendations: () -> Unit,
+) {
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 96.dp),
+    ) {
+        sections.continuing?.let { hero ->
+            item(key = "hero-continue") {
+                ContinueReadingCompactCard(
+                    book = hero,
+                    isOpening = openingBookId == hero.id,
+                    onContinue = { onContinueReading(hero) },
+                    onSelectDetail = { onSelect(hero) },
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                )
+            }
+        }
+
+        if (isBookshelfMode && sections.compactPrimaryShelf.isNotEmpty()) {
+            item(key = "shelf-primary-compact") {
+                BookshelfSection(
+                    title = stringResource(R.string.shelf_your_bookshelf),
+                    books = sections.compactPrimaryShelf,
+                    onSelect = onSelect,
+                    reduceMotion = reduceMotion,
+                    onSeeAll = onOpenLibrary,
+                )
+            }
+        } else {
+            val readingRowBooks = if (isBookshelfMode) sections.allReading else sections.otherReading
+            if (readingRowBooks.isNotEmpty()) {
+                item(key = "row-reading") {
+                    HomeCollectionSection(
+                        title = stringResource(R.string.currently_reading),
+                        books = readingRowBooks,
+                        isBookshelfMode = isBookshelfMode,
+                        reduceMotion = reduceMotion,
+                        onSelect = onSelect,
+                        onSeeAll = onOpenLibrary,
+                    )
+                }
+            }
+            if (sections.saved.isNotEmpty()) {
+                item(key = "row-saved") {
+                    HomeCollectionSection(
+                        title = stringResource(R.string.section_saved),
+                        books = sections.saved,
+                        isBookshelfMode = isBookshelfMode,
+                        reduceMotion = reduceMotion,
+                        onSelect = onSelect,
+                        onSeeAll = onOpenLibrary,
+                    )
+                }
+            }
+            if (sections.recent.isNotEmpty()) {
+                item(key = "row-recent") {
+                    HomeCollectionSection(
+                        title = stringResource(R.string.recently_added),
+                        books = sections.recent,
+                        isBookshelfMode = isBookshelfMode,
+                        reduceMotion = reduceMotion,
+                        onSelect = onSelect,
+                        onSeeAll = onOpenLibrary,
+                    )
+                }
+            }
+            if (sections.finished.isNotEmpty()) {
+                item(key = "row-finished") {
+                    HomeCollectionSection(
+                        title = stringResource(R.string.finished_books),
+                        books = sections.finished,
+                        isBookshelfMode = isBookshelfMode,
+                        reduceMotion = reduceMotion,
+                        onSelect = onSelect,
+                        onSeeAll = onOpenLibrary,
+                    )
+                }
+            }
+            if (localRecommendations.isEmpty() && sections.unreadDiscovery.isNotEmpty() && books.size > 4) {
+                item(key = "row-discover-local") {
+                    HomeCollectionSection(
+                        title = stringResource(R.string.discover_local),
+                        books = sections.unreadDiscovery,
+                        isBookshelfMode = isBookshelfMode,
+                        reduceMotion = reduceMotion,
+                        onSelect = onSelect,
+                        onSeeAll = onOpenLibrary,
+                    )
+                }
+            }
+        }
+
+        if (localRecommendations.isNotEmpty()) {
+            item(key = "row-local-recommendations") {
+                LocalRecommendationsRow(
+                    recommendations = localRecommendations,
+                    onSelect = onSelect,
+                    onSeeAll = onOpenLibrary,
+                )
+            }
+        }
+        if (externalRecommendationsStatus != ExternalRecommendationsStatus.NO_SIGNALS &&
+            (externalRecommendations.isNotEmpty() || externalRecommendationsStatus == ExternalRecommendationsStatus.LOADING || externalRecommendationsStatus == ExternalRecommendationsStatus.ERROR)
+        ) {
+            item(key = "row-external-recommendations") {
+                ExternalRecommendationsSection(
+                    title = stringResource(R.string.rec_external_title),
+                    recommendations = externalRecommendations,
+                    status = externalRecommendationsStatus,
+                    loadCover = loadExternalCover,
+                    onSelect = onSelectExternalRecommendation,
+                    onDismiss = onDismissExternalRecommendation,
+                    onRefresh = onRefreshExternalRecommendations,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GenreHomeBookshelves(
+    groups: List<GenreShelfGroup>,
+    selectedGenreId: String?,
+    onSelectGenreId: (String?) -> Unit,
+    isBookshelfMode: Boolean,
+    reduceMotion: Boolean,
+    isDetectingGenres: Boolean,
+    onDetectMissingGenres: (List<Book>) -> Unit,
+    onSelect: (Book) -> Unit,
+    onOpenLibrary: () -> Unit,
+) {
+    val visibleGroups = remember(groups, selectedGenreId) {
+        if (selectedGenreId == null) groups else groups.filter { it.id == selectedGenreId }
+    }
+    val uncategorizedBooks = remember(groups) {
+        groups.firstOrNull { it.bucket == GenreBucketKey.UNCATEGORIZED }?.books.orEmpty()
+    }
+
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 96.dp),
+    ) {
+        if (groups.size > 1) {
+            item(key = "genre-chips") {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item(key = "genre-all") {
+                        FilterChip(
+                            selected = selectedGenreId == null,
+                            onClick = { onSelectGenreId(null) },
+                            label = { Text(stringResource(R.string.home_filter_all)) },
+                        )
+                    }
+                    items(groups, key = { it.id }) { group ->
+                        val label = genreGroupLabel(group)
+                        FilterChip(
+                            selected = selectedGenreId == group.id,
+                            onClick = { onSelectGenreId(if (selectedGenreId == group.id) null else group.id) },
+                            label = { Text("$label (${group.books.size})") },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (uncategorizedBooks.isNotEmpty()) {
+            item(key = "detect-genres-banner") {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        sections.continuing?.let { hero ->
-                            item(key = "hero-continue") {
-                                ContinueReadingCompactCard(
-                                    book = hero,
-                                    isOpening = openingBookId == hero.id,
-                                    onContinue = { onContinueReading(hero) },
-                                    onSelectDetail = { onSelect(hero) },
-                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
-
-                        if (bookshelfMode && sections.compactPrimaryShelf.isNotEmpty()) {
-                            item(key = "shelf-primary-compact") {
-                                BookshelfSection(
-                                    title = stringResource(R.string.shelf_your_bookshelf),
-                                    books = sections.compactPrimaryShelf,
-                                    onSelect = onSelect,
-                                    reduceMotion = reduceMotion,
-                                    onSeeAll = onOpenLibrary,
-                                )
-                            }
+                        Text(
+                            text = if (isDetectingGenres) {
+                                stringResource(R.string.home_detecting_genres)
+                            } else {
+                                "${stringResource(R.string.shelf_genre_uncategorized)} (${uncategorizedBooks.size})"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (isDetectingGenres) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
                         } else {
-                            val readingRowBooks = if (bookshelfMode) sections.allReading else sections.otherReading
-                            if (readingRowBooks.isNotEmpty()) {
-                                item(key = "row-reading") {
-                                    HomeCollectionSection(
-                                        title = stringResource(R.string.currently_reading),
-                                        books = readingRowBooks,
-                                        isBookshelfMode = bookshelfMode,
-                                        reduceMotion = reduceMotion,
-                                        onSelect = onSelect,
-                                        onSeeAll = onOpenLibrary,
-                                    )
-                                }
-                            }
-                            if (sections.saved.isNotEmpty()) {
-                                item(key = "row-saved") {
-                                    HomeCollectionSection(
-                                        title = stringResource(R.string.section_saved),
-                                        books = sections.saved,
-                                        isBookshelfMode = bookshelfMode,
-                                        reduceMotion = reduceMotion,
-                                        onSelect = onSelect,
-                                        onSeeAll = onOpenLibrary,
-                                    )
-                                }
-                            }
-                            if (sections.recent.isNotEmpty()) {
-                                item(key = "row-recent") {
-                                    HomeCollectionSection(
-                                        title = stringResource(R.string.recently_added),
-                                        books = sections.recent,
-                                        isBookshelfMode = bookshelfMode,
-                                        reduceMotion = reduceMotion,
-                                        onSelect = onSelect,
-                                        onSeeAll = onOpenLibrary,
-                                    )
-                                }
-                            }
-                            if (sections.finished.isNotEmpty()) {
-                                item(key = "row-finished") {
-                                    HomeCollectionSection(
-                                        title = stringResource(R.string.finished_books),
-                                        books = sections.finished,
-                                        isBookshelfMode = bookshelfMode,
-                                        reduceMotion = reduceMotion,
-                                        onSelect = onSelect,
-                                        onSeeAll = onOpenLibrary,
-                                    )
-                                }
-                            }
-                            if (localRecommendations.isEmpty() && sections.unreadDiscovery.isNotEmpty() && books.size > 4) {
-                                item(key = "row-discover-local") {
-                                    HomeCollectionSection(
-                                        title = stringResource(R.string.discover_local),
-                                        books = sections.unreadDiscovery,
-                                        isBookshelfMode = bookshelfMode,
-                                        reduceMotion = reduceMotion,
-                                        onSelect = onSelect,
-                                        onSeeAll = onOpenLibrary,
-                                    )
-                                }
-                            }
-                        }
-
-                        if (localRecommendations.isNotEmpty()) {
-                            item(key = "row-local-recommendations") {
-                                LocalRecommendationsRow(
-                                    recommendations = localRecommendations,
-                                    onSelect = onSelect,
-                                    onSeeAll = onOpenLibrary,
-                                )
-                            }
-                        }
-                        if (externalRecommendationsStatus != ExternalRecommendationsStatus.NO_SIGNALS &&
-                            (externalRecommendations.isNotEmpty() || externalRecommendationsStatus == ExternalRecommendationsStatus.LOADING || externalRecommendationsStatus == ExternalRecommendationsStatus.ERROR)
-                        ) {
-                            item(key = "row-external-recommendations") {
-                                ExternalRecommendationsSection(
-                                    title = stringResource(R.string.rec_external_title),
-                                    recommendations = externalRecommendations,
-                                    status = externalRecommendationsStatus,
-                                    loadCover = loadExternalCover,
-                                    onSelect = onSelectExternalRecommendation,
-                                    onDismiss = onDismissExternalRecommendation,
-                                    onRefresh = onRefreshExternalRecommendations,
+                            TextButton(
+                                onClick = { onDetectMissingGenres(uncategorizedBooks) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.heightIn(min = 36.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.home_detect_genres_action),
+                                    style = MaterialTheme.typography.labelMedium,
                                 )
                             }
                         }
@@ -341,7 +593,117 @@ fun HomeScreen(
                 }
             }
         }
+
+        items(visibleGroups, key = { "genre-shelf-${it.id}" }) { group ->
+            HomeCollectionSection(
+                title = genreGroupLabel(group),
+                books = group.books,
+                isBookshelfMode = isBookshelfMode,
+                reduceMotion = reduceMotion,
+                onSelect = onSelect,
+                onSeeAll = onOpenLibrary,
+            )
+        }
     }
+}
+
+@Composable
+private fun TypeHomeBookshelves(
+    groups: List<TypeShelfGroup>,
+    selectedTypeName: String?,
+    onSelectTypeName: (String?) -> Unit,
+    isBookshelfMode: Boolean,
+    reduceMotion: Boolean,
+    onSelect: (Book) -> Unit,
+    onOpenLibrary: () -> Unit,
+) {
+    val visibleGroups = remember(groups, selectedTypeName) {
+        if (selectedTypeName == null) groups else groups.filter { it.kind.name == selectedTypeName }
+    }
+
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 96.dp),
+    ) {
+        if (groups.size > 1) {
+            item(key = "type-chips") {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item(key = "type-all") {
+                        FilterChip(
+                            selected = selectedTypeName == null,
+                            onClick = { onSelectTypeName(null) },
+                            label = { Text(stringResource(R.string.home_filter_all)) },
+                        )
+                    }
+                    items(groups, key = { it.kind.name }) { group ->
+                        val chipLabel = typeChipLabel(group.kind)
+                        FilterChip(
+                            selected = selectedTypeName == group.kind.name,
+                            onClick = {
+                                onSelectTypeName(if (selectedTypeName == group.kind.name) null else group.kind.name)
+                            },
+                            label = { Text("$chipLabel (${group.books.size})") },
+                        )
+                    }
+                }
+            }
+        }
+
+        items(visibleGroups, key = { "type-shelf-${it.kind.name}" }) { group ->
+            HomeCollectionSection(
+                title = typeShelfTitle(group.kind),
+                books = group.books,
+                isBookshelfMode = isBookshelfMode,
+                reduceMotion = reduceMotion,
+                onSelect = onSelect,
+                onSeeAll = onOpenLibrary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun genreGroupLabel(group: GenreShelfGroup): String = when (group.bucket) {
+    GenreBucketKey.FANTASY -> stringResource(R.string.shelf_genre_fantasy)
+    GenreBucketKey.SCIFI -> stringResource(R.string.shelf_genre_scifi)
+    GenreBucketKey.MYSTERY_THRILLER -> stringResource(R.string.shelf_genre_mystery_thriller)
+    GenreBucketKey.HORROR -> stringResource(R.string.shelf_genre_horror)
+    GenreBucketKey.ROMANCE -> stringResource(R.string.shelf_genre_romance)
+    GenreBucketKey.HISTORY_BIO -> stringResource(R.string.shelf_genre_history_bio)
+    GenreBucketKey.PHILOSOPHY_ESSAY -> stringResource(R.string.shelf_genre_philosophy_essay)
+    GenreBucketKey.SCIENCE_TECH -> stringResource(R.string.shelf_genre_science_tech)
+    GenreBucketKey.ADVENTURE -> stringResource(R.string.shelf_genre_adventure)
+    GenreBucketKey.POETRY_DRAMA -> stringResource(R.string.shelf_genre_poetry_drama)
+    GenreBucketKey.SHORT_STORIES -> stringResource(R.string.shelf_genre_short_stories)
+    GenreBucketKey.COMICS -> stringResource(R.string.shelf_genre_comics)
+    GenreBucketKey.CUSTOM -> group.customLabel ?: stringResource(R.string.shelf_genre_uncategorized)
+    GenreBucketKey.UNCATEGORIZED -> stringResource(R.string.shelf_genre_uncategorized)
+}
+
+@Composable
+private fun typeShelfTitle(kind: TypeShelfKind): String = when (kind) {
+    TypeShelfKind.EPUB -> stringResource(R.string.type_shelf_epub)
+    TypeShelfKind.PDF -> stringResource(R.string.type_shelf_pdf)
+    TypeShelfKind.SHORT_READS -> stringResource(R.string.type_shelf_short)
+    TypeShelfKind.MEDIUM_READS -> stringResource(R.string.type_shelf_medium)
+    TypeShelfKind.LONG_READS -> stringResource(R.string.type_shelf_long)
+    TypeShelfKind.SAVED -> stringResource(R.string.section_saved)
+    TypeShelfKind.FINISHED -> stringResource(R.string.finished_books)
+}
+
+@Composable
+private fun typeChipLabel(kind: TypeShelfKind): String = when (kind) {
+    TypeShelfKind.EPUB -> stringResource(R.string.type_chip_epub)
+    TypeShelfKind.PDF -> stringResource(R.string.type_chip_pdf)
+    TypeShelfKind.SHORT_READS -> stringResource(R.string.type_chip_short)
+    TypeShelfKind.MEDIUM_READS -> stringResource(R.string.type_chip_medium)
+    TypeShelfKind.LONG_READS -> stringResource(R.string.type_chip_long)
+    TypeShelfKind.SAVED -> stringResource(R.string.saved_books)
+    TypeShelfKind.FINISHED -> stringResource(R.string.finished_books)
 }
 
 @Composable
@@ -502,6 +864,14 @@ private fun ContinueReadingCompactCard(
 ) {
     val progress = book.progress.coerceIn(0f, 1f)
     val percent = (progress * 100f).roundToInt()
+    val totalPages = book.pageCount?.takeIf { it > 0 }
+    val progressCaption = if (totalPages != null && percent > 0) {
+        val currentApprox = (progress * totalPages).roundToInt().coerceIn(1, totalPages)
+        stringResource(R.string.detail_progress_with_pages, percent, currentApprox, totalPages)
+    } else {
+        stringResource(R.string.home_continue_progress, percent)
+    }
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -560,9 +930,10 @@ private fun ContinueReadingCompactCard(
                         trackColor = MaterialTheme.colorScheme.surface,
                     )
                     Text(
-                        text = stringResource(R.string.home_continue_progress, percent),
+                        text = progressCaption,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
                     )
                 }
             }

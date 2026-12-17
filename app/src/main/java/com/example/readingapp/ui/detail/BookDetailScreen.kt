@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,6 +45,7 @@ fun BookDetailScreen(
     isOpening: Boolean = false,
 ) {
     var confirmDelete by remember { mutableStateOf(false) }
+    var fullscreenInspectFace by remember(book.id) { mutableStateOf<BookInspectFace?>(null) }
     val titleLabel = displayTitle(book)
     val authorLabel = displayAuthor(book)
     val progress = book.progress.coerceIn(0f, 1f)
@@ -82,6 +84,7 @@ fun BookDetailScreen(
         color = MaterialTheme.colorScheme.background,
         contentColor = MaterialTheme.colorScheme.onBackground,
     ) {
+        Box(Modifier.fillMaxSize()) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -123,6 +126,8 @@ fun BookDetailScreen(
                     book = book,
                     reduceMotion = reduceMotion,
                     metadataState = metadataState,
+                    onRequestFullscreen = { face -> fullscreenInspectFace = face },
+                    modifier = Modifier.zIndex(20f),
                 )
                 Spacer(Modifier.height(16.dp))
                 Row(
@@ -378,6 +383,15 @@ fun BookDetailScreen(
 
                 MetadataStatus(metadataState, book, onRetryMetadata)
             }
+        }
+        FullscreenBook3DOverlay(
+            visible = fullscreenInspectFace != null,
+            book = book,
+            initialFace = fullscreenInspectFace ?: BookInspectFace.FRONT,
+            reduceMotion = reduceMotion,
+            metadataState = metadataState,
+            onDismiss = { fullscreenInspectFace = null },
+        )
         }
     }
 }
