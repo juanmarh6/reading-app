@@ -26,3 +26,8 @@ local.properties
 # Local agent worktrees and skill registry cache
 .worktrees/
 .atl/
+
+# Obsidian vault local workspace and trash
+vault/.obsidian/workspace.json
+vault/.obsidian/workspace-mobile.json
+vault/.trash/
