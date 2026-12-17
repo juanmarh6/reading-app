@@ -1,6 +1,9 @@
 package com.example.readingapp.ui.components
 
 import com.example.readingapp.Book
+import com.example.readingapp.BookMetadata
+import com.example.readingapp.data.EpubBookParser
+import com.example.readingapp.mergeMetadata
 import com.example.readingapp.ui.detail.BookInspectFace
 import com.example.readingapp.ui.detail.computeBook3DHinge
 import com.example.readingapp.ui.detail.generateBarcodePattern
@@ -93,12 +96,52 @@ class SpineAppearanceTest {
         val thin = SpineAppearance.geometryFor(book, fileSizeBytes = 120_000L)
         val thick = SpineAppearance.geometryFor(book, fileSizeBytes = 5_000_000L)
 
-        assertTrue(thin.widthDp in 44..56)
-        assertTrue(thick.widthDp in 44..56)
+        assertTrue(thin.widthDp in 38..64)
+        assertTrue(thick.widthDp in 38..64)
         assertTrue(thin.heightDp in 160..188)
         assertTrue("Expected larger book file to produce wider spine", thick.widthDp > thin.widthDp)
         assertEquals(thin.heightDp, thick.heightDp)
         assertEquals(thin.style, thick.style)
+    }
+
+    @Test
+    fun `pageCount drives shelf and 3D spine width monotonically within stylish bounds`() {
+        val novella = sampleBook(id = "short").copy(pageCount = 60)
+        val standard = sampleBook(id = "mid").copy(pageCount = 350)
+        val epic = sampleBook(id = "long").copy(pageCount = 900)
+        val giant = sampleBook(id = "giant").copy(pageCount = 3000)
+
+        val wNovella = SpineAppearance.geometryFor(novella).widthDp
+        val wStandard = SpineAppearance.geometryFor(standard).widthDp
+        val wEpic = SpineAppearance.geometryFor(epic).widthDp
+        val wGiant = SpineAppearance.geometryFor(giant).widthDp
+
+        assertEquals(38, wNovella)
+        assertTrue("Expected standard book wider than novella ($wStandard vs $wNovella)", wStandard > wNovella)
+        assertTrue("Expected epic wider than standard ($wEpic vs $wStandard)", wEpic > wStandard)
+        assertEquals(64, wGiant)
+
+        val dNovella = SpineAppearance.detailSpineWidthDp(novella)
+        val dEpic = SpineAppearance.detailSpineWidthDp(epic)
+        val dGiant = SpineAppearance.detailSpineWidthDp(giant)
+        assertEquals(24, dNovella)
+        assertTrue(dEpic in 25..44)
+        assertEquals(44, dGiant)
+    }
+
+    @Test
+    fun `estimatePagesFromXhtmlBytes produces realistic paperback estimates`() {
+        assertEquals(null, EpubBookParser.estimatePagesFromXhtmlBytes(0L, 0))
+        val novella = EpubBookParser.estimatePagesFromXhtmlBytes(285_000L, 12)!!
+        val novel = EpubBookParser.estimatePagesFromXhtmlBytes(730_000L, 24)!!
+        val epic = EpubBookParser.estimatePagesFromXhtmlBytes(2_000_000L, 60)!!
+
+        assertTrue("Expected novella ~130 pages, got $novella", novella in 100..170)
+        assertTrue("Expected novel ~340 pages, got $novel", novel in 280..420)
+        assertTrue("Expected epic ~930 pages, got $epic", epic in 800..1100)
+
+        val merged = mergeMetadata(BookMetadata(pageCount = null), BookMetadata(pageCount = 412))
+        assertEquals(412, merged.pageCount)
     }
 
     @Test

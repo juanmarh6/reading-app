@@ -156,6 +156,24 @@ fun BookDetailScreen(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
+                    book.pageCount?.takeIf { it > 0 }?.let { pages ->
+                        val pagesText = if (pages == 1) {
+                            stringResource(R.string.detail_pages_short_one)
+                        } else {
+                            stringResource(R.string.detail_pages_short_many, pages)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                        ) {
+                            Text(
+                                text = pagesText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
                 }
                 Spacer(Modifier.height(12.dp))
                 Text(
@@ -185,9 +203,14 @@ fun BookDetailScreen(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        val totalPages = book.pageCount?.takeIf { it > 0 }
                         val progressLabel = when {
                             status == ReadingStatus.FINISHED -> stringResource(R.string.detail_progress_finished)
                             percent <= 0 -> stringResource(R.string.detail_progress_not_started)
+                            totalPages != null -> {
+                                val currentApproxPage = (progress * totalPages).roundToInt().coerceIn(1, totalPages)
+                                stringResource(R.string.detail_progress_with_pages, percent, currentApproxPage, totalPages)
+                            }
                             else -> stringResource(R.string.home_continue_progress, percent)
                         }
                         Text(
@@ -286,6 +309,7 @@ fun BookDetailScreen(
                     !book.publisher.isNullOrBlank() ||
                     !book.year.isNullOrBlank() ||
                     !book.isbn.isNullOrBlank() ||
+                    (book.pageCount != null && book.pageCount > 0) ||
                     decodedSubjects.isNotEmpty()
                 if (hasEditorialDetails) {
                     Spacer(Modifier.height(18.dp))
@@ -332,6 +356,7 @@ fun BookDetailScreen(
                                 }
                             }
                             val facts = buildList {
+                                book.pageCount?.takeIf { it > 0 }?.let { add(stringResource(R.string.detail_pages_value, it)) }
                                 book.publisher?.takeIf(String::isNotBlank)?.let { add(stringResource(R.string.publisher_value, it)) }
                                 book.year?.takeIf(String::isNotBlank)?.let { add(stringResource(R.string.year_value, it)) }
                                 book.isbn?.takeIf(String::isNotBlank)?.let { add(stringResource(R.string.isbn_value, it)) }

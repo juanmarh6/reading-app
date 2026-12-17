@@ -508,4 +508,8 @@
     <string name="detail_back_cover_local_edition">Edición digital</string>
     <string name="home_importing_book">Importando libro…</string>
     <string name="opening_book">Abriendo libro…</string>
+    <string name="detail_pages_short_one">1 pág.</string>
+    <string name="detail_pages_short_many">%1$d págs.</string>
+    <string name="detail_pages_value">Páginas: %1$d</string>
+    <string name="detail_progress_with_pages">%1$d%% · pág. %2$d de %3$d</string>
 </resources>

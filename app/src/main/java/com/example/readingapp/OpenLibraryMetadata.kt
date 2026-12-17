@@ -90,6 +90,10 @@ class OpenLibraryMetadata internal constructor(
             val coverUrl = coverId?.let { "${coversBaseUrl.trimEnd('/')}/b/id/$it-L.jpg" }
                 ?: resolvedIsbn?.let { "${coversBaseUrl.trimEnd('/')}/b/isbn/${encodeQuery(it)}-L.jpg?default=false" }
 
+            val pageCount = doc.optInt("number_of_pages", 0).takeIf { it > 0 }
+                ?: searchDoc?.optInt("number_of_pages_median", 0)?.takeIf { it > 0 }
+                ?: workJson?.optInt("number_of_pages", 0)?.takeIf { it > 0 }
+
             runCatching {
                 android.util.Log.i("ReadingMetadata", "bookId=${book.id} result=${if (selection.exactIsbn) "isbn_exact" else "title_author_confident"}")
             }
@@ -109,6 +113,7 @@ class OpenLibraryMetadata internal constructor(
                 language = language,
                 workKey = workKey,
                 authorKey = authorKey,
+                pageCount = pageCount,
             )
         } catch (e: CancellationException) {
             throw e

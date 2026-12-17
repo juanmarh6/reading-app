@@ -180,8 +180,11 @@ fun InteractiveBook3D(
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberSpinePalette(book)
-    val geometry = remember(book.id, book.title, book.author, book.format) {
+    val geometry = remember(book.id, book.title, book.author, book.format, book.pageCount) {
         SpineAppearance.geometryFor(book)
+    }
+    val detailSpineDp = remember(book.id, book.format, book.pageCount) {
+        SpineAppearance.detailSpineWidthDp(book).dp
     }
     val subjects = remember(book.subjects) { SubjectNormalizer.decodeSubjects(book.subjects) }
     val titleLabel = displayTitle(book)
@@ -209,7 +212,7 @@ fun InteractiveBook3D(
     }
 
     val coverWidthDp = 180.dp
-    val spineWidthDp = 34.dp
+    val spineWidthDp = detailSpineDp
     val bookHeightDp = 258.dp
     val coverWidthPx = with(density) { coverWidthDp.toPx() }
     val spineWidthPx = with(density) { spineWidthDp.toPx() }
@@ -816,9 +819,14 @@ private fun HardcoverBackFace(
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         val publisherLabel = book.publisher?.takeIf(String::isNotBlank)
                             ?: stringResource(R.string.app_name)
-                        val yearLabel = book.year?.takeIf(String::isNotBlank)?.let {
+                        val yearPart = book.year?.takeIf(String::isNotBlank)?.let {
                             stringResource(R.string.detail_back_cover_edition_year, it)
                         } ?: stringResource(R.string.detail_back_cover_local_edition)
+                        val pagesPart = book.pageCount?.takeIf { it > 0 }?.let { count ->
+                            if (count == 1) stringResource(R.string.detail_pages_short_one)
+                            else stringResource(R.string.detail_pages_short_many, count)
+                        }
+                        val subline = if (pagesPart != null) "$yearPart · $pagesPart" else yearPart
                         Text(
                             text = publisherLabel,
                             color = textColor,
@@ -828,7 +836,7 @@ private fun HardcoverBackFace(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = yearLabel,
+                            text = subline,
                             color = secondaryTextColor,
                             fontSize = 8.sp,
                             maxLines = 1,

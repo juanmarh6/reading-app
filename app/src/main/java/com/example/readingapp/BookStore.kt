@@ -40,6 +40,7 @@ data class Book(
     val language: String? = null,
     val openLibraryWorkKey: String? = null,
     val openLibraryAuthorKey: String? = null,
+    val pageCount: Int? = null,
 )
 
 @Entity(tableName = "dismissed_recommendations")
@@ -99,12 +100,13 @@ data class ReaderHighlight(
     @Query("UPDATE books SET saved = :saved WHERE id = :id") suspend fun setSaved(id: String, saved: Boolean)
     @Query("UPDATE books SET lastOpenedAt = :time WHERE id = :id") suspend fun markOpened(id: String, time: Long)
     @Query("UPDATE books SET userRating = :rating, ratedAt = :ratedAt WHERE id = :id") suspend fun updateRating(id: String, rating: Int, ratedAt: Long?)
+    @Query("UPDATE books SET pageCount = :pageCount WHERE id = :id") suspend fun updatePageCount(id: String, pageCount: Int)
     @Query("SELECT bookId, COUNT(*) AS count FROM reader_bookmarks GROUP BY bookId") fun observeBookmarkCounts(): Flow<List<BookAnnotationCount>>
     @Query("SELECT bookId, COUNT(*) AS count FROM reader_highlights GROUP BY bookId") fun observeHighlightCounts(): Flow<List<BookAnnotationCount>>
     @Query("SELECT * FROM dismissed_recommendations ORDER BY dismissedAt DESC") fun observeDismissedRecommendations(): Flow<List<DismissedRecommendation>>
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun dismissRecommendation(item: DismissedRecommendation)
     @Query("DELETE FROM dismissed_recommendations") suspend fun clearDismissedRecommendations()
-    @Query("UPDATE books SET title = CASE WHEN title = '' OR title = 'Untitled book' THEN :title ELSE title END, author = CASE WHEN author = '' OR author = 'Unknown author' THEN :author ELSE author END, isbn = COALESCE(NULLIF(isbn, ''), :isbn), publisher = COALESCE(NULLIF(publisher, ''), :publisher), description = COALESCE(NULLIF(description, ''), :description), year = COALESCE(NULLIF(year, ''), :year), coverPath = COALESCE(NULLIF(coverPath, ''), :coverPath), subjects = COALESCE(NULLIF(subjects, ''), :subjects), language = COALESCE(NULLIF(language, ''), :language), openLibraryWorkKey = COALESCE(NULLIF(openLibraryWorkKey, ''), :openLibraryWorkKey), openLibraryAuthorKey = COALESCE(NULLIF(openLibraryAuthorKey, ''), :openLibraryAuthorKey) WHERE id = :id")
+    @Query("UPDATE books SET title = CASE WHEN title = '' OR title = 'Untitled book' THEN :title ELSE title END, author = CASE WHEN author = '' OR author = 'Unknown author' THEN :author ELSE author END, isbn = COALESCE(NULLIF(isbn, ''), :isbn), publisher = COALESCE(NULLIF(publisher, ''), :publisher), description = COALESCE(NULLIF(description, ''), :description), year = COALESCE(NULLIF(year, ''), :year), coverPath = COALESCE(NULLIF(coverPath, ''), :coverPath), subjects = COALESCE(NULLIF(subjects, ''), :subjects), language = COALESCE(NULLIF(language, ''), :language), openLibraryWorkKey = COALESCE(NULLIF(openLibraryWorkKey, ''), :openLibraryWorkKey), openLibraryAuthorKey = COALESCE(NULLIF(openLibraryAuthorKey, ''), :openLibraryAuthorKey), pageCount = COALESCE(NULLIF(pageCount, 0), :pageCount) WHERE id = :id")
     suspend fun enrich(
         id: String,
         title: String,
@@ -118,10 +120,11 @@ data class ReaderHighlight(
         language: String? = null,
         openLibraryWorkKey: String? = null,
         openLibraryAuthorKey: String? = null,
+        pageCount: Int? = null,
     )
 }
 
-@Database(entities = [Book::class, ReaderBookmark::class, ReaderHighlight::class, DismissedRecommendation::class], version = 8, exportSchema = false)
+@Database(entities = [Book::class, ReaderBookmark::class, ReaderHighlight::class, DismissedRecommendation::class], version = 9, exportSchema = false)
 abstract class ReadingDatabase : RoomDatabase() {
     abstract fun books(): BookDao
     companion object {
@@ -200,9 +203,14 @@ abstract class ReadingDatabase : RoomDatabase() {
                 )
             }
         }
+        internal val migration8To9 = object : Migration(8, 9) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE books ADD COLUMN pageCount INTEGER")
+            }
+        }
         fun get(context: Context) = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context, ReadingDatabase::class.java, "reading.db")
-                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6, migration6To7, migration7To8).build().also { instance = it }
+                .addMigrations(migration1To2, migration2To3, migration3To4, migration4To5, migration5To6, migration6To7, migration7To8, migration8To9).build().also { instance = it }
         }
     }
 }
@@ -492,6 +500,7 @@ data class BookMetadata(
     val language: String? = null,
     val workKey: String? = null,
     val authorKey: String? = null,
+    val pageCount: Int? = null,
 )
 data class EpubMetadata(
     val title: String,
@@ -500,6 +509,7 @@ data class EpubMetadata(
     val isbn: String?,
     val subjects: List<String> = emptyList(),
     val language: String? = null,
+    val pageCount: Int? = null,
 )
 
 fun mergeMetadata(local: BookMetadata, remote: BookMetadata): BookMetadata = BookMetadata(
@@ -514,6 +524,7 @@ fun mergeMetadata(local: BookMetadata, remote: BookMetadata): BookMetadata = Boo
     language = local.language ?: remote.language,
     workKey = local.workKey ?: remote.workKey,
     authorKey = local.authorKey ?: remote.authorKey,
+    pageCount = local.pageCount?.takeIf { it > 0 } ?: remote.pageCount?.takeIf { it > 0 },
 )
 
 enum class ReadingStatus { FINISHED, READING, SAVED, NEW }

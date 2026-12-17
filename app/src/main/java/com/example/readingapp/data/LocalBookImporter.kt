@@ -35,6 +35,7 @@ object LocalBookImporter {
         validateEpub: (File) -> Unit = EpubBookParser::requireValidEpub,
         parseEpubMetadata: (File) -> EpubMetadata = EpubBookParser::metadata,
         extractPdfCover: (File) -> String? = PdfCoverExtractor::extractFirstPageCover,
+        extractPdfPageCount: (File) -> Int? = PdfCoverExtractor::extractPageCount,
         idGenerator: () -> String = { UUID.randomUUID().toString() },
     ): Book {
         val format = resolveFormat(displayName, mimeType)
@@ -51,6 +52,7 @@ object LocalBookImporter {
                     validateEpub = validateEpub,
                     parseEpubMetadata = parseEpubMetadata,
                     extractPdfCover = extractPdfCover,
+                    extractPdfPageCount = extractPdfPageCount,
                 )
             }
             currentCoroutineContext().ensureActive()
@@ -83,6 +85,7 @@ object LocalBookImporter {
         validateEpub: (File) -> Unit,
         parseEpubMetadata: (File) -> EpubMetadata,
         extractPdfCover: (File) -> String?,
+        extractPdfPageCount: (File) -> Int?,
     ): Book {
         file.parentFile?.let { parent ->
             if (!parent.exists()) parent.mkdirs()
@@ -91,6 +94,7 @@ object LocalBookImporter {
             file.outputStream().use { sink -> source.copyTo(sink) }
         }
         var pdfCoverPath: String? = null
+        var pdfPageCount: Int? = null
         val metadata = when (format) {
             "epub" -> {
                 validateEpub(file)
@@ -99,6 +103,7 @@ object LocalBookImporter {
             "pdf" -> {
                 requireValidPdf(file)
                 pdfCoverPath = extractPdfCover(file)
+                pdfPageCount = extractPdfPageCount(file)
                 null
             }
             else -> throw IllegalArgumentException("Unsupported book format: $format")
@@ -117,6 +122,7 @@ object LocalBookImporter {
             isbn = metadata?.isbn,
             subjects = metadata?.subjects?.let(SubjectNormalizer::encodeSubjects),
             language = metadata?.language,
+            pageCount = metadata?.pageCount ?: pdfPageCount,
         )
     }
 

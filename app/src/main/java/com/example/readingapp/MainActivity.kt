@@ -234,6 +234,27 @@ private fun AppRoot(
     val booksState by dao.observeAll().collectAsState(initial = null)
     val isLibraryLoading = booksState == null
     val books = booksState.orEmpty()
+    val attemptedPageBackfillIds = remember { mutableSetOf<String>() }
+    LaunchedEffect(books) {
+        val missingPages = books.filter { it.pageCount == null && it.id !in attemptedPageBackfillIds }
+        if (missingPages.isEmpty()) return@LaunchedEffect
+        missingPages.forEach { attemptedPageBackfillIds.add(it.id) }
+        withContext(SpinePaletteCache.extractionDispatcher) {
+            delay(700L)
+            for (book in missingPages) {
+                val file = File(book.filePath)
+                if (!file.isFile) continue
+                val computed = if (book.format.equals("pdf", ignoreCase = true)) {
+                    com.example.readingapp.data.PdfCoverExtractor.extractPageCount(file)
+                } else {
+                    EpubBookParser.estimatePageCount(file)
+                }
+                if (computed != null && computed > 0) {
+                    dao.updatePageCount(book.id, computed)
+                }
+            }
+        }
+    }
     val hideFinished by preferences.hideFinished.collectAsState(initial = false)
     val reduceMotion by preferences.reduceMotion.collectAsState(initial = false)
     val homeLayout by preferences.homeLayout.collectAsState(initial = "spines")
@@ -625,9 +646,16 @@ private fun enrichMetadata(book: Book, service: OpenLibraryMetadata, dao: BookDa
                     language = book.language,
                     workKey = book.openLibraryWorkKey,
                     authorKey = book.openLibraryAuthorKey,
+                    pageCount = book.pageCount,
                 ),
                 metadata,
             )
+            // Prefer authoritative remote page count for EPUBs when available; keep exact local page count for PDFs.
+            val resolvedPageCount = if (book.format.equals("pdf", ignoreCase = true)) {
+                book.pageCount ?: metadata.pageCount
+            } else {
+                metadata.pageCount?.takeIf { it > 0 } ?: merged.pageCount
+            }
             dao.enrich(
                 id = book.id,
                 title = merged.title ?: book.title,
@@ -641,7 +669,11 @@ private fun enrichMetadata(book: Book, service: OpenLibraryMetadata, dao: BookDa
                 language = merged.language,
                 openLibraryWorkKey = merged.workKey,
                 openLibraryAuthorKey = merged.authorKey,
+                pageCount = resolvedPageCount,
             )
+            if (resolvedPageCount != null && resolvedPageCount > 0 && resolvedPageCount != book.pageCount) {
+                dao.updatePageCount(book.id, resolvedPageCount)
+            }
             states[book.id] = MetadataUiState.AVAILABLE
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (_: Exception) { states[book.id] = MetadataUiState.UNAVAILABLE }
@@ -742,6 +774,7 @@ private fun prepareDownloadedBook(context: Context, acquired: AcquiredFile, edit
                 description = edition.description,
                 year = edition.year,
                 language = editionLanguage,
+                pageCount = com.example.readingapp.data.PdfCoverExtractor.extractPageCount(file),
             )
         }
         EpubBookParser.requireValidEpub(acquired.file)
@@ -765,6 +798,7 @@ private fun prepareDownloadedBook(context: Context, acquired: AcquiredFile, edit
             year = edition.year,
             subjects = SubjectNormalizer.encodeSubjects(metadata.subjects),
             language = metadata.language ?: editionLanguage,
+            pageCount = metadata.pageCount,
         )
     } catch (e: Exception) {
         cleanupFinalCopy(file)

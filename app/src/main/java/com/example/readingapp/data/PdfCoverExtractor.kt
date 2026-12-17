@@ -20,6 +20,15 @@ object PdfCoverExtractor {
     private const val TARGET_MAX_WIDTH = 480
     private const val TARGET_MAX_HEIGHT = 720
 
+    fun extractPageCount(pdfFile: File): Int? = runCatching {
+        if (!pdfFile.isFile || !pdfFile.canRead()) return null
+        ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+            PdfRenderer(descriptor).use { renderer ->
+                renderer.pageCount.takeIf { it > 0 }
+            }
+        }
+    }.getOrNull()
+
     fun extractFirstPageCover(pdfFile: File): String? = runCatching {
         if (!pdfFile.isFile || !pdfFile.canRead()) return null
         val target = File(pdfFile.parentFile, "${pdfFile.nameWithoutExtension}-cover.jpg")

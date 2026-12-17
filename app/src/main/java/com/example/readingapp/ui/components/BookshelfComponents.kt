@@ -374,7 +374,7 @@ fun BookSpineItem(
 ) {
     val palette = rememberSpinePalette(book)
     val fileSize = rememberSpineFileSize(book.filePath)
-    val geometry = remember(book.id, book.title, book.author, book.format, fileSize) {
+    val geometry = remember(book.id, book.title, book.author, book.format, book.pageCount, fileSize) {
         SpineAppearance.geometryFor(book, fileSize)
     }
     val status = readingStatus(book)

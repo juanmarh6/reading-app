@@ -72,10 +72,14 @@ object SpineAppearance {
     private const val DARK_TEXT_ARGB: Int = 0xFF1D1A15.toInt()
     private const val DARK_SUBTEXT_ARGB: Int = 0xBD1D1A15.toInt()
 
-    private const val MIN_SPINE_WIDTH_DP = 44
-    private const val MAX_SPINE_WIDTH_DP = 56
+    private const val MIN_SPINE_WIDTH_DP = 38
+    private const val MAX_SPINE_WIDTH_DP = 64
     private const val MIN_SPINE_HEIGHT_DP = 160
     private const val MAX_SPINE_HEIGHT_DP = 188
+    private const val MIN_PAGES_REF = 60.0
+    private const val MAX_PAGES_REF = 1100.0
+    private const val MIN_3D_SPINE_DP = 24
+    private const val MAX_3D_SPINE_DP = 44
 
     fun fallbackSeed(book: Book): Int =
         (book.id.hashCode() * 31) xor (book.title.lowercase().hashCode() * 17) xor book.author.lowercase().hashCode()
@@ -87,10 +91,11 @@ object SpineAppearance {
 
     /**
      * Computes organic, deterministic spine width, height, editorial style, and compact labels.
+     * Prefers [Book.pageCount] when known, falling back cleanly to file size / deterministic bounds.
      */
     fun geometryFor(book: Book, fileSizeBytes: Long? = null): SpineGeometry {
         val seed = fallbackSeed(book)
-        val widthDp = computeWidthDp(seed, book.format, fileSizeBytes)
+        val widthDp = computeWidthDp(seed, book.format, book.pageCount, fileSizeBytes)
         val heightDp = MIN_SPINE_HEIGHT_DP + positiveMod(seed ushr 5, MAX_SPINE_HEIGHT_DP - MIN_SPINE_HEIGHT_DP + 1)
         val style = SpineStyle.entries[positiveMod(seed ushr 11, SpineStyle.entries.size)]
         return SpineGeometry(
@@ -102,29 +107,64 @@ object SpineAppearance {
         )
     }
 
-    internal fun computeWidthDp(seed: Int, format: String, fileSizeBytes: Long?): Int {
+    /**
+     * Maps page count onto a realistic, bounded 3D book thickness for the detail inspector.
+     */
+    fun detailSpineWidthDp(book: Book, fileSizeBytes: Long? = null): Int {
+        val pages = book.pageCount?.takeIf { it > 0 }
+        if (pages != null) {
+            val t = normalizedPageFraction(pages)
+            return (MIN_3D_SPINE_DP + t * (MAX_3D_SPINE_DP - MIN_3D_SPINE_DP))
+                .roundToInt()
+                .coerceIn(MIN_3D_SPINE_DP, MAX_3D_SPINE_DP)
+        }
+        val shelfW = computeWidthDp(fallbackSeed(book), book.format, null, fileSizeBytes)
+        val ratio = (shelfW - MIN_SPINE_WIDTH_DP).toFloat() / (MAX_SPINE_WIDTH_DP - MIN_SPINE_WIDTH_DP).toFloat()
+        return (MIN_3D_SPINE_DP + ratio * (MAX_3D_SPINE_DP - MIN_3D_SPINE_DP))
+            .roundToInt()
+            .coerceIn(MIN_3D_SPINE_DP, MAX_3D_SPINE_DP)
+    }
+
+    internal fun computeWidthDp(
+        seed: Int,
+        format: String,
+        pageCount: Int? = null,
+        fileSizeBytes: Long? = null,
+    ): Int {
+        if (pageCount != null && pageCount > 0) {
+            val t = normalizedPageFraction(pageCount)
+            val width = (MIN_SPINE_WIDTH_DP + t * (MAX_SPINE_WIDTH_DP - MIN_SPINE_WIDTH_DP)).roundToInt()
+            return width.coerceIn(MIN_SPINE_WIDTH_DP, MAX_SPINE_WIDTH_DP)
+        }
         val jitter = positiveMod(seed, 5) - 2 // -2..+2 dp natural variation
         val baseWidth = if (fileSizeBytes != null && fileSizeBytes > 0L) {
             val kb = fileSizeBytes / 1024L
             val normalized = when {
                 format.equals("pdf", ignoreCase = true) -> when {
-                    kb < 1_500L -> 46
-                    kb < 6_000L -> 50
-                    kb < 18_000L -> 53
-                    else -> 55
+                    kb < 1_500L -> 44
+                    kb < 6_000L -> 48
+                    kb < 18_000L -> 52
+                    else -> 56
                 }
                 else -> when {
-                    kb < 350L -> 45
-                    kb < 900L -> 48
+                    kb < 350L -> 42
+                    kb < 900L -> 47
                     kb < 2_500L -> 51
-                    else -> 54
+                    else -> 56
                 }
             }
             normalized + jitter
         } else {
-            MIN_SPINE_WIDTH_DP + positiveMod(seed ushr 2, MAX_SPINE_WIDTH_DP - MIN_SPINE_WIDTH_DP + 1)
+            42 + positiveMod(seed ushr 2, 13) // 42..54 dp balanced fallback
         }
         return baseWidth.coerceIn(MIN_SPINE_WIDTH_DP, MAX_SPINE_WIDTH_DP)
+    }
+
+    private fun normalizedPageFraction(pageCount: Int): Double {
+        val clamped = pageCount.toDouble().coerceIn(MIN_PAGES_REF, MAX_PAGES_REF)
+        val minSqrt = kotlin.math.sqrt(MIN_PAGES_REF)
+        val maxSqrt = kotlin.math.sqrt(MAX_PAGES_REF)
+        return ((kotlin.math.sqrt(clamped) - minSqrt) / (maxSqrt - minSqrt)).coerceIn(0.0, 1.0)
     }
 
     /**
