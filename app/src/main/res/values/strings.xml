@@ -506,4 +506,6 @@
     <string name="detail_back_cover_no_synopsis">Sin sinopsis disponible todavía. Puedes completar los datos de esta edición más abajo.</string>
     <string name="detail_back_cover_edition_year">Edición %1$s</string>
     <string name="detail_back_cover_local_edition">Edición digital</string>
+    <string name="home_importing_book">Importando libro…</string>
+    <string name="opening_book">Abriendo libro…</string>
 </resources>

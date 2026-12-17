@@ -1,8 +1,12 @@
 package com.example.readingapp.ui.components
 
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -47,13 +51,32 @@ import com.example.readingapp.ReadingStatus
 import com.example.readingapp.displayAuthor
 import com.example.readingapp.displayTitle
 import com.example.readingapp.readingStatus
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
+// Hoisted proportional Brushes: zero per-frame object allocations during shelf scrolling.
+private val SpineHorizontalShadingBrush = Brush.horizontalGradient(
+    0.0f to Color.White.copy(alpha = 0.24f),
+    0.12f to Color.White.copy(alpha = 0.08f),
+    0.26f to Color.Transparent,
+    0.76f to Color.Transparent,
+    0.92f to Color.Black.copy(alpha = 0.24f),
+    1.0f to Color.Black.copy(alpha = 0.42f),
+)
+
+private val SpineVerticalShadingBrush = Brush.verticalGradient(
+    0.0f to Color.White.copy(alpha = 0.16f),
+    0.05f to Color.Transparent,
+    0.93f to Color.Transparent,
+    1.0f to Color.Black.copy(alpha = 0.30f),
+)
+
+private val SpineShape = RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp, bottomStart = 2.dp, bottomEnd = 2.dp)
+private val RibbonGold = Color(0xFFE6B96A)
+
 /**
- * Resolves a book's [SpinePalette] synchronously from cache when available, or extracts it
- * asynchronously from the book's local cover thumbnail on [Dispatchers.Default].
+ * Resolves a book's [SpinePalette] synchronously from the two-tier cache when available, or
+ * samples a tiny (~32x48) micro-bitmap on the bounded extraction dispatcher and persists it.
  */
 @Composable
 fun rememberSpinePalette(book: Book): SpinePalette {
@@ -71,13 +94,21 @@ fun rememberSpinePalette(book: Book): SpinePalette {
             value = cached
             return@produceState
         }
-        val bitmap = CoverBitmapCache.getCached(CoverBitmapCache.localKey(coverPath, CoverBucket.THUMBNAIL))
-            ?: CoverBitmapCache.loadLocal(coverPath, CoverBucket.THUMBNAIL)
-        if (bitmap != null) {
-            val extracted = withContext(Dispatchers.Default) {
-                SpineAppearance.extractFromBitmap(bitmap, seed)
+        val extracted = withContext(SpinePaletteCache.extractionDispatcher) {
+            SpinePaletteCache.get(coverPath)?.let { return@withContext it }
+            val micro = CoverBitmapCache.decodeMicroForPaletteSync(coverPath) ?: return@withContext null
+            val result = SpineAppearance.extractFromBitmap(micro, seed)
+            // Recycle ephemeral micro-bitmap only if it was freshly decoded (not shared with CoverBitmapCache).
+            val isShared = CoverBucket.entries.any {
+                CoverBitmapCache.getCached(CoverBitmapCache.localKey(coverPath, it)) === micro
             }
-            SpinePaletteCache.put(coverPath, extracted)
+            if (!isShared && !micro.isRecycled) {
+                micro.recycle()
+            }
+            SpinePaletteCache.put(coverPath, result)
+            result
+        }
+        if (extracted != null) {
             value = extracted
         }
     }
@@ -89,9 +120,106 @@ private fun rememberSpineFileSize(filePath: String): Long? {
     val initial = remember(filePath) { SpinePaletteCache.getCachedFileSize(filePath) }
     val fileSize by produceState(initialValue = initial, key1 = filePath) {
         if (value != null || filePath.isBlank()) return@produceState
-        value = withContext(Dispatchers.IO) { SpinePaletteCache.resolveFileSize(filePath) }
+        value = withContext(SpinePaletteCache.extractionDispatcher) {
+            SpinePaletteCache.resolveFileSize(filePath)
+        }
     }
     return fileSize
+}
+
+/**
+ * Reusable calm shimmer alpha for loading skeletons and cover placeholders.
+ */
+@Composable
+fun rememberShimmerAlpha(reduceMotion: Boolean): Float {
+    if (reduceMotion) return 0.55f
+    val transition = rememberInfiniteTransition(label = "shimmer")
+    val alpha by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.78f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "shimmerAlpha",
+    )
+    return alpha
+}
+
+/**
+ * Calm bookshelf skeleton shown while the local database emits its initial library snapshot,
+ * preventing empty-state flashes and giving immediate tactile structure.
+ */
+@Composable
+fun BookshelfLoadingSkeleton(
+    reduceMotion: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val shimmerAlpha = rememberShimmerAlpha(reduceMotion)
+    val basePlaceholder = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = shimmerAlpha)
+    val spineSpecs = remember {
+        listOf(
+            48.dp to 176.dp,
+            52.dp to 184.dp,
+            44.dp to 164.dp,
+            50.dp to 172.dp,
+            46.dp to 168.dp,
+            52.dp to 180.dp,
+        )
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(top = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        // Compact Continue Reading card placeholder
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .height(86.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(basePlaceholder),
+        )
+
+        // Two shimmering bookshelf rows
+        repeat(2) { rowIdx ->
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .padding(start = 20.dp, bottom = 10.dp)
+                        .size(width = if (rowIdx == 0) 128.dp else 152.dp, height = 16.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(basePlaceholder),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(194.dp)
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    val rowSpecs = if (rowIdx == 0) spineSpecs else spineSpecs.reversed()
+                    rowSpecs.forEach { (w, h) ->
+                        Box(
+                            modifier = Modifier
+                                .size(width = w, height = h)
+                                .clip(SpineShape)
+                                .background(basePlaceholder),
+                        )
+                    }
+                }
+                ShelfPlank(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp),
+                )
+            }
+        }
+    }
 }
 
 /**
@@ -202,7 +330,6 @@ fun ShelfPlank(modifier: Modifier = Modifier) {
         val plankHeight = 11.dp.toPx()
         val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
 
-        // Soft cast shadow underneath the plank for depth.
         drawRect(
             brush = Brush.verticalGradient(
                 colors = listOf(shadowColor, Color.Transparent),
@@ -213,7 +340,6 @@ fun ShelfPlank(modifier: Modifier = Modifier) {
             size = Size(size.width - 8.dp.toPx(), size.height - plankHeight + 1.dp.toPx()),
         )
 
-        // Main shelf ledge body.
         drawRoundRect(
             brush = Brush.verticalGradient(
                 colors = listOf(topEdge, midTone, bottomEdge),
@@ -225,7 +351,6 @@ fun ShelfPlank(modifier: Modifier = Modifier) {
             cornerRadius = corner,
         )
 
-        // Crisp subtle top lip highlight where books rest.
         drawLine(
             color = Color.White.copy(alpha = if (isDark) 0.16f else 0.55f),
             start = Offset(4.dp.toPx(), 1.dp.toPx()),
@@ -237,6 +362,7 @@ fun ShelfPlank(modifier: Modifier = Modifier) {
 
 /**
  * Single tactile book spine standing vertically on the shelf.
+ * Optimized for 60fps scrolling with zero per-frame Brush allocations and persistent palette cache.
  */
 @Composable
 fun BookSpineItem(
@@ -262,16 +388,8 @@ fun BookSpineItem(
         else -> stringResource(R.string.book_accessibility_label, titleLabel, authorLabel)
     }
 
-    val baseColor by animateColorAsState(
-        targetValue = Color(palette.baseArgb),
-        animationSpec = if (reduceMotion) tween(0) else tween(260),
-        label = "spineBaseColor",
-    )
-    val accentColor by animateColorAsState(
-        targetValue = Color(palette.accentArgb),
-        animationSpec = if (reduceMotion) tween(0) else tween(260),
-        label = "spineAccentColor",
-    )
+    val baseColor = Color(palette.baseArgb)
+    val accentColor = Color(palette.accentArgb)
     val textColor = Color(palette.textArgb)
     val secondaryTextColor = Color(palette.secondaryTextArgb)
 
@@ -282,8 +400,6 @@ fun BookSpineItem(
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = Spring.DampingRatioNoBouncy),
         label = "spineLift",
     )
-
-    val spineShape = RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp, bottomStart = 2.dp, bottomEnd = 2.dp)
 
     Box(
         modifier = modifier
@@ -296,10 +412,9 @@ fun BookSpineItem(
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 }
             }
-            .clip(spineShape)
+            .clip(SpineShape)
             .background(baseColor)
             .drawWithContent {
-                // Editorial cap finish underneath text
                 if (geometry.style == SpineStyle.DUOTONE_CAP) {
                     drawRect(
                         color = accentColor.copy(alpha = 0.24f),
@@ -314,30 +429,11 @@ fun BookSpineItem(
                     )
                 }
 
-                // Draw inner typography & badges
                 drawContent()
 
-                // 3D cylindrical spine curvature shading (left light catch + right shadow roll)
-                drawRect(
-                    brush = Brush.horizontalGradient(
-                        0.0f to Color.White.copy(alpha = 0.24f),
-                        0.12f to Color.White.copy(alpha = 0.08f),
-                        0.26f to Color.Transparent,
-                        0.76f to Color.Transparent,
-                        0.92f to Color.Black.copy(alpha = 0.24f),
-                        1.0f to Color.Black.copy(alpha = 0.42f),
-                    ),
-                )
-
-                // Subtle top highlight lip & bottom grounding shadow
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        0.0f to Color.White.copy(alpha = 0.16f),
-                        0.05f to Color.Transparent,
-                        0.93f to Color.Transparent,
-                        1.0f to Color.Black.copy(alpha = 0.30f),
-                    ),
-                )
+                // Hoisted zero-allocation cylindrical curvature & grounding shading
+                drawRect(brush = SpineHorizontalShadingBrush)
+                drawRect(brush = SpineVerticalShadingBrush)
 
                 // Hardcover spine hinge grooves along left & right edges
                 val grooveInset = 4.5.dp.toPx()
@@ -354,7 +450,6 @@ fun BookSpineItem(
                     strokeWidth = 1.dp.toPx(),
                 )
 
-                // Framed label border for FRAMED_LABEL style
                 if (geometry.style == SpineStyle.FRAMED_LABEL) {
                     val frameInset = 7.dp.toPx()
                     drawRoundRect(
@@ -373,10 +468,9 @@ fun BookSpineItem(
             )
             .semantics { contentDescription = accessibilityLabel },
     ) {
-        // Golden bookmark ribbon peeking from the top for actively read books
         if (status == ReadingStatus.READING) {
             BookmarkRibbon(
-                color = Color(0xFFE6B96A),
+                color = RibbonGold,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(end = 6.dp)
@@ -391,7 +485,6 @@ fun BookSpineItem(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Top editorial ornament
             when (geometry.style) {
                 SpineStyle.CLASSIC_BANDED -> Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -426,7 +519,6 @@ fun BookSpineItem(
                 SpineStyle.FRAMED_LABEL -> Spacer(Modifier.height(4.dp))
             }
 
-            // Vertical book title cleanly fitted along spine length
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -441,7 +533,6 @@ fun BookSpineItem(
                 )
             }
 
-            // Bottom author initials + status emblem
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -462,7 +553,7 @@ fun BookSpineItem(
                         modifier = Modifier
                             .size(7.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFFE6B96A)),
+                            .background(RibbonGold),
                     )
                     else -> Box(
                         Modifier
@@ -474,7 +565,6 @@ fun BookSpineItem(
             }
         }
 
-        // Subtle reading progress indicator tucked along the bottom edge
         if (status == ReadingStatus.READING && book.progress > 0f) {
             Box(
                 modifier = Modifier
@@ -487,17 +577,13 @@ fun BookSpineItem(
                     modifier = Modifier
                         .fillMaxHeight()
                         .fillMaxWidth(book.progress.coerceIn(0.08f, 1f))
-                        .background(Color(0xFFE6B96A)),
+                        .background(RibbonGold),
                 )
             }
         }
     }
 }
 
-/**
- * Renders text rotated 90 degrees clockwise (standard European/Spanish editorial spine orientation,
- * top-to-bottom) while swapping layout constraints so truncation and centering are exact.
- */
 @Composable
 private fun VerticalSpineText(
     text: String,
@@ -521,7 +607,6 @@ private fun VerticalSpineText(
             )
         },
     ) { measurables, constraints ->
-        // Swap width/height constraints because the child will be rotated 90 degrees.
         val rotatedConstraints = Constraints(
             minWidth = 0,
             maxWidth = constraints.maxHeight,

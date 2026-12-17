@@ -41,6 +41,7 @@ fun BookDetailScreen(
     onRetryMetadata: () -> Unit,
     onRatingChange: (Int) -> Unit = {},
     reduceMotion: Boolean = false,
+    isOpening: Boolean = false,
 ) {
     var confirmDelete by remember { mutableStateOf(false) }
     val titleLabel = displayTitle(book)
@@ -121,6 +122,7 @@ fun BookDetailScreen(
                 InteractiveBook3D(
                     book = book,
                     reduceMotion = reduceMotion,
+                    metadataState = metadataState,
                 )
                 Spacer(Modifier.height(16.dp))
                 Row(
@@ -208,14 +210,28 @@ fun BookDetailScreen(
                 Spacer(Modifier.height(18.dp))
                 Button(
                     onClick = onOpen,
+                    enabled = !isOpening,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                 ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        stringResource(if (book.progress > 0f) R.string.continue_reading else R.string.start_reading),
-                        style = MaterialTheme.typography.titleSmall,
-                    )
+                    if (isOpening) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            stringResource(R.string.opening_book),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                    } else {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            stringResource(if (book.progress > 0f) R.string.continue_reading else R.string.start_reading),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(10.dp))

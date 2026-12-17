@@ -71,6 +71,20 @@ object CoverBitmapCache {
         }
     }
 
+    /**
+     * Decodes a tiny (~32x48) bitmap solely for fast color sampling without polluting the main
+     * cover bitmap cache or spending CPU decoding full thumbnails on startup.
+     * Reuses any already-cached bucket if present.
+     */
+    fun decodeMicroForPaletteSync(path: String): Bitmap? {
+        for (bucket in CoverBucket.entries) {
+            getCached(localKey(path, bucket))?.let { return it }
+        }
+        val file = File(path)
+        if (!file.isFile) return null
+        return decodeFileDownsampled(path, reqWidth = 32, reqHeight = 48)
+    }
+
     /** Decodes and caches catalog cover bytes on [Dispatchers.IO]. */
     suspend fun decodeCatalog(
         sourceId: String,

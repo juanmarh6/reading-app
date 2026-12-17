@@ -1,10 +1,16 @@
 package com.example.readingapp.ui.components
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.util.LruCache
 import com.example.readingapp.Book
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -396,21 +402,68 @@ object SpineAppearance {
 }
 
 /**
- * In-memory LRU cache of extracted [SpinePalette]s keyed by local cover file path.
+ * Two-tier cache (instant in-memory LRU + lightweight SharedPreferences persistence) for
+ * extracted [SpinePalette]s and book file sizes.
+ *
+ * After a book's spine color is sampled once, subsequent app launches render its exact spine
+ * color and thickness on the very first frame with zero bitmap decoding or disk I/O.
  */
 object SpinePaletteCache {
+    private const val PREFS_NAME = "spine_appearance_cache_v1"
+    private const val PALETTE_PREFIX = "p:"
+    private const val SIZE_PREFIX = "s:"
+
     private val cache = LruCache<String, SpinePalette>(256)
     private val fileSizes = ConcurrentHashMap<String, Long>()
+    private val warmedUp = AtomicBoolean(false)
+
+    @Volatile
+    private var prefs: SharedPreferences? = null
+
+    /** Bounded dispatcher so cold first-run palette extraction never saturates UI/IO threads. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val extractionDispatcher = Dispatchers.IO.limitedParallelism(2)
+
+    /**
+     * Loads previously persisted spine palettes and file sizes into memory once on [Dispatchers.IO].
+     * Safe to call repeatedly; subsequent calls are O(1) no-ops.
+     */
+    suspend fun warmUp(context: Context) {
+        if (!warmedUp.compareAndSet(false, true)) return
+        val appContext = context.applicationContext
+        withContext(Dispatchers.IO) {
+            val sp = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs = sp
+            sp.all.forEach { (key, value) ->
+                when {
+                    key.startsWith(PALETTE_PREFIX) && value is String -> {
+                        val path = key.removePrefix(PALETTE_PREFIX)
+                        decodePalette(value)?.let { cache.put(path, it) }
+                    }
+                    key.startsWith(SIZE_PREFIX) && value is Long -> {
+                        val path = key.removePrefix(SIZE_PREFIX)
+                        if (value > 0L) fileSizes[path] = value
+                    }
+                }
+            }
+        }
+    }
 
     fun get(coverPath: String): SpinePalette? = cache.get(coverPath)
 
     fun put(coverPath: String, palette: SpinePalette) {
         cache.put(coverPath, palette)
+        prefs?.edit()?.putString(PALETTE_PREFIX + coverPath, encodePalette(palette))?.apply()
     }
 
-    fun evict(coverPath: String?) {
+    fun evict(coverPath: String?, filePath: String? = null) {
         if (!coverPath.isNullOrBlank()) {
             cache.remove(coverPath)
+            prefs?.edit()?.remove(PALETTE_PREFIX + coverPath)?.apply()
+        }
+        if (!filePath.isNullOrBlank()) {
+            fileSizes.remove(filePath)
+            prefs?.edit()?.remove(SIZE_PREFIX + filePath)?.apply()
         }
     }
 
@@ -421,6 +474,18 @@ object SpinePaletteCache {
         if (filePath.isBlank()) return null
         val size = runCatching { File(filePath).takeIf(File::isFile)?.length() }.getOrNull() ?: return null
         fileSizes[filePath] = size
+        prefs?.edit()?.putLong(SIZE_PREFIX + filePath, size)?.apply()
         return size
+    }
+
+    internal fun encodePalette(palette: SpinePalette): String =
+        "${palette.baseArgb},${palette.accentArgb}"
+
+    internal fun decodePalette(encoded: String): SpinePalette? {
+        val parts = encoded.split(',')
+        if (parts.size != 2) return null
+        val base = parts[0].toIntOrNull() ?: return null
+        val accent = parts[1].toIntOrNull() ?: return null
+        return SpineAppearance.buildAccessiblePalette(base, accent)
     }
 }

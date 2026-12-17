@@ -12,11 +12,17 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
@@ -38,6 +44,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.readingapp.data.EpubBookParser
@@ -45,11 +54,20 @@ import com.example.readingapp.data.LocalBookImporter
 import com.example.readingapp.data.cleanupFinalCopy
 import com.example.readingapp.data.cleanupImportedBook
 import com.example.readingapp.data.catalog.AcquiredFile
+import com.example.readingapp.data.catalog.CatalogCapabilities
 import com.example.readingapp.data.catalog.CatalogEdition
 import com.example.readingapp.data.catalog.CatalogFormats
+import com.example.readingapp.data.catalog.CatalogLocation
+import com.example.readingapp.data.catalog.CatalogPage
+import com.example.readingapp.data.catalog.CatalogPageResult
 import com.example.readingapp.data.catalog.CatalogProviderRegistry
+import com.example.readingapp.data.catalog.CatalogRepository
+import com.example.readingapp.data.catalog.CatalogResult
 import com.example.readingapp.data.catalog.CatalogSearchField
+import com.example.readingapp.data.catalog.CatalogSearchQuery
+import com.example.readingapp.data.catalog.CatalogSource
 import com.example.readingapp.data.catalog.CatalogSourceId
+import com.example.readingapp.data.catalog.CatalogWorkDetail
 import com.example.readingapp.data.catalog.DefaultCatalogRepository
 import com.example.readingapp.data.catalog.IdentifierScheme
 import com.example.readingapp.data.catalog.LibgenCatalog
@@ -75,6 +93,7 @@ import com.example.readingapp.ui.settings.SettingsScreen
 import com.example.readingapp.ui.theme.AppTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
@@ -108,6 +127,26 @@ sealed interface CatalogImportEvent {
 }
 
 /**
+ * Defers [DefaultCatalogRepository] + [LibgenCatalog] HTTP/disk-cache creation until Discover
+ * or Downloads are actually invoked, keeping cold app startup on Home instant.
+ */
+private class LazyCatalogRepository(
+    initializer: () -> CatalogRepository,
+) : CatalogRepository {
+    private val delegate by lazy(initializer)
+    override fun sources(): List<CatalogSource> = delegate.sources()
+    override fun capabilities(sourceId: CatalogSourceId): CatalogCapabilities? = delegate.capabilities(sourceId)
+    override suspend fun search(sourceId: CatalogSourceId, query: CatalogSearchQuery, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> =
+        delegate.search(sourceId, query, page, requestId)
+    override suspend fun resolveWork(sourceId: CatalogSourceId, workId: String, requestId: String): CatalogResult<CatalogWorkDetail> =
+        delegate.resolveWork(sourceId, workId, requestId)
+    override suspend fun acquire(sourceId: CatalogSourceId, location: CatalogLocation, onProgress: (Long, Long?) -> Unit): CatalogResult<AcquiredFile> =
+        delegate.acquire(sourceId, location, onProgress)
+    override suspend fun fetchCover(sourceId: CatalogSourceId, coverId: String): ByteArray? =
+        delegate.fetchCover(sourceId, coverId)
+}
+
+/**
  * Activity-surviving ViewModel that owns the catalog repository, Discover search state,
  * and background download manager so navigating away from a book, switching tabs,
  * opening the reader, or rotating never cancels an active download.
@@ -118,22 +157,26 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
     private val metadataService = OpenLibraryMetadata(appContext)
     private val libgenAccepted = AtomicBoolean(false)
 
-    val catalogRepository = DefaultCatalogRepository(
-        listOf(
-            LibgenCatalog(
-                http = LibgenCatalog.httpClient(),
-                downloadDir = appContext.cacheDir,
-                disclaimerAccepted = { libgenAccepted.get() },
+    val catalogRepository: CatalogRepository = LazyCatalogRepository {
+        DefaultCatalogRepository(
+            listOf(
+                LibgenCatalog(
+                    http = LibgenCatalog.httpClient(),
+                    downloadDir = appContext.cacheDir,
+                    disclaimerAccepted = { libgenAccepted.get() },
+                ),
             ),
-        ),
-    )
+        )
+    }
 
-    val discoverSearchHolder = CatalogSearchStateHolder(
-        repository = catalogRepository,
-        scope = viewModelScope,
-        sourceId = CatalogSourceId.LIBGEN,
-        initialLanguage = "es",
-    )
+    val discoverSearchHolder: CatalogSearchStateHolder by lazy {
+        CatalogSearchStateHolder(
+            repository = catalogRepository,
+            scope = viewModelScope,
+            sourceId = CatalogSourceId.LIBGEN,
+            initialLanguage = "es",
+        )
+    }
 
     val recommendationHolder = RecommendationStateHolder(
         dao = dao,
@@ -185,7 +228,12 @@ private fun AppRoot(
 ) {
     val context = LocalContext.current
     val dao = remember { ReadingDatabase.get(context).books() }
-    val books by dao.observeAll().collectAsState(initial = emptyList())
+    LaunchedEffect(context) {
+        SpinePaletteCache.warmUp(context)
+    }
+    val booksState by dao.observeAll().collectAsState(initial = null)
+    val isLibraryLoading = booksState == null
+    val books = booksState.orEmpty()
     val hideFinished by preferences.hideFinished.collectAsState(initial = false)
     val reduceMotion by preferences.reduceMotion.collectAsState(initial = false)
     val homeLayout by preferences.homeLayout.collectAsState(initial = "spines")
@@ -194,7 +242,6 @@ private fun AppRoot(
     SideEffect { catalogVm.setLibgenAccepted(libgenDisclaimer.isAccepted) }
     val service = remember(context) { OpenLibraryMetadata(context) }
     val catalogRepository = catalogVm.catalogRepository
-    val discoverSearchHolder = catalogVm.discoverSearchHolder
     val recommendationHolder = catalogVm.recommendationHolder
     val recommendationState by recommendationHolder.uiState.collectAsState()
     val downloadManager = catalogVm.downloadManager
@@ -206,8 +253,23 @@ private fun AppRoot(
     var selected by remember { mutableStateOf<Book?>(null) }
     var selectedExternalRec by remember { mutableStateOf<ExternalRecommendation?>(null) }
     var destination by rememberSaveable { mutableStateOf(Destination.HOME) }
+    var isImportingLocal by remember { mutableStateOf(false) }
+    var openingBookId by remember { mutableStateOf<String?>(null) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                openingBookId = null
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
+            isImportingLocal = true
             val imported = try {
                 importLocalBook(context, dao, uri)
             } catch (c: kotlinx.coroutines.CancellationException) {
@@ -215,13 +277,22 @@ private fun AppRoot(
             } catch (_: Exception) {
                 snackbar.showSnackbar(context.getString(R.string.add_book_error))
                 return@launch
+            } finally {
+                isImportingLocal = false
             }
             snackbar.showSnackbar(context.getString(R.string.import_started))
             enrichMetadata(imported, service, dao, metadataStates, metadataJobs, scope)
         }
     }
     fun openReader(book: Book) {
-        scope.launch { dao.markOpened(book.id, System.currentTimeMillis()) }
+        openingBookId = book.id
+        scope.launch {
+            dao.markOpened(book.id, System.currentTimeMillis())
+        }
+        scope.launch {
+            delay(1_400L)
+            if (openingBookId == book.id) openingBookId = null
+        }
         context.startActivity(
             android.content.Intent(context, com.example.readingapp.ui.reader.BookReaderActivity::class.java)
                 .putExtra(com.example.readingapp.ui.reader.BookReaderActivity.EXTRA_BOOK_ID, book.id),
@@ -272,12 +343,18 @@ private fun AppRoot(
                 cleanupImportedBook(book)
             }
             CoverBitmapCache.evictLocal(book.coverPath)
-            SpinePaletteCache.evict(book.coverPath)
+            SpinePaletteCache.evict(book.coverPath, book.filePath)
             snackbar.showSnackbar(context.getString(R.string.detail_deleted_snackbar))
         }
     }
 
     val current = selected?.let { saved -> books.firstOrNull { it.id == saved.id } ?: saved }
+    var lastShownDetailBook by remember { mutableStateOf<Book?>(null) }
+    if (current != null) lastShownDetailBook = current
+    val activeExternalRec = selectedExternalRec
+    var lastShownExternalRec by remember { mutableStateOf<ExternalRecommendation?>(null) }
+    if (activeExternalRec != null) lastShownExternalRec = activeExternalRec
+
     BackHandler(selected != null || selectedExternalRec != null || destination != Destination.HOME) {
         when {
             selected != null -> selected = null
@@ -285,150 +362,100 @@ private fun AppRoot(
             else -> destination = Destination.HOME
         }
     }
-    if (current != null) {
-        val hasSavedMetadata = !current.coverPath.isNullOrBlank() ||
-            !current.description.isNullOrBlank() ||
-            !current.publisher.isNullOrBlank() ||
-            !current.isbn.isNullOrBlank()
-        val detailMetadataState = metadataStates[current.id]
-            ?: if (hasSavedMetadata) MetadataUiState.AVAILABLE else MetadataUiState.IDLE
-        Box(Modifier.fillMaxSize()) {
-            BookDetailScreen(
-                book = current,
-                metadataState = detailMetadataState,
-                onBack = { selected = null },
-                onOpen = { openReader(current) },
-                onSaved = { scope.launch { dao.setSaved(current.id, it) } },
-                onFinished = { scope.launch { dao.updateProgress(current.id, if (it) 1f else 0f) } },
-                onDelete = { deleteBook(current) },
-                onRetryMetadata = { enrichMetadata(current, service, dao, metadataStates, metadataJobs, scope) },
-                onRatingChange = { rating ->
-                    val normalized = BookRating.normalize(rating)
-                    val ratedAt = if (normalized == BookRating.NONE) null else System.currentTimeMillis()
-                    scope.launch { dao.updateRating(current.id, normalized, ratedAt) }
-                },
-                reduceMotion = reduceMotion,
-            )
-            GlobalDownloadStatusBar(
-                tasks = downloadTasks,
-                onReadNow = { openReader(it) },
-                onRetry = { downloadManager.retry(it) },
-                onCancel = { downloadManager.cancel(it) },
-                onDismissBanner = { downloadManager.dismissBanner(it) },
-                onClearFinished = { downloadManager.clearFinished() },
-                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
-            )
-        }
-        return
-    }
-    val activeExternalRec = selectedExternalRec
-    if (activeExternalRec != null) {
-        val existingMatch = remember(activeExternalRec, books) {
-            val targetTitle = SubjectNormalizer.normalizeTitleForMatch(activeExternalRec.title)
-            books.firstOrNull { book ->
-                (activeExternalRec.workKey != null && book.openLibraryWorkKey == activeExternalRec.workKey) ||
-                    SubjectNormalizer.normalizeTitleForMatch(book.title) == targetTitle
-            }
-        }
-        Box(Modifier.fillMaxSize()) {
-            RecommendedBookDownloadScreen(
-                recommendation = activeExternalRec,
-                repository = catalogRepository,
-                libgenDisclaimerAccepted = libgenDisclaimer.isAccepted,
-                existingLibraryBook = existingMatch,
-                downloadManager = downloadManager,
-                downloadTasks = downloadTasks,
-                loadCover = recommendationHolder::loadExternalCover,
-                preferredLanguage = discoverSearchHolder.state.value.selectedLanguage ?: "es",
-                onAcceptLibgenDisclaimer = {
-                    scope.launch {
-                        preferences.acceptLibgenDisclaimer()
-                        preferences.setCatalogProviderEnabled(CatalogSourceId.LIBGEN, true)
-                    }
-                },
-                onOpenBook = { book ->
-                    selectedExternalRec = null
-                    destination = Destination.LIBRARY
-                    selected = book
-                },
-                onReadNow = { book -> openReader(book) },
-                onSearchInCatalog = {
-                    val rec = activeExternalRec
-                    selectedExternalRec = null
-                    destination = Destination.DISCOVER
-                    if (libgenDisclaimer.isAccepted) {
-                        discoverSearchHolder.submitInField(
-                            CatalogSearchField.ALL,
-                            recommendationCatalogQuery(rec),
-                        )
-                    }
-                },
-                onBack = { selectedExternalRec = null },
-            )
-            GlobalDownloadStatusBar(
-                tasks = downloadTasks,
-                onReadNow = { openReader(it) },
-                onRetry = { downloadManager.retry(it) },
-                onCancel = { downloadManager.cancel(it) },
-                onDismissBanner = { downloadManager.dismissBanner(it) },
-                onClearFinished = { downloadManager.clearFinished() },
-                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
-            )
-        }
-        return
-    }
     val openPicker = { picker.launch(arrayOf("application/epub+zip", "application/pdf")) }
-    Scaffold(snackbarHost = { SnackbarHost(snackbar) }, bottomBar = {
-        Column {
-            GlobalDownloadStatusBar(
-                tasks = downloadTasks,
-                onReadNow = { openReader(it) },
-                onRetry = { downloadManager.retry(it) },
-                onCancel = { downloadManager.cancel(it) },
-                onDismissBanner = { downloadManager.dismissBanner(it) },
-                onClearFinished = { downloadManager.clearFinished() },
-            )
-            NavigationBar {
-                listOf(Destination.HOME to Icons.Filled.Home, Destination.LIBRARY to null,
-                    Destination.DISCOVER to Icons.Filled.Search, Destination.SETTINGS to Icons.Filled.Settings).forEach { (route, icon) ->
-                    val label = stringResource(when (route) {
-                        Destination.HOME -> R.string.nav_home; Destination.LIBRARY -> R.string.nav_library
-                        Destination.DISCOVER -> R.string.nav_discover; Destination.SETTINGS -> R.string.nav_settings
-                    })
-                    NavigationBarItem(destination == route, { destination = route }, icon = { if (route == Destination.LIBRARY) Icon(painterResource(R.drawable.ic_library), label) else Icon(icon!!, label) },
-                        label = { Text(label) }, modifier = Modifier.heightIn(min = 48.dp))
+    Box(Modifier.fillMaxSize()) {
+        Scaffold(snackbarHost = { SnackbarHost(snackbar) }, bottomBar = {
+            Column {
+                GlobalDownloadStatusBar(
+                    tasks = downloadTasks,
+                    onReadNow = { openReader(it) },
+                    onRetry = { downloadManager.retry(it) },
+                    onCancel = { downloadManager.cancel(it) },
+                    onDismissBanner = { downloadManager.dismissBanner(it) },
+                    onClearFinished = { downloadManager.clearFinished() },
+                )
+                NavigationBar {
+                    listOf(Destination.HOME to Icons.Filled.Home, Destination.LIBRARY to null,
+                        Destination.DISCOVER to Icons.Filled.Search, Destination.SETTINGS to Icons.Filled.Settings).forEach { (route, icon) ->
+                        val label = stringResource(when (route) {
+                            Destination.HOME -> R.string.nav_home; Destination.LIBRARY -> R.string.nav_library
+                            Destination.DISCOVER -> R.string.nav_discover; Destination.SETTINGS -> R.string.nav_settings
+                        })
+                        NavigationBarItem(destination == route, { destination = route }, icon = { if (route == Destination.LIBRARY) Icon(painterResource(R.drawable.ic_library), label) else Icon(icon!!, label) },
+                            label = { Text(label) }, modifier = Modifier.heightIn(min = 48.dp))
+                    }
                 }
             }
-        }
-    }, floatingActionButton = {
-        if ((destination == Destination.HOME || destination == Destination.LIBRARY) && books.isNotEmpty()) {
-            FloatingActionButton(onClick = openPicker) {
-                Icon(Icons.Filled.Add, stringResource(R.string.add_books))
+        }, floatingActionButton = {
+            if ((destination == Destination.HOME || destination == Destination.LIBRARY) && !isLibraryLoading && books.isNotEmpty()) {
+                FloatingActionButton(onClick = openPicker) {
+                    Icon(Icons.Filled.Add, stringResource(R.string.add_books))
+                }
             }
-        }
-    }) { padding ->
-        AnimatedContent(destination, transitionSpec = {
-            if (reduceMotion) EnterTransition.None togetherWith ExitTransition.None else fadeIn() togetherWith fadeOut()
-        }, label = stringResource(R.string.navigation_transition)) { route ->
-            when (route) {
-                Destination.HOME -> {
-                    val visibleBooks = remember(books, hideFinished) {
-                        books.filterNot { hideFinished && readingStatus(it) == ReadingStatus.FINISHED }
+        }) { padding ->
+            AnimatedContent(destination, transitionSpec = {
+                if (reduceMotion) EnterTransition.None togetherWith ExitTransition.None else fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+            }, label = stringResource(R.string.navigation_transition)) { route ->
+                when (route) {
+                    Destination.HOME -> {
+                        val visibleBooks = remember(books, hideFinished) {
+                            books.filterNot { hideFinished && readingStatus(it) == ReadingStatus.FINISHED }
+                        }
+                        HomeScreen(
+                            books = visibleBooks,
+                            onSelect = { selected = it },
+                            onContinueReading = { openReader(it) },
+                            onImport = openPicker,
+                            onOpenDiscover = { destination = Destination.DISCOVER },
+                            onOpenLibrary = { destination = Destination.LIBRARY },
+                            reduceMotion = reduceMotion,
+                            isLoading = isLibraryLoading,
+                            isImporting = isImportingLocal,
+                            openingBookId = openingBookId,
+                            homeLayout = homeLayout,
+                            onToggleHomeLayout = {
+                                val next = if (homeLayout == "covers") "spines" else "covers"
+                                scope.launch { preferences.setHomeLayout(next) }
+                            },
+                            localRecommendations = recommendationState.localRecommendations,
+                            externalRecommendations = recommendationState.externalRecommendations,
+                            externalRecommendationsStatus = recommendationState.externalStatus,
+                            loadExternalCover = recommendationHolder::loadExternalCover,
+                            onSelectExternalRecommendation = { rec ->
+                                selectedExternalRec = rec
+                            },
+                            onDismissExternalRecommendation = recommendationHolder::dismissExternal,
+                            onRefreshExternalRecommendations = recommendationHolder::refreshExternal,
+                            modifier = Modifier.padding(padding),
+                        )
                     }
-                    HomeScreen(
-                        books = visibleBooks,
+                    Destination.LIBRARY -> CatalogScreen(
+                        books = books,
                         onSelect = { selected = it },
-                        onContinueReading = { openReader(it) },
+                        discover = false,
+                        modifier = Modifier.padding(padding),
+                        preferences = preferences,
                         onImport = openPicker,
                         onOpenDiscover = { destination = Destination.DISCOVER },
-                        onOpenLibrary = { destination = Destination.LIBRARY },
-                        reduceMotion = reduceMotion,
-                        homeLayout = homeLayout,
-                        onToggleHomeLayout = {
-                            val next = if (homeLayout == "covers") "spines" else "covers"
-                            scope.launch { preferences.setHomeLayout(next) }
+                    )
+                    Destination.DISCOVER -> DiscoverScreen(
+                        repository = catalogRepository,
+                        enabledProviders = providerSelection.desired,
+                        libgenDisclaimerAccepted = libgenDisclaimer.isAccepted,
+                        onAcceptLibgenDisclaimer = {
+                            scope.launch {
+                                preferences.acceptLibgenDisclaimer()
+                                preferences.setCatalogProviderEnabled(CatalogSourceId.LIBGEN, true)
+                            }
                         },
-                        localRecommendations = recommendationState.localRecommendations,
+                        onOpenBook = { book ->
+                            destination = Destination.LIBRARY
+                            selected = book
+                        },
+                        onReadNow = { book -> openReader(book) },
+                        libraryBooks = books,
+                        sharedSearchHolder = catalogVm.discoverSearchHolder,
+                        downloadManager = downloadManager,
                         externalRecommendations = recommendationState.externalRecommendations,
                         externalRecommendationsStatus = recommendationState.externalStatus,
                         loadExternalCover = recommendationHolder::loadExternalCover,
@@ -437,52 +464,137 @@ private fun AppRoot(
                         },
                         onDismissExternalRecommendation = recommendationHolder::dismissExternal,
                         onRefreshExternalRecommendations = recommendationHolder::refreshExternal,
+                        onImport = { _, _ -> null },
                         modifier = Modifier.padding(padding),
                     )
+                    Destination.SETTINGS -> SettingsScreen(
+                        onBack = { destination = Destination.HOME },
+                        modifier = Modifier.padding(padding),
+                        preferences = preferences,
+                    )
                 }
-                Destination.LIBRARY -> CatalogScreen(
-                    books = books,
-                    onSelect = { selected = it },
-                    discover = false,
-                    modifier = Modifier.padding(padding),
-                    preferences = preferences,
-                    onImport = openPicker,
-                    onOpenDiscover = { destination = Destination.DISCOVER },
-                )
-                Destination.DISCOVER -> DiscoverScreen(
-                    repository = catalogRepository,
-                    enabledProviders = providerSelection.desired,
-                    libgenDisclaimerAccepted = libgenDisclaimer.isAccepted,
-                    onAcceptLibgenDisclaimer = {
-                        scope.launch {
-                            preferences.acceptLibgenDisclaimer()
-                            preferences.setCatalogProviderEnabled(CatalogSourceId.LIBGEN, true)
-                        }
-                    },
-                    onOpenBook = { book ->
-                        destination = Destination.LIBRARY
-                        selected = book
-                    },
-                    onReadNow = { book -> openReader(book) },
-                    libraryBooks = books,
-                    sharedSearchHolder = discoverSearchHolder,
-                    downloadManager = downloadManager,
-                    externalRecommendations = recommendationState.externalRecommendations,
-                    externalRecommendationsStatus = recommendationState.externalStatus,
-                    loadExternalCover = recommendationHolder::loadExternalCover,
-                    onSelectExternalRecommendation = { rec ->
-                        selectedExternalRec = rec
-                    },
-                    onDismissExternalRecommendation = recommendationHolder::dismissExternal,
-                    onRefreshExternalRecommendations = recommendationHolder::refreshExternal,
-                    onImport = { _, _ -> null },
-                    modifier = Modifier.padding(padding),
-                )
-                Destination.SETTINGS -> SettingsScreen(
-                    onBack = { destination = Destination.HOME },
-                    modifier = Modifier.padding(padding),
-                    preferences = preferences,
-                )
+            }
+        }
+
+        // Smooth overlay for Book Detail so Home scroll position stays preserved and Back is instant.
+        AnimatedVisibility(
+            visible = current != null,
+            enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(200)) + scaleIn(tween(220), initialScale = 0.96f),
+            exit = if (reduceMotion) ExitTransition.None else fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.96f),
+        ) {
+            val detailBook = current ?: lastShownDetailBook
+            if (detailBook != null) {
+                val hasSavedMetadata = !detailBook.coverPath.isNullOrBlank() ||
+                    !detailBook.description.isNullOrBlank() ||
+                    !detailBook.publisher.isNullOrBlank() ||
+                    !detailBook.isbn.isNullOrBlank()
+                val detailMetadataState = metadataStates[detailBook.id]
+                    ?: if (hasSavedMetadata) MetadataUiState.AVAILABLE else MetadataUiState.IDLE
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        ),
+                ) {
+                    BookDetailScreen(
+                        book = detailBook,
+                        metadataState = detailMetadataState,
+                        onBack = { selected = null },
+                        onOpen = { openReader(detailBook) },
+                        onSaved = { scope.launch { dao.setSaved(detailBook.id, it) } },
+                        onFinished = { scope.launch { dao.updateProgress(detailBook.id, if (it) 1f else 0f) } },
+                        onDelete = { deleteBook(detailBook) },
+                        onRetryMetadata = { enrichMetadata(detailBook, service, dao, metadataStates, metadataJobs, scope) },
+                        onRatingChange = { rating ->
+                            val normalized = BookRating.normalize(rating)
+                            val ratedAt = if (normalized == BookRating.NONE) null else System.currentTimeMillis()
+                            scope.launch { dao.updateRating(detailBook.id, normalized, ratedAt) }
+                        },
+                        reduceMotion = reduceMotion,
+                        isOpening = openingBookId == detailBook.id,
+                    )
+                    GlobalDownloadStatusBar(
+                        tasks = downloadTasks,
+                        onReadNow = { openReader(it) },
+                        onRetry = { downloadManager.retry(it) },
+                        onCancel = { downloadManager.cancel(it) },
+                        onDismissBanner = { downloadManager.dismissBanner(it) },
+                        onClearFinished = { downloadManager.clearFinished() },
+                        modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = activeExternalRec != null && current == null,
+            enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(200)) + scaleIn(tween(220), initialScale = 0.96f),
+            exit = if (reduceMotion) ExitTransition.None else fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.96f),
+        ) {
+            val recItem = activeExternalRec ?: lastShownExternalRec
+            if (recItem != null) {
+                val existingMatch = remember(recItem, books) {
+                    val targetTitle = SubjectNormalizer.normalizeTitleForMatch(recItem.title)
+                    books.firstOrNull { book ->
+                        (recItem.workKey != null && book.openLibraryWorkKey == recItem.workKey) ||
+                            SubjectNormalizer.normalizeTitleForMatch(book.title) == targetTitle
+                    }
+                }
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        ),
+                ) {
+                    RecommendedBookDownloadScreen(
+                        recommendation = recItem,
+                        repository = catalogRepository,
+                        libgenDisclaimerAccepted = libgenDisclaimer.isAccepted,
+                        existingLibraryBook = existingMatch,
+                        downloadManager = downloadManager,
+                        downloadTasks = downloadTasks,
+                        loadCover = recommendationHolder::loadExternalCover,
+                        preferredLanguage = catalogVm.discoverSearchHolder.state.value.selectedLanguage ?: "es",
+                        onAcceptLibgenDisclaimer = {
+                            scope.launch {
+                                preferences.acceptLibgenDisclaimer()
+                                preferences.setCatalogProviderEnabled(CatalogSourceId.LIBGEN, true)
+                            }
+                        },
+                        onOpenBook = { book ->
+                            selectedExternalRec = null
+                            destination = Destination.LIBRARY
+                            selected = book
+                        },
+                        onReadNow = { book -> openReader(book) },
+                        onSearchInCatalog = {
+                            selectedExternalRec = null
+                            destination = Destination.DISCOVER
+                            if (libgenDisclaimer.isAccepted) {
+                                catalogVm.discoverSearchHolder.submitInField(
+                                    CatalogSearchField.ALL,
+                                    recommendationCatalogQuery(recItem),
+                                )
+                            }
+                        },
+                        onBack = { selectedExternalRec = null },
+                    )
+                    GlobalDownloadStatusBar(
+                        tasks = downloadTasks,
+                        onReadNow = { openReader(it) },
+                        onRetry = { downloadManager.retry(it) },
+                        onCancel = { downloadManager.cancel(it) },
+                        onDismissBanner = { downloadManager.dismissBanner(it) },
+                        onClearFinished = { downloadManager.clearFinished() },
+                        modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
+                    )
+                }
             }
         }
     }

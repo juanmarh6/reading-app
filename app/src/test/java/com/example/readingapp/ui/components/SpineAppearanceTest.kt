@@ -2,13 +2,17 @@ package com.example.readingapp.ui.components
 
 import com.example.readingapp.Book
 import com.example.readingapp.ui.detail.BookInspectFace
+import com.example.readingapp.ui.detail.computeBook3DHinge
 import com.example.readingapp.ui.detail.generateBarcodePattern
 import com.example.readingapp.ui.detail.snapInspectFace
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
 
 class SpineAppearanceTest {
 
@@ -135,5 +139,53 @@ class SpineAppearanceTest {
         assertEquals(a1, a2)
         assertNotEquals(a1, b)
         assertTrue(a1.all { it in 1..3 })
+    }
+
+    @Test
+    fun `computeBook3DHinge keeps spine perpendicular to cover and continuous across 90 degrees`() {
+        val coverW = 180f
+        val spineW = 34f
+
+        val front = computeBook3DHinge(0f, coverW, spineW)
+        assertFalse(front.isBackHemisphere)
+        assertEquals(0f, front.coverRotationY, 0.01f)
+        assertEquals(-coverW / 2f, front.hingeOffsetFromCenter, 0.01f)
+        assertTrue(front.showCover)
+        assertFalse(front.showSpine)
+
+        val angled = computeBook3DHinge(38f, coverW, spineW)
+        assertFalse(angled.isBackHemisphere)
+        assertEquals(90f, abs(angled.spineRotationY - angled.coverRotationY), 0.01f)
+        assertTrue(angled.showCover)
+        assertTrue(angled.showSpine)
+
+        // Continuity across the 90-degree hemisphere transition: spine remains centered at 0°!
+        val before90 = computeBook3DHinge(90f, coverW, spineW)
+        val after90 = computeBook3DHinge(90.001f, coverW, spineW)
+        assertEquals(0f, before90.spineRotationY, 0.05f)
+        assertEquals(0f, after90.spineRotationY, 0.05f)
+        // Before 90° spine sits left of hinge (+S/2); after 90° spine sits right of hinge (-S/2) -> identical screen span!
+        assertEquals(spineW / 2f, before90.hingeOffsetFromCenter, 0.05f)
+        assertEquals(-spineW / 2f, after90.hingeOffsetFromCenter, 0.05f)
+
+        val back = computeBook3DHinge(180f, coverW, spineW)
+        assertTrue(back.isBackHemisphere)
+        assertEquals(0f, back.coverRotationY, 0.01f)
+        assertEquals(coverW / 2f, back.hingeOffsetFromCenter, 0.01f)
+        assertTrue(back.showCover)
+        assertFalse(back.showSpine)
+    }
+
+    @Test
+    fun `SpinePaletteCache encodes and decodes palettes cleanly`() {
+        val original = SpineAppearance.fallbackPalette(3)
+        val encoded = SpinePaletteCache.encodePalette(original)
+        val decoded = SpinePaletteCache.decodePalette(encoded)
+
+        assertNotNull(decoded)
+        assertEquals(original.baseArgb, decoded!!.baseArgb)
+        assertEquals(original.accentArgb, decoded.accentArgb)
+        assertEquals(original.textArgb, decoded.textArgb)
+        assertNull(SpinePaletteCache.decodePalette("invalid"))
     }
 }

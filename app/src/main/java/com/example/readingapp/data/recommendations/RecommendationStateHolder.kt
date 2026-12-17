@@ -12,12 +12,15 @@ import com.example.readingapp.ui.components.CoverBitmapCache
 import com.example.readingapp.ui.components.CoverBucket
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -75,7 +78,7 @@ class RecommendationStateHolder(
                 dao.observeDismissedRecommendations(),
             ) { books, bookmarkCounts, highlightCounts, dismissed ->
                 Snapshot(books, bookmarkCounts, highlightCounts, dismissed)
-            }.collect { snap ->
+            }.map { snap ->
                 val engagement = buildEngagementMap(snap.bookmarkCounts, snap.highlightCounts)
                 val externalProfile = ReaderTasteProfileBuilder.build(
                     books = snap.books,
@@ -88,15 +91,16 @@ class RecommendationStateHolder(
                     limit = 10,
                 )
                 val dismissedKeys = snap.dismissed.mapTo(HashSet()) { it.candidateKey }
+                ComputedSignals(snap.books, engagement, externalProfile, localRecs, dismissedKeys)
+            }.flowOn(Dispatchers.Default).collect { computed ->
+                latestBooks = computed.books
+                latestProfile = computed.externalProfile
+                latestDismissedKeys = computed.dismissedKeys
 
-                latestBooks = snap.books
-                latestProfile = externalProfile
-                latestDismissedKeys = dismissedKeys
-
-                val filteredExternal = filterExternalItems(rawExternalItems, snap.books, dismissedKeys)
+                val filteredExternal = filterExternalItems(rawExternalItems, computed.books, computed.dismissedKeys)
                 val currentStatus = _uiState.value.externalStatus
                 val nextStatus = when {
-                    !externalProfile.hasSignals -> ExternalRecommendationsStatus.NO_SIGNALS
+                    !computed.externalProfile.hasSignals -> ExternalRecommendationsStatus.NO_SIGNALS
                     currentStatus == ExternalRecommendationsStatus.LOADED && filteredExternal.isEmpty() ->
                         ExternalRecommendationsStatus.EMPTY
                     else -> currentStatus
@@ -104,20 +108,20 @@ class RecommendationStateHolder(
 
                 _uiState.update {
                     it.copy(
-                        localRecommendations = localRecs,
-                        externalRecommendations = if (externalProfile.hasSignals) filteredExternal else emptyList(),
+                        localRecommendations = computed.localRecs,
+                        externalRecommendations = if (computed.externalProfile.hasSignals) filteredExternal else emptyList(),
                         externalStatus = nextStatus,
-                        hasTasteSignals = externalProfile.hasSignals,
+                        hasTasteSignals = computed.externalProfile.hasSignals,
                     )
                 }
 
-                scheduleSubjectBackfillIfNeeded(snap.books, engagement)
+                scheduleSubjectBackfillIfNeeded(computed.books, computed.engagement)
 
-                if (!externalProfile.hasSignals) {
+                if (!computed.externalProfile.hasSignals) {
                     fetchJob?.cancel()
                     lastFetchedFingerprint = null
                     rawExternalItems = emptyList()
-                } else if (externalProfile.fingerprint != lastFetchedFingerprint) {
+                } else if (computed.externalProfile.fingerprint != lastFetchedFingerprint) {
                     scheduleExternalFetch(force = false)
                 }
             }
@@ -239,6 +243,8 @@ class RecommendationStateHolder(
         if (candidates.isEmpty()) return
 
         backfillJob = scope.launch {
+            // Let initial home screen layout and bookshelf rendering finish smoothly first.
+            delay(1_800L)
             for (book in candidates) {
                 attemptedBackfillIds.add(book.id)
                 try {
@@ -333,5 +339,13 @@ class RecommendationStateHolder(
         val bookmarkCounts: List<BookAnnotationCount>,
         val highlightCounts: List<BookAnnotationCount>,
         val dismissed: List<DismissedRecommendation>,
+    )
+
+    private data class ComputedSignals(
+        val books: List<Book>,
+        val engagement: Map<String, BookEngagement>,
+        val externalProfile: ReaderTasteProfile,
+        val localRecs: List<LocalRecommendation>,
+        val dismissedKeys: Set<String>,
     )
 }

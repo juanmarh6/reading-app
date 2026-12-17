@@ -1,6 +1,16 @@
 package com.example.readingapp.ui.home
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,11 +42,14 @@ import com.example.readingapp.R
 import com.example.readingapp.data.recommendations.ExternalRecommendation
 import com.example.readingapp.data.recommendations.ExternalRecommendationsStatus
 import com.example.readingapp.data.recommendations.LocalRecommendation
+import com.example.readingapp.ui.components.BookshelfLoadingSkeleton
 import com.example.readingapp.ui.components.BookshelfSection
 import com.example.readingapp.ui.components.CoverBucket
 import com.example.readingapp.ui.components.ExternalRecommendationsSection
 import com.example.readingapp.ui.components.LocalRecommendationsRow
 import kotlin.math.roundToInt
+
+private enum class HomeContentState { LOADING, EMPTY, CONTENT }
 
 @Composable
 fun HomeScreen(
@@ -48,6 +61,9 @@ fun HomeScreen(
     onOpenLibrary: () -> Unit,
     reduceMotion: Boolean,
     modifier: Modifier = Modifier,
+    isLoading: Boolean = false,
+    isImporting: Boolean = false,
+    openingBookId: String? = null,
     homeLayout: String = "spines",
     onToggleHomeLayout: () -> Unit = {},
     localRecommendations: List<LocalRecommendation> = emptyList(),
@@ -59,6 +75,12 @@ fun HomeScreen(
     onRefreshExternalRecommendations: () -> Unit = {},
 ) {
     val isBookshelfMode = homeLayout != "covers"
+    val contentState = when {
+        isLoading -> HomeContentState.LOADING
+        books.isEmpty() -> HomeContentState.EMPTY
+        else -> HomeContentState.CONTENT
+    }
+
     val sections = remember(books) {
         val allReading = books
             .filter { readingStatus(it) == ReadingStatus.READING }
@@ -131,7 +153,7 @@ fun HomeScreen(
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            if (books.isNotEmpty()) {
+            if (!isLoading && books.isNotEmpty()) {
                 HomeViewModeToggle(
                     isBookshelfMode = isBookshelfMode,
                     onToggle = onToggleHomeLayout,
@@ -139,177 +161,247 @@ fun HomeScreen(
             }
         }
 
-        if (books.isEmpty()) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .padding(28.dp),
-                contentAlignment = Alignment.Center,
+        AnimatedVisibility(
+            visible = isImporting,
+            enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(180)) + expandVertically(),
+            exit = if (reduceMotion) ExitTransition.None else fadeOut(tween(160)) + shrinkVertically(),
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(76.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                painterResource(R.drawable.ic_library),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(38.dp),
-                            )
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = stringResource(R.string.home_importing_book),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+        }
+
+        AnimatedContent(
+            targetState = contentState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            transitionSpec = {
+                if (reduceMotion) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    fadeIn(tween(240)) togetherWith fadeOut(tween(180))
+                }
+            },
+            label = "homeStateTransition",
+        ) { state ->
+            when (state) {
+                HomeContentState.LOADING -> BookshelfLoadingSkeleton(reduceMotion = reduceMotion)
+                HomeContentState.EMPTY -> HomeEmptyState(
+                    onImport = onImport,
+                    onOpenDiscover = onOpenDiscover,
+                )
+                HomeContentState.CONTENT -> AnimatedContent(
+                    targetState = isBookshelfMode,
+                    modifier = Modifier.fillMaxSize(),
+                    transitionSpec = {
+                        if (reduceMotion) {
+                            EnterTransition.None togetherWith ExitTransition.None
+                        } else {
+                            fadeIn(tween(220)) togetherWith fadeOut(tween(160))
                         }
-                    }
-                    Spacer(Modifier.height(20.dp))
-                    Text(
-                        stringResource(R.string.empty_title),
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        stringResource(R.string.home_empty_friendly),
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = .78f),
-                        textAlign = TextAlign.Center,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Spacer(Modifier.height(24.dp))
-                    Button(
-                        onClick = onImport,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                    },
+                    label = "homeLayoutModeTransition",
+                ) { bookshelfMode ->
+                    LazyColumn(
+                        Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 96.dp),
                     ) {
-                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.home_add_from_device))
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = onOpenDiscover,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
-                    ) {
-                        Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.home_explore_catalog))
+                        sections.continuing?.let { hero ->
+                            item(key = "hero-continue") {
+                                ContinueReadingCompactCard(
+                                    book = hero,
+                                    isOpening = openingBookId == hero.id,
+                                    onContinue = { onContinueReading(hero) },
+                                    onSelectDetail = { onSelect(hero) },
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+
+                        if (bookshelfMode && sections.compactPrimaryShelf.isNotEmpty()) {
+                            item(key = "shelf-primary-compact") {
+                                BookshelfSection(
+                                    title = stringResource(R.string.shelf_your_bookshelf),
+                                    books = sections.compactPrimaryShelf,
+                                    onSelect = onSelect,
+                                    reduceMotion = reduceMotion,
+                                    onSeeAll = onOpenLibrary,
+                                )
+                            }
+                        } else {
+                            val readingRowBooks = if (bookshelfMode) sections.allReading else sections.otherReading
+                            if (readingRowBooks.isNotEmpty()) {
+                                item(key = "row-reading") {
+                                    HomeCollectionSection(
+                                        title = stringResource(R.string.currently_reading),
+                                        books = readingRowBooks,
+                                        isBookshelfMode = bookshelfMode,
+                                        reduceMotion = reduceMotion,
+                                        onSelect = onSelect,
+                                        onSeeAll = onOpenLibrary,
+                                    )
+                                }
+                            }
+                            if (sections.saved.isNotEmpty()) {
+                                item(key = "row-saved") {
+                                    HomeCollectionSection(
+                                        title = stringResource(R.string.section_saved),
+                                        books = sections.saved,
+                                        isBookshelfMode = bookshelfMode,
+                                        reduceMotion = reduceMotion,
+                                        onSelect = onSelect,
+                                        onSeeAll = onOpenLibrary,
+                                    )
+                                }
+                            }
+                            if (sections.recent.isNotEmpty()) {
+                                item(key = "row-recent") {
+                                    HomeCollectionSection(
+                                        title = stringResource(R.string.recently_added),
+                                        books = sections.recent,
+                                        isBookshelfMode = bookshelfMode,
+                                        reduceMotion = reduceMotion,
+                                        onSelect = onSelect,
+                                        onSeeAll = onOpenLibrary,
+                                    )
+                                }
+                            }
+                            if (sections.finished.isNotEmpty()) {
+                                item(key = "row-finished") {
+                                    HomeCollectionSection(
+                                        title = stringResource(R.string.finished_books),
+                                        books = sections.finished,
+                                        isBookshelfMode = bookshelfMode,
+                                        reduceMotion = reduceMotion,
+                                        onSelect = onSelect,
+                                        onSeeAll = onOpenLibrary,
+                                    )
+                                }
+                            }
+                            if (localRecommendations.isEmpty() && sections.unreadDiscovery.isNotEmpty() && books.size > 4) {
+                                item(key = "row-discover-local") {
+                                    HomeCollectionSection(
+                                        title = stringResource(R.string.discover_local),
+                                        books = sections.unreadDiscovery,
+                                        isBookshelfMode = bookshelfMode,
+                                        reduceMotion = reduceMotion,
+                                        onSelect = onSelect,
+                                        onSeeAll = onOpenLibrary,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (localRecommendations.isNotEmpty()) {
+                            item(key = "row-local-recommendations") {
+                                LocalRecommendationsRow(
+                                    recommendations = localRecommendations,
+                                    onSelect = onSelect,
+                                    onSeeAll = onOpenLibrary,
+                                )
+                            }
+                        }
+                        if (externalRecommendationsStatus != ExternalRecommendationsStatus.NO_SIGNALS &&
+                            (externalRecommendations.isNotEmpty() || externalRecommendationsStatus == ExternalRecommendationsStatus.LOADING || externalRecommendationsStatus == ExternalRecommendationsStatus.ERROR)
+                        ) {
+                            item(key = "row-external-recommendations") {
+                                ExternalRecommendationsSection(
+                                    title = stringResource(R.string.rec_external_title),
+                                    recommendations = externalRecommendations,
+                                    status = externalRecommendationsStatus,
+                                    loadCover = loadExternalCover,
+                                    onSelect = onSelectExternalRecommendation,
+                                    onDismiss = onDismissExternalRecommendation,
+                                    onRefresh = onRefreshExternalRecommendations,
+                                )
+                            }
+                        }
                     }
                 }
             }
-        } else {
-            LazyColumn(
-                Modifier.weight(1f),
-                contentPadding = PaddingValues(bottom = 96.dp),
+        }
+    }
+}
+
+@Composable
+private fun HomeEmptyState(
+    onImport: () -> Unit,
+    onOpenDiscover: () -> Unit,
+) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .padding(28.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(76.dp),
             ) {
-                sections.continuing?.let { hero ->
-                    item(key = "hero-continue") {
-                        ContinueReadingCompactCard(
-                            book = hero,
-                            onContinue = { onContinueReading(hero) },
-                            onSelectDetail = { onSelect(hero) },
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                        )
-                    }
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        painterResource(R.drawable.ic_library),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(38.dp),
+                    )
                 }
-
-                if (isBookshelfMode && sections.compactPrimaryShelf.isNotEmpty()) {
-                    item(key = "shelf-primary-compact") {
-                        BookshelfSection(
-                            title = stringResource(R.string.shelf_your_bookshelf),
-                            books = sections.compactPrimaryShelf,
-                            onSelect = onSelect,
-                            reduceMotion = reduceMotion,
-                            onSeeAll = onOpenLibrary,
-                        )
-                    }
-                } else {
-                    val readingRowBooks = if (isBookshelfMode) sections.allReading else sections.otherReading
-                    if (readingRowBooks.isNotEmpty()) {
-                        item(key = "row-reading") {
-                            HomeCollectionSection(
-                                title = stringResource(R.string.currently_reading),
-                                books = readingRowBooks,
-                                isBookshelfMode = isBookshelfMode,
-                                reduceMotion = reduceMotion,
-                                onSelect = onSelect,
-                                onSeeAll = onOpenLibrary,
-                            )
-                        }
-                    }
-                    if (sections.saved.isNotEmpty()) {
-                        item(key = "row-saved") {
-                            HomeCollectionSection(
-                                title = stringResource(R.string.section_saved),
-                                books = sections.saved,
-                                isBookshelfMode = isBookshelfMode,
-                                reduceMotion = reduceMotion,
-                                onSelect = onSelect,
-                                onSeeAll = onOpenLibrary,
-                            )
-                        }
-                    }
-                    if (sections.recent.isNotEmpty()) {
-                        item(key = "row-recent") {
-                            HomeCollectionSection(
-                                title = stringResource(R.string.recently_added),
-                                books = sections.recent,
-                                isBookshelfMode = isBookshelfMode,
-                                reduceMotion = reduceMotion,
-                                onSelect = onSelect,
-                                onSeeAll = onOpenLibrary,
-                            )
-                        }
-                    }
-                    if (sections.finished.isNotEmpty()) {
-                        item(key = "row-finished") {
-                            HomeCollectionSection(
-                                title = stringResource(R.string.finished_books),
-                                books = sections.finished,
-                                isBookshelfMode = isBookshelfMode,
-                                reduceMotion = reduceMotion,
-                                onSelect = onSelect,
-                                onSeeAll = onOpenLibrary,
-                            )
-                        }
-                    }
-                    if (localRecommendations.isEmpty() && sections.unreadDiscovery.isNotEmpty() && books.size > 4) {
-                        item(key = "row-discover-local") {
-                            HomeCollectionSection(
-                                title = stringResource(R.string.discover_local),
-                                books = sections.unreadDiscovery,
-                                isBookshelfMode = isBookshelfMode,
-                                reduceMotion = reduceMotion,
-                                onSelect = onSelect,
-                                onSeeAll = onOpenLibrary,
-                            )
-                        }
-                    }
-                }
-
-                if (localRecommendations.isNotEmpty()) {
-                    item(key = "row-local-recommendations") {
-                        LocalRecommendationsRow(
-                            recommendations = localRecommendations,
-                            onSelect = onSelect,
-                            onSeeAll = onOpenLibrary,
-                        )
-                    }
-                }
-                if (externalRecommendationsStatus != ExternalRecommendationsStatus.NO_SIGNALS &&
-                    (externalRecommendations.isNotEmpty() || externalRecommendationsStatus == ExternalRecommendationsStatus.LOADING || externalRecommendationsStatus == ExternalRecommendationsStatus.ERROR)
-                ) {
-                    item(key = "row-external-recommendations") {
-                        ExternalRecommendationsSection(
-                            title = stringResource(R.string.rec_external_title),
-                            recommendations = externalRecommendations,
-                            status = externalRecommendationsStatus,
-                            loadCover = loadExternalCover,
-                            onSelect = onSelectExternalRecommendation,
-                            onDismiss = onDismissExternalRecommendation,
-                            onRefresh = onRefreshExternalRecommendations,
-                        )
-                    }
-                }
+            }
+            Spacer(Modifier.height(20.dp))
+            Text(
+                stringResource(R.string.empty_title),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onBackground,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                stringResource(R.string.home_empty_friendly),
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = .78f),
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Spacer(Modifier.height(24.dp))
+            Button(
+                onClick = onImport,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+            ) {
+                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.home_add_from_device))
+            }
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onOpenDiscover,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+            ) {
+                Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.home_explore_catalog))
             }
         }
     }
@@ -403,6 +495,7 @@ private data class HomeSections(
 @Composable
 private fun ContinueReadingCompactCard(
     book: Book,
+    isOpening: Boolean,
     onContinue: () -> Unit,
     onSelectDetail: () -> Unit,
     modifier: Modifier = Modifier,
@@ -430,7 +523,7 @@ private fun ContinueReadingCompactCard(
             )
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = stringResource(R.string.section_continue),
+                    text = if (isOpening) stringResource(R.string.opening_book) else stringResource(R.string.section_continue),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.SemiBold,
@@ -475,17 +568,28 @@ private fun ContinueReadingCompactCard(
             }
             FilledIconButton(
                 onClick = onContinue,
+                enabled = !isOpening,
                 modifier = Modifier.size(44.dp),
                 colors = IconButtonDefaults.filledIconButtonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
+                    disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                    disabledContentColor = MaterialTheme.colorScheme.onPrimary,
                 ),
             ) {
-                Icon(
-                    Icons.Filled.PlayArrow,
-                    contentDescription = stringResource(R.string.continue_reading),
-                    modifier = Modifier.size(22.dp),
-                )
+                if (isOpening) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                } else {
+                    Icon(
+                        Icons.Filled.PlayArrow,
+                        contentDescription = stringResource(R.string.continue_reading),
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
             }
         }
     }

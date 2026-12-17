@@ -557,6 +557,12 @@ fun CoverWithProgress(
     }
 }
 
+private sealed interface CoverState {
+    data object Loading : CoverState
+    data class Loaded(val bitmap: Bitmap) : CoverState
+    data object Fallback : CoverState
+}
+
 @Composable
 fun Cover(
     book: Book,
@@ -564,59 +570,75 @@ fun Cover(
     bucket: CoverBucket = CoverBucket.CARD,
 ) {
     val path = book.coverPath?.takeIf(String::isNotBlank)
-    val initialBitmap = remember(path, bucket) {
-        path?.let { CoverBitmapCache.getCached(CoverBitmapCache.localKey(it, bucket)) }
-    }
-    val bitmap by produceState<Bitmap?>(initialBitmap, path, bucket) {
+    val initialState = remember(path, bucket) {
         if (path == null) {
-            value = null
+            CoverState.Fallback
+        } else {
+            val cached = CoverBitmapCache.getCached(CoverBitmapCache.localKey(path, bucket))
+            if (cached != null) CoverState.Loaded(cached) else CoverState.Loading
+        }
+    }
+    val state by produceState<CoverState>(initialState, path, bucket) {
+        if (path == null) {
+            value = CoverState.Fallback
             return@produceState
         }
         val cached = CoverBitmapCache.getCached(CoverBitmapCache.localKey(path, bucket))
         if (cached != null) {
-            value = cached
+            value = CoverState.Loaded(cached)
             return@produceState
         }
-        value = CoverBitmapCache.loadLocal(path, bucket)
+        val loaded = CoverBitmapCache.loadLocal(path, bucket)
+        value = if (loaded != null) CoverState.Loaded(loaded) else CoverState.Fallback
     }
     val shape = RoundedCornerShape(8.dp)
     val title = displayTitle(book)
     val author = displayAuthor(book)
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap!!.asImageBitmap(),
-            contentDescription = stringResource(R.string.book_cover_description, title),
-            modifier = modifier.clip(shape),
-            contentScale = ContentScale.Crop,
-        )
-    } else {
-        val backgrounds = listOf(Color(0xFF334550), Color(0xFF59434A), Color(0xFF425344), Color(0xFF544A36))
-        val background = backgrounds[kotlin.math.abs((book.title + book.author).hashCode()) % backgrounds.size]
-        val coverDescription = stringResource(R.string.book_accessibility_label, title, author)
-        Box(
-            modifier.background(background, shape).padding(10.dp).semantics { contentDescription = coverDescription },
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(title.take(2).uppercase(), color = Color(0xFFFFD994), fontSize = 20.sp, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    title,
-                    color = Color.White,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelSmall,
-                    textAlign = TextAlign.Center,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    author,
-                    color = Color.White.copy(alpha = .8f),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelSmall,
-                    textAlign = TextAlign.Center,
-                )
+    when (val current = state) {
+        is CoverState.Loaded -> {
+            Image(
+                bitmap = current.bitmap.asImageBitmap(),
+                contentDescription = stringResource(R.string.book_cover_description, title),
+                modifier = modifier.clip(shape),
+                contentScale = ContentScale.Crop,
+            )
+        }
+        CoverState.Loading -> {
+            val shimmerAlpha = com.example.readingapp.ui.components.rememberShimmerAlpha(reduceMotion = false)
+            Box(
+                modifier
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = shimmerAlpha), shape),
+            )
+        }
+        CoverState.Fallback -> {
+            val backgrounds = listOf(Color(0xFF334550), Color(0xFF59434A), Color(0xFF425344), Color(0xFF544A36))
+            val background = backgrounds[kotlin.math.abs((book.title + book.author).hashCode()) % backgrounds.size]
+            val coverDescription = stringResource(R.string.book_accessibility_label, title, author)
+            Box(
+                modifier.background(background, shape).padding(10.dp).semantics { contentDescription = coverDescription },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(title.take(2).uppercase(), color = Color(0xFFFFD994), fontSize = 20.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        title,
+                        color = Color.White,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        author,
+                        color = Color.White.copy(alpha = .8f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelSmall,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
         }
     }
