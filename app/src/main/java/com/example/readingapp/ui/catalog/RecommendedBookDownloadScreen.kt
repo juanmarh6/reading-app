@@ -51,7 +51,10 @@ fun RecommendedBookDownloadScreen(
     downloadTasks: Map<String, CatalogDownloadTask>,
     loadCover: suspend (Int) -> Bitmap?,
     preferredLanguage: String? = "es",
+    zlibraryAuthenticated: Boolean = false,
+    preferredSourceId: CatalogSourceId? = null,
     onAcceptLibgenDisclaimer: () -> Unit,
+    onOpenProviderSettings: () -> Unit = {},
     onOpenBook: (Book) -> Unit,
     onReadNow: (Book) -> Unit,
     onSearchInCatalog: () -> Unit,
@@ -65,8 +68,18 @@ fun RecommendedBookDownloadScreen(
         mutableStateOf<RecommendationResolveResult?>(null)
     }
 
-    LaunchedEffect(recommendation.candidateKey, libgenDisclaimerAccepted, retryToken) {
-        if (!libgenDisclaimerAccepted) {
+    val activeSourceId = remember(preferredSourceId, libgenDisclaimerAccepted, zlibraryAuthenticated) {
+        when {
+            preferredSourceId == CatalogSourceId.ZLIBRARY && zlibraryAuthenticated -> CatalogSourceId.ZLIBRARY
+            preferredSourceId == CatalogSourceId.LIBGEN && libgenDisclaimerAccepted -> CatalogSourceId.LIBGEN
+            zlibraryAuthenticated -> CatalogSourceId.ZLIBRARY
+            libgenDisclaimerAccepted -> CatalogSourceId.LIBGEN
+            else -> null
+        }
+    }
+
+    LaunchedEffect(recommendation.candidateKey, activeSourceId, retryToken) {
+        if (activeSourceId == null) {
             loading = false
             resolveResult = null
             return@LaunchedEffect
@@ -76,7 +89,7 @@ fun RecommendedBookDownloadScreen(
         resolveResult = RecommendationCatalogResolver.resolve(
             recommendation = recommendation,
             repository = repository,
-            sourceId = CatalogSourceId.LIBGEN,
+            sourceId = activeSourceId,
             preferredLanguage = preferredLanguage,
         )
         loading = false
@@ -265,7 +278,7 @@ fun RecommendedBookDownloadScreen(
                 }
 
                 when {
-                    !libgenDisclaimerAccepted -> {
+                    activeSourceId == null -> {
                         Spacer(Modifier.height(18.dp))
                         Card(
                             modifier = Modifier.fillMaxWidth(),
@@ -283,6 +296,13 @@ fun RecommendedBookDownloadScreen(
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                 ) {
                                     Text(stringResource(R.string.libgen_disclaimer_review_action))
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = onOpenProviderSettings,
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                ) {
+                                    Text(stringResource(R.string.zlibrary_configure_account_action))
                                 }
                             }
                         }
@@ -308,6 +328,7 @@ fun RecommendedBookDownloadScreen(
                             CatalogEditionDetail(
                                 edition = edition,
                                 libgenDisclaimerAccepted = libgenDisclaimerAccepted,
+                                zlibraryAuthenticated = zlibraryAuthenticated,
                                 downloadTask = editionTask,
                                 onStartDownload = { target -> downloadManager.start(edition, target) },
                                 onCancelDownload = { downloadManager.cancel(edition) },

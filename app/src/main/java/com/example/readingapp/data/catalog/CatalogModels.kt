@@ -26,6 +26,7 @@ import java.io.File
 data class CatalogSourceId(val value: String) {
     companion object {
         val LIBGEN = CatalogSourceId("libgen")
+        val ZLIBRARY = CatalogSourceId("zlibrary")
     }
 }
 

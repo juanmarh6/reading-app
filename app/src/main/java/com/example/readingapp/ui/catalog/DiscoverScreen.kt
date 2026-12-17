@@ -76,6 +76,11 @@ fun DiscoverScreen(
     enabledProviders: Set<CatalogSourceId> = CatalogProviderRegistry.defaults(),
     libgenDisclaimerAccepted: Boolean = false,
     onAcceptLibgenDisclaimer: () -> Unit = {},
+    zlibraryAuthenticated: Boolean = false,
+    onOpenProviderSettings: () -> Unit = {},
+    activeSourceId: CatalogSourceId? = null,
+    onSelectSource: ((CatalogSourceId) -> Unit)? = null,
+    searchHolderProvider: ((CatalogSourceId) -> CatalogSearchStateHolder)? = null,
     onOpenBook: (Book) -> Unit = {},
     onReadNow: (Book) -> Unit = onOpenBook,
     libraryBooks: List<Book> = emptyList(),
@@ -88,21 +93,33 @@ fun DiscoverScreen(
     onDismissExternalRecommendation: (ExternalRecommendation) -> Unit = {},
     onRefreshExternalRecommendations: () -> Unit = {},
 ) {
-    val source = remember(repository) {
-        repository.sources().firstOrNull { it.id == CatalogSourceId.LIBGEN }
-            ?: repository.sources().firstOrNull()
+    val availableSources = remember(repository) { repository.sources() }
+    var localSourceId by rememberSaveable {
+        mutableStateOf(
+            (activeSourceId ?: availableSources.firstOrNull { it.id == CatalogSourceId.LIBGEN }?.id
+                ?: availableSources.firstOrNull()?.id)?.value,
+        )
     }
+    val effectiveSourceId = activeSourceId ?: localSourceId?.let { CatalogSourceId(it) }
+    val source = remember(availableSources, effectiveSourceId) {
+        availableSources.firstOrNull { it.id == effectiveSourceId }
+            ?: availableSources.firstOrNull { it.id == CatalogSourceId.LIBGEN }
+            ?: availableSources.firstOrNull()
+    }
+    val resolvedSourceId = source?.id ?: CatalogSourceId.LIBGEN
 
     var showLibgenDisclaimer by remember { mutableStateOf(false) }
     var showFiltersSheet by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val holder = remember(sharedSearchHolder, repository, source?.id) {
-        sharedSearchHolder ?: CatalogSearchStateHolder(
-            repository = repository,
-            scope = scope,
-            sourceId = source?.id ?: CatalogSourceId.LIBGEN,
-            initialLanguage = DEFAULT_DISCOVER_LANGUAGE,
-        )
+    val holder = remember(searchHolderProvider, sharedSearchHolder, repository, resolvedSourceId) {
+        searchHolderProvider?.invoke(resolvedSourceId)
+            ?: sharedSearchHolder?.takeIf { resolvedSourceId == CatalogSourceId.LIBGEN }
+            ?: CatalogSearchStateHolder(
+                repository = repository,
+                scope = scope,
+                sourceId = resolvedSourceId,
+                initialLanguage = DEFAULT_DISCOVER_LANGUAGE,
+            )
     }
     val activeDownloadManager = remember(downloadManager, repository) {
         downloadManager ?: CatalogDownloadManager(repository, scope, onImport)
@@ -110,7 +127,7 @@ fun DiscoverScreen(
     val downloadTasks by activeDownloadManager.tasks.collectAsState()
     val state by holder.state.collectAsState()
     var query by rememberSaveable { mutableStateOf(state.submittedQuery) }
-    LaunchedEffect(state.submittedQuery) {
+    LaunchedEffect(resolvedSourceId, state.submittedQuery) {
         if (state.submittedQuery.isNotBlank() && query != state.submittedQuery) {
             query = state.submittedQuery
         }
@@ -130,7 +147,29 @@ fun DiscoverScreen(
 
     BackHandler(enabled = selectedWork != null) { selectedWork = null }
 
-    val libgenBlocked = source?.id == CatalogSourceId.LIBGEN && !libgenDisclaimerAccepted
+    val libgenBlocked = resolvedSourceId == CatalogSourceId.LIBGEN && !libgenDisclaimerAccepted
+    val zlibraryBlocked = resolvedSourceId == CatalogSourceId.ZLIBRARY && !zlibraryAuthenticated
+    val sourceBlocked = libgenBlocked || zlibraryBlocked
+
+    fun isSourceReady(id: CatalogSourceId): Boolean = when (id) {
+        CatalogSourceId.LIBGEN -> libgenDisclaimerAccepted
+        CatalogSourceId.ZLIBRARY -> zlibraryAuthenticated
+        else -> true
+    }
+
+    fun switchSource(targetId: CatalogSourceId) {
+        if (targetId == resolvedSourceId) return
+        selectedWork = null
+        localSourceId = targetId.value
+        onSelectSource?.invoke(targetId)
+        val pendingQuery = query.trim()
+        if (pendingQuery.isNotBlank() && isSourceReady(targetId)) {
+            val targetHolder = searchHolderProvider?.invoke(targetId)
+            if (targetHolder != null && targetHolder.state.value.submittedQuery != pendingQuery) {
+                targetHolder.submit(pendingQuery)
+            }
+        }
+    }
 
     if (showLibgenDisclaimer) {
         LibgenDisclaimerDialog(
@@ -151,6 +190,7 @@ fun DiscoverScreen(
             work = current,
             repository = repository,
             libgenDisclaimerAccepted = libgenDisclaimerAccepted,
+            zlibraryAuthenticated = zlibraryAuthenticated,
             existingLibraryBook = existingMatch,
             downloadManager = activeDownloadManager,
             downloadTasks = downloadTasks,
@@ -162,7 +202,7 @@ fun DiscoverScreen(
         return
     }
 
-    if (showFiltersSheet && !libgenBlocked) {
+    if (showFiltersSheet && !sourceBlocked) {
         DiscoverFiltersSheet(
             selectedLanguage = state.selectedLanguage,
             selectedField = state.selectedField,
@@ -212,7 +252,7 @@ fun DiscoverScreen(
                     style = MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
-                if (!libgenBlocked) {
+                if (!sourceBlocked) {
                     Surface(
                         onClick = { showFiltersSheet = true },
                         shape = RoundedCornerShape(20.dp),
@@ -239,6 +279,26 @@ fun DiscoverScreen(
                 }
             }
 
+            if (availableSources.size > 1) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    items(availableSources, key = { it.id.value }) { item ->
+                        val selected = item.id == resolvedSourceId
+                        FilterChip(
+                            selected = selected,
+                            onClick = { switchSource(item.id) },
+                            label = { Text(item.displayName) },
+                            leadingIcon = if (selected) {
+                                { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                            } else null,
+                        )
+                    }
+                }
+            }
+
             if (libgenBlocked) {
                 Card(
                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
@@ -256,6 +316,26 @@ fun DiscoverScreen(
                             modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Text(stringResource(R.string.libgen_disclaimer_review_action))
+                        }
+                    }
+                }
+            } else if (zlibraryBlocked) {
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(
+                            stringResource(R.string.zlibrary_login_required_prompt),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Button(
+                            onClick = onOpenProviderSettings,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(stringResource(R.string.zlibrary_configure_account_action))
                         }
                     }
                 }
@@ -1043,6 +1123,7 @@ private fun CatalogWorkDetailScreen(
     work: CatalogWork,
     repository: CatalogRepository,
     libgenDisclaimerAccepted: Boolean,
+    zlibraryAuthenticated: Boolean = false,
     existingLibraryBook: Book?,
     downloadManager: CatalogDownloadManager,
     downloadTasks: Map<String, CatalogDownloadTask>,
@@ -1202,6 +1283,7 @@ private fun CatalogWorkDetailScreen(
                         CatalogEditionDetail(
                             edition = edition,
                             libgenDisclaimerAccepted = libgenDisclaimerAccepted,
+                            zlibraryAuthenticated = zlibraryAuthenticated,
                             downloadTask = editionTask,
                             onStartDownload = { target -> downloadManager.start(edition, target) },
                             onCancelDownload = { downloadManager.cancel(edition) },
@@ -1224,8 +1306,14 @@ internal fun CatalogEditionDetail(
     onCancelDownload: () -> Unit,
     onOpenBook: (Book) -> Unit,
     onReadNow: (Book) -> Unit,
+    zlibraryAuthenticated: Boolean = false,
 ) {
-    val importable = edition.acquirableFiles(userOwnershipAttested = libgenDisclaimerAccepted)
+    val acquisitionAllowed = when (edition.sourceId) {
+        CatalogSourceId.LIBGEN -> libgenDisclaimerAccepted
+        CatalogSourceId.ZLIBRARY -> zlibraryAuthenticated
+        else -> true
+    }
+    val importable = edition.acquirableFiles(userOwnershipAttested = acquisitionAllowed)
     val importing = downloadTask?.status == CatalogDownloadStatus.DOWNLOADING
     val progress = downloadTask?.progress
     val importedBook = downloadTask?.takeIf { it.status == CatalogDownloadStatus.COMPLETED }?.importedBook
@@ -1233,8 +1321,8 @@ internal fun CatalogEditionDetail(
         stringResource(R.string.catalog_import_error)
     } else null
     val file = importable.firstOrNull()
-    val location = edition.acquirableLocations(userOwnershipAttested = libgenDisclaimerAccepted).firstOrNull()
-    val canImport = !importing && location != null && libgenDisclaimerAccepted
+    val location = edition.acquirableLocations(userOwnershipAttested = acquisitionAllowed).firstOrNull()
+    val canImport = !importing && location != null && acquisitionAllowed
 
     fun startImport() {
         val target = location ?: return
@@ -1357,8 +1445,12 @@ internal fun CatalogEditionDetail(
                         Text(stringResource(R.string.catalog_cancel_download))
                     }
                 }
+                val reminderRes = when (edition.sourceId) {
+                    CatalogSourceId.ZLIBRARY -> R.string.zlibrary_download_note
+                    else -> R.string.libgen_download_reminder
+                }
                 Text(
-                    stringResource(R.string.libgen_download_reminder),
+                    stringResource(reminderRes),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(top = 10.dp),

@@ -9,22 +9,31 @@ import org.junit.Test
 class ProviderRegistryTest {
 
     @Test
-    fun `registry exposes only libgen in stable order`() {
+    fun `registry exposes libgen and zlibrary in stable order`() {
         assertEquals(
-            listOf(CatalogSourceId.LIBGEN),
+            listOf(CatalogSourceId.LIBGEN, CatalogSourceId.ZLIBRARY),
             CatalogProviderRegistry.providers.map { it.id },
         )
     }
 
     @Test
-    fun `libgen is operational, requires disclaimer, and is not selected by default`() {
-        val descriptor = CatalogProviderRegistry.descriptor(CatalogSourceId.LIBGEN)
+    fun `libgen and zlibrary descriptors declare expected capabilities and defaults`() {
+        val libgen = CatalogProviderRegistry.descriptor(CatalogSourceId.LIBGEN)
+        val zlibrary = CatalogProviderRegistry.descriptor(CatalogSourceId.ZLIBRARY)
 
-        assertEquals(ProviderAvailability.OPERATIONAL, descriptor?.availability)
-        assertFalse(descriptor?.selectedByDefault ?: true)
-        assertTrue(descriptor?.requiresDisclaimer == true)
-        assertTrue(CatalogProviderRegistry.defaults().isEmpty())
+        assertEquals(ProviderAvailability.OPERATIONAL, libgen?.availability)
+        assertFalse(libgen?.selectedByDefault ?: true)
+        assertTrue(libgen?.requiresDisclaimer == true)
+        assertFalse(libgen?.requiresCredentials ?: true)
         assertTrue(CatalogProviderRegistry.isOperational(CatalogSourceId.LIBGEN))
+
+        assertEquals(ProviderAvailability.OPERATIONAL, zlibrary?.availability)
+        assertFalse(zlibrary?.selectedByDefault ?: true)
+        assertFalse(zlibrary?.requiresDisclaimer ?: true)
+        assertTrue(zlibrary?.requiresCredentials == true)
+        assertTrue(CatalogProviderRegistry.isOperational(CatalogSourceId.ZLIBRARY))
+
+        assertTrue(CatalogProviderRegistry.defaults().isEmpty())
     }
 
     @Test
@@ -69,13 +78,18 @@ class ProviderRegistryTest {
     @Test
     fun `encoding is deterministic in registry order and drops unknown identities`() {
         assertEquals("libgen", CatalogProviderRegistry.encode(setOf(CatalogSourceId.LIBGEN)))
+        assertEquals("zlibrary", CatalogProviderRegistry.encode(setOf(CatalogSourceId.ZLIBRARY)))
+        assertEquals(
+            "libgen,zlibrary",
+            CatalogProviderRegistry.encode(setOf(CatalogSourceId.ZLIBRARY, CatalogSourceId.LIBGEN)),
+        )
         assertEquals("", CatalogProviderRegistry.encode(emptySet()))
         assertEquals("", CatalogProviderRegistry.encode(setOf(CatalogSourceId("bogus"))))
     }
 
     @Test
     fun `decode and encode round trip the desired selection`() {
-        val desired = setOf(CatalogSourceId.LIBGEN)
+        val desired = setOf(CatalogSourceId.LIBGEN, CatalogSourceId.ZLIBRARY)
 
         assertEquals(desired, CatalogProviderRegistry.decode(CatalogProviderRegistry.encode(desired)).desired)
     }

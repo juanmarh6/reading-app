@@ -1,5 +1,7 @@
 package com.example.readingapp.ui.settings
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -8,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -28,6 +31,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -38,6 +44,10 @@ import com.example.readingapp.data.catalog.CatalogProviderRegistry
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.LibgenDisclaimer
 import com.example.readingapp.data.catalog.ProviderAvailability
+import com.example.readingapp.data.catalog.ZLibraryAuthClient
+import com.example.readingapp.data.catalog.ZLibraryCatalog
+import com.example.readingapp.data.catalog.ZLibraryParser
+import com.example.readingapp.data.catalog.ZLibrarySession
 import com.example.readingapp.ui.catalog.LibgenDisclaimerDialog
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -47,6 +57,8 @@ fun SettingsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     preferences: ReaderPreferences? = null,
+    initialSection: String? = null,
+    onConsumeInitialSection: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val prefs = remember(preferences, context) { preferences ?: ReaderPreferences(context) }
@@ -57,8 +69,20 @@ fun SettingsScreen(
     val sortRecent by prefs.sortRecent.collectAsState(initial = true)
     val providers by prefs.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
     val libgenDisclaimer by prefs.libgenDisclaimer.collectAsState(initial = LibgenDisclaimer.NOT_ACCEPTED)
+    val zlibrarySession by prefs.zlibrarySession.collectAsState(initial = ZLibrarySession.EMPTY)
+    val zlibraryAuthClient = remember { ZLibraryAuthClient() }
     var showLibgenDisclaimer by remember { mutableStateOf(false) }
-    var section by rememberSaveable { mutableStateOf<String?>(null) }
+    var showZLibraryAccountCard by rememberSaveable { mutableStateOf(false) }
+    var section by rememberSaveable { mutableStateOf<String?>(initialSection) }
+    LaunchedEffect(initialSection) {
+        if (initialSection != null) {
+            section = initialSection
+            if (initialSection == "providers") {
+                showZLibraryAccountCard = true
+            }
+            onConsumeInitialSection()
+        }
+    }
     val scope = rememberCoroutineScope()
 
     BackHandler(section != null) { section = null }
@@ -243,16 +267,30 @@ fun SettingsScreen(
                     )
                     CatalogProviderRegistry.providers.forEach { provider ->
                         val disclaimerSatisfied = !provider.requiresDisclaimer || libgenDisclaimer.isAccepted
-                        val isChecked = provider.id in providers.desired && disclaimerSatisfied
-                        val statusRes = when {
-                            provider.requiresDisclaimer && libgenDisclaimer.isAccepted -> R.string.provider_status_disclaimer_accepted
-                            provider.requiresDisclaimer -> R.string.provider_status_disclaimer_required
-                            provider.availability == ProviderAvailability.OPERATIONAL -> R.string.provider_status_operational
-                            else -> R.string.provider_status_pending
+                        val credentialsSatisfied = !provider.requiresCredentials || zlibrarySession.isAuthenticated
+                        val isChecked = provider.id in providers.desired && disclaimerSatisfied && credentialsSatisfied
+                        val summary = when {
+                            provider.id == CatalogSourceId.ZLIBRARY && zlibrarySession.isAuthenticated -> {
+                                val accountName = zlibrarySession.email.ifBlank {
+                                    zlibrarySession.name.ifBlank { stringResource(R.string.zlibrary_connected_account_fallback) }
+                                }
+                                val today = zlibrarySession.downloadsToday
+                                val limit = zlibrarySession.downloadsLimit
+                                if (today != null && limit != null) {
+                                    stringResource(R.string.provider_status_zlibrary_connected_quota, accountName, today, limit)
+                                } else {
+                                    stringResource(R.string.provider_status_zlibrary_connected, accountName)
+                                }
+                            }
+                            provider.requiresCredentials -> stringResource(R.string.provider_status_credentials_required)
+                            provider.requiresDisclaimer && libgenDisclaimer.isAccepted -> stringResource(R.string.provider_status_disclaimer_accepted)
+                            provider.requiresDisclaimer -> stringResource(R.string.provider_status_disclaimer_required)
+                            provider.availability == ProviderAvailability.OPERATIONAL -> stringResource(R.string.provider_status_operational)
+                            else -> stringResource(R.string.provider_status_pending)
                         }
                         SettingSwitch(
                             title = provider.displayName,
-                            summary = stringResource(statusRes),
+                            summary = summary,
                             checked = isChecked,
                         ) { enabled ->
                             when {
@@ -265,11 +303,42 @@ fun SettingsScreen(
                                         prefs.revokeLibgenDisclaimer()
                                     }
                                 }
+                                provider.requiresCredentials && enabled && !zlibrarySession.isAuthenticated -> {
+                                    showZLibraryAccountCard = true
+                                }
                                 else -> {
                                     scope.launch { prefs.setCatalogProviderEnabled(provider.id, enabled) }
                                 }
                             }
                         }
+                        if (provider.id == CatalogSourceId.ZLIBRARY && (showZLibraryAccountCard || zlibrarySession.isAuthenticated || !isChecked)) {
+                            Spacer(Modifier.height(8.dp))
+                            ZLibraryAccountCard(
+                                session = zlibrarySession,
+                                authClient = zlibraryAuthClient,
+                                onSessionSaved = { saved ->
+                                    scope.launch {
+                                        prefs.saveZLibrarySession(saved)
+                                        prefs.setCatalogProviderEnabled(CatalogSourceId.ZLIBRARY, true)
+                                    }
+                                },
+                                onSignOut = {
+                                    scope.launch {
+                                        prefs.clearZLibrarySession()
+                                        prefs.setCatalogProviderEnabled(CatalogSourceId.ZLIBRARY, false)
+                                    }
+                                },
+                                onCreateAccount = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(ZLibraryCatalog.SIGNUP_URL)),
+                                        )
+                                    }
+                                },
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                     }
                     Text(
                         stringResource(R.string.providers_pending_note),
@@ -589,5 +658,269 @@ private fun SettingSwitch(title: String, summary: String, checked: Boolean, onCh
             }
         }
         Switch(checked = checked, onCheckedChange = onChecked)
+    }
+}
+
+@Composable
+private fun ZLibraryAccountCard(
+    session: ZLibrarySession,
+    authClient: ZLibraryAuthClient,
+    onSessionSaved: (ZLibrarySession) -> Unit,
+    onSignOut: () -> Unit,
+    onCreateAccount: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var useTokens by rememberSaveable { mutableStateOf(false) }
+    var email by rememberSaveable { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var tokenUserId by rememberSaveable { mutableStateOf("") }
+    var tokenUserKey by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val genericError = stringResource(R.string.zlibrary_login_error_generic)
+    val invalidCredsError = stringResource(R.string.zlibrary_login_error_credentials)
+    val invalidTokensError = stringResource(R.string.zlibrary_login_error_tokens)
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text(
+                text = stringResource(R.string.zlibrary_account_card_title),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (session.isAuthenticated) {
+                val accountLabel = session.email.ifBlank {
+                    session.name.ifBlank { stringResource(R.string.zlibrary_connected_account_fallback) }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = accountLabel,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                if (session.downloadsToday != null && session.downloadsLimit != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = stringResource(R.string.zlibrary_quota_label, session.downloadsToday, session.downloadsLimit),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                session.domain?.let { mirror ->
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = stringResource(R.string.zlibrary_mirror_label, mirror.removePrefix("https://")),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                errorMessage?.let { err ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (refreshing) return@OutlinedButton
+                            refreshing = true
+                            errorMessage = null
+                            scope.launch {
+                                try {
+                                    when (val res = authClient.fetchProfile(session)) {
+                                        is ZLibraryParser.ZLibraryAuthResult.Success -> onSessionSaved(res.session)
+                                        is ZLibraryParser.ZLibraryAuthResult.Failure -> {
+                                            errorMessage = if (res.isInvalidCredentials) invalidTokensError else genericError
+                                        }
+                                    }
+                                } finally {
+                                    refreshing = false
+                                }
+                            }
+                        },
+                        enabled = !refreshing,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        if (refreshing) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.zlibrary_refresh_quota))
+                    }
+                    TextButton(
+                        onClick = {
+                            errorMessage = null
+                            onSignOut()
+                        },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.zlibrary_sign_out_action),
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            } else {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.zlibrary_account_card_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onCreateAccount,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.zlibrary_create_account_action))
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !useTokens,
+                        onClick = { useTokens = false; errorMessage = null },
+                        label = { Text(stringResource(R.string.zlibrary_login_mode_credentials)) },
+                    )
+                    FilterChip(
+                        selected = useTokens,
+                        onClick = { useTokens = true; errorMessage = null },
+                        label = { Text(stringResource(R.string.zlibrary_login_mode_tokens)) },
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                if (!useTokens) {
+                    OutlinedTextField(
+                        value = email,
+                        onValueChange = { email = it; errorMessage = null },
+                        label = { Text(stringResource(R.string.zlibrary_email_label)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        enabled = !loading,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it; errorMessage = null },
+                        label = { Text(stringResource(R.string.zlibrary_password_label)) },
+                        singleLine = true,
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        trailingIcon = {
+                            TextButton(onClick = { showPassword = !showPassword }) {
+                                Text(
+                                    stringResource(
+                                        if (showPassword) R.string.zlibrary_hide_password else R.string.zlibrary_show_password,
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        },
+                        enabled = !loading,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Text(
+                        text = stringResource(R.string.zlibrary_tokens_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    OutlinedTextField(
+                        value = tokenUserId,
+                        onValueChange = { tokenUserId = it; errorMessage = null },
+                        label = { Text(stringResource(R.string.zlibrary_userid_label)) },
+                        singleLine = true,
+                        enabled = !loading,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = tokenUserKey,
+                        onValueChange = { tokenUserKey = it; errorMessage = null },
+                        label = { Text(stringResource(R.string.zlibrary_userkey_label)) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        enabled = !loading,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                errorMessage?.let { err ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                val canSubmit = !loading && if (!useTokens) {
+                    email.isNotBlank() && password.isNotBlank()
+                } else {
+                    tokenUserId.isNotBlank() && tokenUserKey.isNotBlank()
+                }
+                Button(
+                    onClick = {
+                        loading = true
+                        errorMessage = null
+                        scope.launch {
+                            try {
+                                val res = if (!useTokens) {
+                                    authClient.login(email, password)
+                                } else {
+                                    authClient.verifyTokens(tokenUserId, tokenUserKey)
+                                }
+                                when (res) {
+                                    is ZLibraryParser.ZLibraryAuthResult.Success -> {
+                                        password = ""
+                                        tokenUserKey = ""
+                                        onSessionSaved(res.session)
+                                    }
+                                    is ZLibraryParser.ZLibraryAuthResult.Failure -> {
+                                        errorMessage = when {
+                                            res.isInvalidCredentials && !useTokens -> invalidCredsError
+                                            res.isInvalidCredentials && useTokens -> invalidTokensError
+                                            else -> genericError
+                                        }
+                                    }
+                                }
+                            } finally {
+                                loading = false
+                            }
+                        }
+                    },
+                    enabled = canSubmit,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    if (loading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.zlibrary_signing_in))
+                    } else {
+                        Text(stringResource(R.string.zlibrary_sign_in_action))
+                    }
+                }
+            }
+        }
     }
 }

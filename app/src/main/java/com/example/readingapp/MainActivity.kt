@@ -72,6 +72,10 @@ import com.example.readingapp.data.catalog.DefaultCatalogRepository
 import com.example.readingapp.data.catalog.IdentifierScheme
 import com.example.readingapp.data.catalog.LibgenCatalog
 import com.example.readingapp.data.catalog.LibgenDisclaimer
+import com.example.readingapp.data.catalog.ZLibraryAuthClient
+import com.example.readingapp.data.catalog.ZLibraryCatalog
+import com.example.readingapp.data.catalog.ZLibraryParser
+import com.example.readingapp.data.catalog.ZLibrarySession
 import com.example.readingapp.data.recommendations.BookRating
 import com.example.readingapp.data.recommendations.ExternalRecommendation
 import com.example.readingapp.data.recommendations.RecommendationStateHolder
@@ -96,14 +100,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -155,8 +164,15 @@ private class LazyCatalogRepository(
 class AppCatalogViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val dao = ReadingDatabase.get(appContext).books()
+    private val preferences = ReaderPreferences(appContext)
     private val metadataService = OpenLibraryMetadata(appContext)
     private val libgenAccepted = AtomicBoolean(false)
+    private val zlibrarySession = AtomicReference(ZLibrarySession.EMPTY)
+    private val zlibraryAuthClient by lazy { ZLibraryAuthClient() }
+
+    private val _selectedDiscoverSource = MutableStateFlow(CatalogSourceId.LIBGEN)
+    val selectedDiscoverSource: StateFlow<CatalogSourceId> = _selectedDiscoverSource.asStateFlow()
+    private var userManuallySelectedSource = false
 
     val catalogRepository: CatalogRepository = LazyCatalogRepository {
         DefaultCatalogRepository(
@@ -166,17 +182,60 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
                     downloadDir = appContext.cacheDir,
                     disclaimerAccepted = { libgenAccepted.get() },
                 ),
+                ZLibraryCatalog(
+                    http = ZLibraryCatalog.apiHttpClient(),
+                    downloadDir = appContext.cacheDir,
+                    sessionProvider = { zlibrarySession.get() },
+                    onDownloadCompleted = { refreshZLibraryQuota() },
+                ),
             ),
         )
     }
 
-    val discoverSearchHolder: CatalogSearchStateHolder by lazy {
-        CatalogSearchStateHolder(
-            repository = catalogRepository,
-            scope = viewModelScope,
-            sourceId = CatalogSourceId.LIBGEN,
-            initialLanguage = "es",
-        )
+    private val searchHolders = ConcurrentHashMap<CatalogSourceId, CatalogSearchStateHolder>()
+
+    fun searchHolderFor(sourceId: CatalogSourceId): CatalogSearchStateHolder =
+        searchHolders.computeIfAbsent(sourceId) { id ->
+            CatalogSearchStateHolder(
+                repository = catalogRepository,
+                scope = viewModelScope,
+                sourceId = id,
+                initialLanguage = "es",
+            )
+        }
+
+    val discoverSearchHolder: CatalogSearchStateHolder
+        get() = searchHolderFor(_selectedDiscoverSource.value)
+
+    fun selectDiscoverSource(sourceId: CatalogSourceId) {
+        userManuallySelectedSource = true
+        _selectedDiscoverSource.value = sourceId
+    }
+
+    fun syncPreferredDiscoverSource(libgenReady: Boolean, zlibraryReady: Boolean) {
+        if (userManuallySelectedSource) return
+        val current = _selectedDiscoverSource.value
+        when {
+            current == CatalogSourceId.LIBGEN && !libgenReady && zlibraryReady ->
+                _selectedDiscoverSource.value = CatalogSourceId.ZLIBRARY
+            current == CatalogSourceId.ZLIBRARY && !zlibraryReady && libgenReady ->
+                _selectedDiscoverSource.value = CatalogSourceId.LIBGEN
+        }
+    }
+
+    private fun refreshZLibraryQuota() {
+        val current = zlibrarySession.get()
+        if (!current.isAuthenticated) return
+        viewModelScope.launch {
+            val res = runCatching { zlibraryAuthClient.fetchProfile(current) }.getOrNull()
+            if (res is ZLibraryParser.ZLibraryAuthResult.Success) {
+                val today = res.session.downloadsToday
+                val limit = res.session.downloadsLimit
+                if (today != null && limit != null) {
+                    preferences.updateZLibraryQuota(today, limit)
+                }
+            }
+        }
     }
 
     val recommendationHolder = RecommendationStateHolder(
@@ -217,6 +276,10 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
 
     fun setLibgenAccepted(accepted: Boolean) {
         libgenAccepted.set(accepted)
+    }
+
+    fun setZLibrarySession(session: ZLibrarySession) {
+        zlibrarySession.set(session)
     }
 }
 
@@ -263,7 +326,18 @@ private fun AppRoot(
     val homeShelfMode = remember(homeShelfModePref) { HomeShelfMode.fromPref(homeShelfModePref) }
     val providerSelection by preferences.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
     val libgenDisclaimer by preferences.libgenDisclaimer.collectAsState(initial = LibgenDisclaimer.NOT_ACCEPTED)
-    SideEffect { catalogVm.setLibgenAccepted(libgenDisclaimer.isAccepted) }
+    val zlibrarySession by preferences.zlibrarySession.collectAsState(initial = ZLibrarySession.EMPTY)
+    val selectedDiscoverSource by catalogVm.selectedDiscoverSource.collectAsState()
+    val zlibraryReady = zlibrarySession.isAuthenticated
+    SideEffect {
+        catalogVm.setLibgenAccepted(libgenDisclaimer.isAccepted)
+        catalogVm.setZLibrarySession(zlibrarySession)
+        catalogVm.syncPreferredDiscoverSource(
+            libgenReady = libgenDisclaimer.isAccepted,
+            zlibraryReady = zlibraryReady,
+        )
+    }
+    var settingsInitialSection by rememberSaveable { mutableStateOf<String?>(null) }
     val service = remember(context) { OpenLibraryMetadata(context) }
     val catalogRepository = catalogVm.catalogRepository
     val recommendationHolder = catalogVm.recommendationHolder
@@ -493,6 +567,14 @@ private fun AppRoot(
                                 preferences.setCatalogProviderEnabled(CatalogSourceId.LIBGEN, true)
                             }
                         },
+                        zlibraryAuthenticated = zlibraryReady,
+                        onOpenProviderSettings = {
+                            settingsInitialSection = "providers"
+                            destination = Destination.SETTINGS
+                        },
+                        activeSourceId = selectedDiscoverSource,
+                        onSelectSource = { catalogVm.selectDiscoverSource(it) },
+                        searchHolderProvider = { catalogVm.searchHolderFor(it) },
                         onOpenBook = { book ->
                             destination = Destination.LIBRARY
                             selected = book
@@ -516,6 +598,8 @@ private fun AppRoot(
                         onBack = { destination = Destination.HOME },
                         modifier = Modifier.padding(padding),
                         preferences = preferences,
+                        initialSection = settingsInitialSection,
+                        onConsumeInitialSection = { settingsInitialSection = null },
                     )
                 }
             }
@@ -601,6 +685,8 @@ private fun AppRoot(
                         recommendation = recItem,
                         repository = catalogRepository,
                         libgenDisclaimerAccepted = libgenDisclaimer.isAccepted,
+                        zlibraryAuthenticated = zlibraryReady,
+                        preferredSourceId = selectedDiscoverSource,
                         existingLibraryBook = existingMatch,
                         downloadManager = downloadManager,
                         downloadTasks = downloadTasks,
@@ -612,6 +698,11 @@ private fun AppRoot(
                                 preferences.setCatalogProviderEnabled(CatalogSourceId.LIBGEN, true)
                             }
                         },
+                        onOpenProviderSettings = {
+                            selectedExternalRec = null
+                            settingsInitialSection = "providers"
+                            destination = Destination.SETTINGS
+                        },
                         onOpenBook = { book ->
                             selectedExternalRec = null
                             destination = Destination.LIBRARY
@@ -621,7 +712,7 @@ private fun AppRoot(
                         onSearchInCatalog = {
                             selectedExternalRec = null
                             destination = Destination.DISCOVER
-                            if (libgenDisclaimer.isAccepted) {
+                            if (libgenDisclaimer.isAccepted || zlibraryReady) {
                                 catalogVm.discoverSearchHolder.submitInField(
                                     CatalogSearchField.ALL,
                                     recommendationCatalogQuery(recItem),

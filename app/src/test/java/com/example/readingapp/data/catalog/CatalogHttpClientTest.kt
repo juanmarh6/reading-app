@@ -302,6 +302,36 @@ class CatalogHttpClientTest {
         }
     }
 
+    @Test fun postFormDoesNotLeakBodyOrHeadersAndSupportsClientErrorJson() {
+        val sink = RecordingSink()
+        val logging = CatalogHttpClient(
+            config = CatalogNetworkConfig(urlPolicy = UrlPolicy(allowedSchemes = setOf("http"), allowedHosts = setOf("127.0.0.1"))),
+            debug = sink,
+        )
+        withServer { _, respond ->
+            respond(400, """{"success":0,"error":"Incorrect email or password"}""".toByteArray(), listOf("Content-Type" to "application/json"))
+        }.use { server ->
+            runBlocking {
+                val res = logging.postForm(
+                    url = "http://127.0.0.1:${server.port}/eapi/user/login",
+                    formFields = listOf("email" to "secret@example.com", "password" to "super-secret-pw"),
+                    maxBytes = 1000,
+                    requestId = "req-post",
+                    extraHeaders = mapOf("remix-userkey" to "super-secret-token"),
+                    acceptClientErrorBody = true,
+                )
+                assertTrue(res is CatalogResult.Success)
+                val response = (res as CatalogResult.Success).value
+                assertEquals(400, response.status)
+                assertTrue(response.body.toString(Charsets.UTF_8).contains("Incorrect email or password"))
+            }
+            val joined = sink.events.joinToString("\n")
+            assertFalse("password must never leak to logs", joined.contains("super-secret-pw"))
+            assertFalse("email must never leak to logs", joined.contains("secret@example.com"))
+            assertFalse("auth token must never leak to logs", joined.contains("super-secret-token"))
+        }
+    }
+
     private class RecordingSink : CatalogDebug.Sink {
         val events = java.util.Collections.synchronizedList(mutableListOf<String>())
         override fun log(level: CatalogDebug.Level, message: String) {

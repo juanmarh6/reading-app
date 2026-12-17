@@ -9,6 +9,7 @@ import com.example.readingapp.data.catalog.CatalogProviderRegistry
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.LibgenDisclaimer
 import com.example.readingapp.data.catalog.ProviderAvailability
+import com.example.readingapp.data.catalog.ZLibrarySession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -183,5 +184,53 @@ class CatalogProviderPersistenceTest {
         // Non-typography settings remain intact on typography reset.
         assertTrue(reset.pdfNightMode)
         assertEquals(ReaderPalette.SEPIA, reset.palette)
+    }
+
+    @Test
+    fun `zlibrary session save, quota update, and sign out persist across store reopens`() = runBlocking {
+        val file = File(folder.root, "zlibrary.preferences_pb")
+
+        val initial = withStore(file) { _, prefs -> prefs.zlibrarySession.first() }
+        assertFalse(initial.isAuthenticated)
+
+        val saved = ZLibrarySession(
+            userId = "987654",
+            userKey = "secret-key-token",
+            email = "reader@example.com",
+            name = "Reader",
+            domain = "https://z-lib.fo",
+            downloadsToday = 2,
+            downloadsLimit = 10,
+        )
+        withStore(file) { _, prefs ->
+            prefs.saveZLibrarySession(saved)
+            prefs.setCatalogProviderEnabled(CatalogSourceId.ZLIBRARY, true)
+        }
+
+        val reloaded = withStore(file) { _, prefs -> prefs.zlibrarySession.first() }
+        val providers = withStore(file) { _, prefs -> prefs.catalogProviders.first() }
+        assertTrue(reloaded.isAuthenticated)
+        assertEquals("987654", reloaded.userId)
+        assertEquals("secret-key-token", reloaded.userKey)
+        assertEquals("reader@example.com", reloaded.email)
+        assertEquals("https://z-lib.fo", reloaded.domain)
+        assertEquals(2, reloaded.downloadsToday)
+        assertEquals(10, reloaded.downloadsLimit)
+        assertEquals(8, reloaded.downloadsRemaining)
+        assertEquals(setOf(CatalogSourceId.ZLIBRARY), providers.desired)
+
+        withStore(file) { _, prefs -> prefs.updateZLibraryQuota(downloadsToday = 3, downloadsLimit = 10) }
+        val afterQuota = withStore(file) { _, prefs -> prefs.zlibrarySession.first() }
+        assertEquals(3, afterQuota.downloadsToday)
+        assertEquals("secret-key-token", afterQuota.userKey)
+
+        withStore(file) { _, prefs ->
+            prefs.clearZLibrarySession()
+            prefs.setCatalogProviderEnabled(CatalogSourceId.ZLIBRARY, false)
+        }
+        val cleared = withStore(file) { _, prefs -> prefs.zlibrarySession.first() }
+        assertFalse(cleared.isAuthenticated)
+        assertEquals("", cleared.userId)
+        assertEquals("", cleared.userKey)
     }
 }

@@ -14,6 +14,7 @@ data class CatalogProviderDescriptor(
     val availability: ProviderAvailability,
     val selectedByDefault: Boolean,
     val requiresDisclaimer: Boolean = false,
+    val requiresCredentials: Boolean = false,
 )
 
 /**
@@ -33,6 +34,14 @@ object CatalogProviderRegistry {
             availability = ProviderAvailability.OPERATIONAL,
             selectedByDefault = false,
             requiresDisclaimer = true,
+        ),
+        CatalogProviderDescriptor(
+            id = CatalogSourceId.ZLIBRARY,
+            displayName = "Z-Library",
+            availability = ProviderAvailability.OPERATIONAL,
+            selectedByDefault = false,
+            requiresDisclaimer = false,
+            requiresCredentials = true,
         ),
     )
 

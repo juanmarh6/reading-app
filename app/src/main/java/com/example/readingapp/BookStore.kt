@@ -11,6 +11,7 @@ import com.example.readingapp.data.catalog.CatalogProviderPreferences
 import com.example.readingapp.data.catalog.CatalogProviderRegistry
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.LibgenDisclaimer
+import com.example.readingapp.data.catalog.ZLibrarySession
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -277,6 +278,13 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     private val catalogProvidersKey = stringPreferencesKey("catalog_providers")
     private val libgenDisclaimerVersionKey = intPreferencesKey("libgen_disclaimer_version")
     private val libgenDisclaimerAcceptedAtKey = longPreferencesKey("libgen_disclaimer_accepted_at")
+    private val zlibraryUserIdKey = stringPreferencesKey("zlibrary_user_id")
+    private val zlibraryUserKeyKey = stringPreferencesKey("zlibrary_user_key")
+    private val zlibraryEmailKey = stringPreferencesKey("zlibrary_email")
+    private val zlibraryNameKey = stringPreferencesKey("zlibrary_name")
+    private val zlibraryDomainKey = stringPreferencesKey("zlibrary_domain")
+    private val zlibraryDownloadsTodayKey = intPreferencesKey("zlibrary_downloads_today")
+    private val zlibraryDownloadsLimitKey = intPreferencesKey("zlibrary_downloads_limit")
     val appTheme = dataStore.data.map { it[appThemeKey] ?: "system" }.distinctUntilChanged()
     val highContrast = dataStore.data.map { it[highContrastKey] ?: false }.distinctUntilChanged()
     val reduceMotion = dataStore.data.map { it[reduceMotionKey] ?: false }.distinctUntilChanged()
@@ -294,6 +302,23 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
         val version = prefs[libgenDisclaimerVersionKey] ?: 0
         val timestamp = prefs[libgenDisclaimerAcceptedAtKey]
         if (version > 0) LibgenDisclaimer.Acceptance(version, timestamp) else LibgenDisclaimer.NOT_ACCEPTED
+    }.distinctUntilChanged()
+    val zlibrarySession: Flow<ZLibrarySession> = dataStore.data.map { prefs ->
+        val userId = prefs[zlibraryUserIdKey].orEmpty()
+        val userKey = prefs[zlibraryUserKeyKey].orEmpty()
+        if (userId.isBlank() || userKey.isBlank()) {
+            ZLibrarySession.EMPTY
+        } else {
+            ZLibrarySession(
+                userId = userId,
+                userKey = userKey,
+                email = prefs[zlibraryEmailKey].orEmpty(),
+                name = prefs[zlibraryNameKey].orEmpty(),
+                domain = prefs[zlibraryDomainKey],
+                downloadsToday = prefs[zlibraryDownloadsTodayKey],
+                downloadsLimit = prefs[zlibraryDownloadsLimitKey],
+            )
+        }
     }.distinctUntilChanged()
     val fontSize = dataStore.data.map { it[size] ?: 18f }.distinctUntilChanged()
     val readerTheme = dataStore.data.map { ReaderPalette.fromName(it[theme]) }.distinctUntilChanged()
@@ -403,6 +428,46 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
             stored.toMutablePreferences().apply {
                 remove(libgenDisclaimerVersionKey)
                 remove(libgenDisclaimerAcceptedAtKey)
+            }
+        }
+    }
+
+    /** Persists an authenticated Z-Library session (tokens + profile metadata; never stores passwords). */
+    suspend fun saveZLibrarySession(session: ZLibrarySession) {
+        dataStore.updateData { stored ->
+            stored.toMutablePreferences().apply {
+                this[zlibraryUserIdKey] = session.userId
+                this[zlibraryUserKeyKey] = session.userKey
+                this[zlibraryEmailKey] = session.email
+                this[zlibraryNameKey] = session.name
+                if (session.domain != null) this[zlibraryDomainKey] = session.domain else remove(zlibraryDomainKey)
+                if (session.downloadsToday != null) this[zlibraryDownloadsTodayKey] = session.downloadsToday else remove(zlibraryDownloadsTodayKey)
+                if (session.downloadsLimit != null) this[zlibraryDownloadsLimitKey] = session.downloadsLimit else remove(zlibraryDownloadsLimitKey)
+            }
+        }
+    }
+
+    /** Updates cached Z-Library daily download counters without touching auth tokens. */
+    suspend fun updateZLibraryQuota(downloadsToday: Int, downloadsLimit: Int) {
+        dataStore.updateData { stored ->
+            stored.toMutablePreferences().apply {
+                this[zlibraryDownloadsTodayKey] = downloadsToday
+                this[zlibraryDownloadsLimitKey] = downloadsLimit
+            }
+        }
+    }
+
+    /** Clears stored Z-Library session tokens and profile metadata. */
+    suspend fun clearZLibrarySession() {
+        dataStore.updateData { stored ->
+            stored.toMutablePreferences().apply {
+                remove(zlibraryUserIdKey)
+                remove(zlibraryUserKeyKey)
+                remove(zlibraryEmailKey)
+                remove(zlibraryNameKey)
+                remove(zlibraryDomainKey)
+                remove(zlibraryDownloadsTodayKey)
+                remove(zlibraryDownloadsLimitKey)
             }
         }
     }
