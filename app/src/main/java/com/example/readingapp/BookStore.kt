@@ -250,6 +250,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     private val highContrastKey = booleanPreferencesKey("high_contrast")
     private val reduceMotionKey = booleanPreferencesKey("reduce_motion")
     private val layoutKey = stringPreferencesKey("library_layout")
+    private val homeLayoutKey = stringPreferencesKey("home_layout")
     private val hideFinishedKey = booleanPreferencesKey("hide_finished")
     private val sortRecentKey = booleanPreferencesKey("library_sort_recent")
     private val continuousKey = booleanPreferencesKey("continuous_scroll")
@@ -271,6 +272,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     val highContrast = dataStore.data.map { it[highContrastKey] ?: false }.distinctUntilChanged()
     val reduceMotion = dataStore.data.map { it[reduceMotionKey] ?: false }.distinctUntilChanged()
     val libraryLayout = dataStore.data.map { it[layoutKey] ?: "grid" }.distinctUntilChanged()
+    val homeLayout = dataStore.data.map { it[homeLayoutKey] ?: "spines" }.distinctUntilChanged()
     val hideFinished = dataStore.data.map { it[hideFinishedKey] ?: false }.distinctUntilChanged()
     val sortRecent = dataStore.data.map { it[sortRecentKey] ?: true }.distinctUntilChanged()
     val continuousScroll = dataStore.data.map { it[continuousKey] ?: true }.distinctUntilChanged()
@@ -330,6 +332,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     suspend fun setHighContrast(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[highContrastKey] = value } } }
     suspend fun setReduceMotion(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[reduceMotionKey] = value } } }
     suspend fun setLibraryLayout(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[layoutKey] = value } } }
+    suspend fun setHomeLayout(value: String) { dataStore.updateData { it.toMutablePreferences().apply { this[homeLayoutKey] = value } } }
     suspend fun setHideFinished(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[hideFinishedKey] = value } } }
     suspend fun setSortRecent(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[sortRecentKey] = value } } }
     suspend fun setContinuousScroll(value: Boolean) { dataStore.updateData { it.toMutablePreferences().apply { this[continuousKey] = value } } }

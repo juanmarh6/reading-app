@@ -26,7 +26,6 @@ import com.example.readingapp.*
 import com.example.readingapp.R
 import com.example.readingapp.data.recommendations.SubjectNormalizer
 import com.example.readingapp.ui.components.BookRatingSelector
-import com.example.readingapp.ui.components.CoverBucket
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -41,6 +40,7 @@ fun BookDetailScreen(
     onDelete: () -> Unit,
     onRetryMetadata: () -> Unit,
     onRatingChange: (Int) -> Unit = {},
+    reduceMotion: Boolean = false,
 ) {
     var confirmDelete by remember { mutableStateOf(false) }
     val titleLabel = displayTitle(book)
@@ -118,18 +118,11 @@ fun BookDetailScreen(
                     .padding(bottom = 28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    shadowElevation = 6.dp,
-                    modifier = Modifier.size(width = 160.dp, height = 236.dp),
-                ) {
-                    Cover(
-                        book = book,
-                        modifier = Modifier.fillMaxSize(),
-                        bucket = CoverBucket.DETAIL,
-                    )
-                }
-                Spacer(Modifier.height(18.dp))
+                InteractiveBook3D(
+                    book = book,
+                    reduceMotion = reduceMotion,
+                )
+                Spacer(Modifier.height(16.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,

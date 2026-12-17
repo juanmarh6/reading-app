@@ -489,4 +489,21 @@
     <string name="rec_download_not_found">No encontramos automáticamente una edición en EPUB o PDF para este título.</string>
     <string name="rec_download_search_other_editions">Ver otras ediciones en el catálogo</string>
     <string name="rec_download_search_manual">Buscar manualmente en el catálogo</string>
+    <string name="home_view_spines">Lomos</string>
+    <string name="home_view_covers">Portadas</string>
+    <string name="home_toggle_view_a11y">Cambiar vista de estantería</string>
+    <string name="shelf_your_bookshelf">Tu estantería</string>
+    <string name="shelf_volume_count_one">1 tomo</string>
+    <string name="shelf_volume_count_many">%1$d tomos</string>
+    <string name="shelf_spine_a11y_reading">%1$s de %2$s, en lectura al %3$d por ciento</string>
+    <string name="shelf_spine_a11y_finished">%1$s de %2$s, terminado</string>
+    <string name="detail_face_front">Portada</string>
+    <string name="detail_face_spine">Lomo 3D</string>
+    <string name="detail_face_back">Reverso</string>
+    <string name="detail_book_flip_hint">Toca o desliza el libro para ver portada, lomo y reverso</string>
+    <string name="detail_back_cover_kicker">Contraportada</string>
+    <string name="detail_back_cover_liked">Te gustó</string>
+    <string name="detail_back_cover_no_synopsis">Sin sinopsis disponible todavía. Puedes completar los datos de esta edición más abajo.</string>
+    <string name="detail_back_cover_edition_year">Edición %1$s</string>
+    <string name="detail_back_cover_local_edition">Edición digital</string>
 </resources>

@@ -67,6 +67,7 @@ import com.example.readingapp.ui.catalog.recommendationCatalogQuery
 import com.example.readingapp.R
 import com.example.readingapp.CatalogScreen
 import com.example.readingapp.ui.components.CoverBitmapCache
+import com.example.readingapp.ui.components.SpinePaletteCache
 import com.example.readingapp.ui.detail.BookDetailScreen
 import com.example.readingapp.ui.detail.MetadataUiState
 import com.example.readingapp.ui.home.HomeScreen
@@ -187,6 +188,7 @@ private fun AppRoot(
     val books by dao.observeAll().collectAsState(initial = emptyList())
     val hideFinished by preferences.hideFinished.collectAsState(initial = false)
     val reduceMotion by preferences.reduceMotion.collectAsState(initial = false)
+    val homeLayout by preferences.homeLayout.collectAsState(initial = "spines")
     val providerSelection by preferences.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
     val libgenDisclaimer by preferences.libgenDisclaimer.collectAsState(initial = LibgenDisclaimer.NOT_ACCEPTED)
     SideEffect { catalogVm.setLibgenAccepted(libgenDisclaimer.isAccepted) }
@@ -270,6 +272,7 @@ private fun AppRoot(
                 cleanupImportedBook(book)
             }
             CoverBitmapCache.evictLocal(book.coverPath)
+            SpinePaletteCache.evict(book.coverPath)
             snackbar.showSnackbar(context.getString(R.string.detail_deleted_snackbar))
         }
     }
@@ -304,6 +307,7 @@ private fun AppRoot(
                     val ratedAt = if (normalized == BookRating.NONE) null else System.currentTimeMillis()
                     scope.launch { dao.updateRating(current.id, normalized, ratedAt) }
                 },
+                reduceMotion = reduceMotion,
             )
             GlobalDownloadStatusBar(
                 tasks = downloadTasks,
@@ -419,6 +423,11 @@ private fun AppRoot(
                         onOpenDiscover = { destination = Destination.DISCOVER },
                         onOpenLibrary = { destination = Destination.LIBRARY },
                         reduceMotion = reduceMotion,
+                        homeLayout = homeLayout,
+                        onToggleHomeLayout = {
+                            val next = if (homeLayout == "covers") "spines" else "covers"
+                            scope.launch { preferences.setHomeLayout(next) }
+                        },
                         localRecommendations = recommendationState.localRecommendations,
                         externalRecommendations = recommendationState.externalRecommendations,
                         externalRecommendationsStatus = recommendationState.externalStatus,

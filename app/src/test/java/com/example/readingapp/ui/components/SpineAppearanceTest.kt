@@ -1,0 +1,139 @@
+package com.example.readingapp.ui.components
+
+import com.example.readingapp.Book
+import com.example.readingapp.ui.detail.BookInspectFace
+import com.example.readingapp.ui.detail.generateBarcodePattern
+import com.example.readingapp.ui.detail.snapInspectFace
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SpineAppearanceTest {
+
+    private fun sampleBook(
+        id: String = "book-1",
+        title: String = "El nombre del viento",
+        author: String = "Patrick Rothfuss",
+        format: String = "epub",
+    ) = Book(
+        id = id,
+        title = title,
+        author = author,
+        filePath = "/tmp/$id.$format",
+        format = format,
+    )
+
+    @Test
+    fun `extractFromPixels weights left edge and guarantees WCAG text contrast`() {
+        val deepEmerald = 0xFF1A4B3C.toInt()
+        val warmGold = 0xFFE8BE68.toInt()
+        val leftEdge = IntArray(40) { deepEmerald }
+        val body = IntArray(120) { idx -> if (idx % 3 == 0) warmGold else deepEmerald }
+
+        val palette = SpineAppearance.extractFromPixels(leftEdge, body, fallbackSeed = 42)
+
+        assertTrue("Expected dark base for deep emerald cover", palette.isDarkBase)
+        assertTrue(
+            "Expected >= 4.5 contrast ratio on dark spine",
+            SpineAppearance.contrastRatio(palette.baseArgb, palette.textArgb) >= 4.5,
+        )
+        assertTrue(
+            "Expected accent contrast >= 2.1",
+            SpineAppearance.contrastRatio(palette.baseArgb, palette.accentArgb) >= 2.1,
+        )
+    }
+
+    @Test
+    fun `extractFromPixels handles bright paper covers with dark readable ink`() {
+        val warmCream = 0xFFF3E9D4.toInt()
+        val rustRed = 0xFF9B2C2C.toInt()
+        val leftEdge = IntArray(40) { warmCream }
+        val body = IntArray(120) { idx -> if (idx % 4 == 0) rustRed else warmCream }
+
+        val palette = SpineAppearance.extractFromPixels(leftEdge, body, fallbackSeed = 7)
+
+        assertFalse("Expected light base for warm cream cover", palette.isDarkBase)
+        assertTrue(
+            "Expected >= 4.5 contrast ratio on light spine",
+            SpineAppearance.contrastRatio(palette.baseArgb, palette.textArgb) >= 4.5,
+        )
+    }
+
+    @Test
+    fun `midtone base color is nudged to guarantee readable contrast`() {
+        val midOrange = 0xFF9C7B52.toInt()
+        val palette = SpineAppearance.buildAccessiblePalette(midOrange, 0xFFE5C17B.toInt())
+
+        assertTrue(
+            "Expected adjusted midtone to clear 4.5 contrast ratio",
+            SpineAppearance.contrastRatio(palette.baseArgb, palette.textArgb) >= 4.5,
+        )
+    }
+
+    @Test
+    fun `all fallback palettes satisfy readable contrast`() {
+        for (seed in 0 until 20) {
+            val palette = SpineAppearance.fallbackPalette(seed)
+            assertTrue(
+                "Fallback seed $seed failed contrast check",
+                SpineAppearance.contrastRatio(palette.baseArgb, palette.textArgb) >= 4.5,
+            )
+        }
+    }
+
+    @Test
+    fun `geometryFor stays within tactile editorial bounds and scales with file size`() {
+        val book = sampleBook(id = "dune", title = "Dune", author = "Frank Herbert")
+        val thin = SpineAppearance.geometryFor(book, fileSizeBytes = 120_000L)
+        val thick = SpineAppearance.geometryFor(book, fileSizeBytes = 5_000_000L)
+
+        assertTrue(thin.widthDp in 44..56)
+        assertTrue(thick.widthDp in 44..56)
+        assertTrue(thin.heightDp in 160..188)
+        assertTrue("Expected larger book file to produce wider spine", thick.widthDp > thin.widthDp)
+        assertEquals(thin.heightDp, thick.heightDp)
+        assertEquals(thin.style, thick.style)
+    }
+
+    @Test
+    fun `formatAuthorInitials produces compact non-ellipsized labels`() {
+        assertEquals("P.R.", SpineAppearance.formatAuthorInitials("Patrick Rothfuss"))
+        assertEquals("G.M.", SpineAppearance.formatAuthorInitials("Gabriel García Márquez"))
+        assertEquals("HOM", SpineAppearance.formatAuthorInitials("Homero"))
+        assertEquals("A.W.", SpineAppearance.formatAuthorInitials("Andy Weir, Someone Else"))
+        assertEquals("", SpineAppearance.formatAuthorInitials("Unknown author"))
+        assertEquals("", SpineAppearance.formatAuthorInitials("   "))
+    }
+
+    @Test
+    fun `formatMonogram skips articles and handles short titles`() {
+        assertEquals("NV", SpineAppearance.formatMonogram("El nombre del viento"))
+        assertEquals("DU", SpineAppearance.formatMonogram("Dune"))
+        assertEquals("19", SpineAppearance.formatMonogram("1984"))
+        assertEquals("LB", SpineAppearance.formatMonogram("Untitled book"))
+    }
+
+    @Test
+    fun `snapInspectFace maps drag angles to expected faces`() {
+        assertEquals(BookInspectFace.FRONT, snapInspectFace(0f))
+        assertEquals(BookInspectFace.FRONT, snapInspectFace(15f))
+        assertEquals(BookInspectFace.SPINE_3D, snapInspectFace(36f))
+        assertEquals(BookInspectFace.SPINE_3D, snapInspectFace(90f))
+        assertEquals(BookInspectFace.BACK, snapInspectFace(120f))
+        assertEquals(BookInspectFace.BACK, snapInspectFace(180f))
+    }
+
+    @Test
+    fun `generateBarcodePattern is deterministic and varies across ISBNs`() {
+        val a1 = generateBarcodePattern("978-84-01-33720-8")
+        val a2 = generateBarcodePattern("9788401337208")
+        val b = generateBarcodePattern("978-84-97-59682-4")
+
+        assertEquals(28, a1.size)
+        assertEquals(a1, a2)
+        assertNotEquals(a1, b)
+        assertTrue(a1.all { it in 1..3 })
+    }
+}
