@@ -631,6 +631,177 @@ class LibgenCatalogTest {
         }
     }
 
+    @Test
+    fun `acquire retries transient MySQL max_user_connections overload on same mirror and succeeds`() = runBlocking {
+        val md5 = "e7c75dc2964ce80c19cb69140aae8614"
+        val validEpub = minimalValidEpubBytes()
+        val adsCalls = AtomicInteger(0)
+        withLocalServer({ target ->
+            when {
+                target.startsWith("/index.php") -> HttpReply(
+                    status = 200,
+                    body = """
+                        <html><head><title>Library Genesis</title></head><body>
+                        <table id="tablelibgen">
+                          <tr><th>ID</th><th>A</th><th>P</th><th>Y</th><th>L</th><th>Pg</th><th>S</th><th>E</th><th>M</th></tr>
+                          <tr>
+                            <td><a href="edition.php?id=91">Dune</a></td>
+                            <td>Frank Herbert</td><td>Nova</td><td>1965</td><td>Spanish</td><td>600</td>
+                            <td><a href="/file.php?id=911">1 MB</a></td><td>epub</td>
+                            <td><a href="/ads.php?md5=$md5">1</a></td>
+                          </tr>
+                        </table></body></html>
+                    """.trimIndent().toByteArray(Charsets.UTF_8),
+                    headers = listOf("Content-Type" to "text/html; charset=utf-8"),
+                )
+                target.startsWith("/ads.php") -> {
+                    if (adsCalls.incrementAndGet() == 1) {
+                        HttpReply(
+                            status = 200,
+                            body = """<div class="alert alert-danger">Could not connect to the database 3306. User 'libgen_get' has exceeded the 'max_user_connections' resource (current value: 80)</div>""".toByteArray(Charsets.UTF_8),
+                            headers = listOf("Content-Type" to "text/html; charset=utf-8"),
+                        )
+                    } else {
+                        HttpReply(
+                            status = 200,
+                            body = """<a href="get.php?md5=$md5&key=OKKEY">GET</a>""".toByteArray(Charsets.UTF_8),
+                            headers = listOf("Content-Type" to "text/html; charset=utf-8"),
+                        )
+                    }
+                }
+                target.startsWith("/get.php") -> HttpReply(
+                    status = 200,
+                    body = validEpub,
+                    headers = listOf("Content-Type" to "application/octet-stream"),
+                )
+                else -> HttpReply(404, ByteArray(0))
+            }
+        }) { baseUrl ->
+            val catalog = LibgenCatalog(
+                http = localHttpClient(),
+                downloadDir = folder.newFolder("dl-overload-retry"),
+                disclaimerAccepted = { true },
+                mirrorBaseUrls = listOf(baseUrl),
+                debug = silentSink,
+                enricher = null,
+                overloadRetryBackoffsMs = longArrayOf(0L, 0L),
+            )
+            val query = CatalogSearchQuery(CatalogSearchField.TITLE, "Dune", CatalogSearchValue.Text("Dune"))
+            catalog.search(query, null, "req-ov1")
+            val edition = (catalog.resolveWork("911", "req-ov2") as CatalogResult.Success).value.editions.single()
+            val loc = edition.acquirableLocations(userOwnershipAttested = true).single()
+
+            val result = catalog.acquire(loc) { _, _ -> }
+            assertTrue("Expected retry after transient DB overload to succeed", result is CatalogResult.Success)
+            assertEquals(2, adsCalls.get())
+            (result as CatalogResult.Success).value.file.delete()
+        }
+    }
+
+    @Test
+    fun `persistent MySQL overload surfaces SERVER_BUSY error kind`() = runBlocking {
+        val md5 = "e7c75dc2964ce80c19cb69140aae8614"
+        withLocalServer({ target ->
+            when {
+                target.startsWith("/index.php") -> HttpReply(
+                    status = 200,
+                    body = """
+                        <html><head><title>Library Genesis</title></head><body>
+                        <table id="tablelibgen">
+                          <tr><th>ID</th><th>A</th><th>P</th><th>Y</th><th>L</th><th>Pg</th><th>S</th><th>E</th><th>M</th></tr>
+                          <tr>
+                            <td><a href="edition.php?id=92">Saturated Book</a></td>
+                            <td>Author</td><td>Pub</td><td>2020</td><td>Spanish</td><td>300</td>
+                            <td><a href="/file.php?id=922">1 MB</a></td><td>epub</td>
+                            <td><a href="/ads.php?md5=$md5">1</a></td>
+                          </tr>
+                        </table></body></html>
+                    """.trimIndent().toByteArray(Charsets.UTF_8),
+                    headers = listOf("Content-Type" to "text/html; charset=utf-8"),
+                )
+                target.startsWith("/ads.php") -> HttpReply(
+                    status = 200,
+                    body = """<div class="alert alert-danger">User 'libgen_get' has exceeded the 'max_user_connections' resource</div>""".toByteArray(Charsets.UTF_8),
+                    headers = listOf("Content-Type" to "text/html; charset=utf-8"),
+                )
+                else -> HttpReply(404, ByteArray(0))
+            }
+        }) { baseUrl ->
+            val catalog = LibgenCatalog(
+                http = localHttpClient(),
+                downloadDir = folder.newFolder("dl-overload-busy"),
+                disclaimerAccepted = { true },
+                mirrorBaseUrls = listOf(baseUrl),
+                debug = silentSink,
+                enricher = null,
+                overloadRetryBackoffsMs = longArrayOf(0L),
+            )
+            val query = CatalogSearchQuery(CatalogSearchField.TITLE, "Saturated", CatalogSearchValue.Text("Saturated"))
+            catalog.search(query, null, "req-b1")
+            val edition = (catalog.resolveWork("922", "req-b2") as CatalogResult.Success).value.editions.single()
+            val loc = edition.acquirableLocations(userOwnershipAttested = true).single()
+
+            val result = catalog.acquire(loc) { _, _ -> }
+            assertTrue(result is CatalogResult.Failure)
+            assertEquals(CatalogErrorKind.SERVER_BUSY, (result as CatalogResult.Failure).error.kind())
+        }
+    }
+
+    @Test
+    fun `dead fallback mirror does not overwrite primary SERVER_BUSY error`() = runBlocking {
+        val md5 = "e7c75dc2964ce80c19cb69140aae8614"
+        // Allocate and immediately close a local port to simulate an unreachable fallback mirror.
+        val deadPort = ServerSocket(0).use { it.localPort }
+        withLocalServer({ target ->
+            when {
+                target.startsWith("/index.php") -> HttpReply(
+                    status = 200,
+                    body = """
+                        <html><head><title>Library Genesis</title></head><body>
+                        <table id="tablelibgen">
+                          <tr><th>ID</th><th>A</th><th>P</th><th>Y</th><th>L</th><th>Pg</th><th>S</th><th>E</th><th>M</th></tr>
+                          <tr>
+                            <td><a href="edition.php?id=93">Busy Book</a></td>
+                            <td>Author</td><td>Pub</td><td>2021</td><td>Spanish</td><td>300</td>
+                            <td><a href="/file.php?id=933">1 MB</a></td><td>epub</td>
+                            <td><a href="/ads.php?md5=$md5">1</a></td>
+                          </tr>
+                        </table></body></html>
+                    """.trimIndent().toByteArray(Charsets.UTF_8),
+                    headers = listOf("Content-Type" to "text/html; charset=utf-8"),
+                )
+                target.startsWith("/ads.php") -> HttpReply(
+                    status = 200,
+                    body = """<div class="alert alert-danger">User 'libgen_get' has exceeded the 'max_user_connections' resource</div>""".toByteArray(Charsets.UTF_8),
+                    headers = listOf("Content-Type" to "text/html; charset=utf-8"),
+                )
+                else -> HttpReply(404, ByteArray(0))
+            }
+        }) { primaryUrl ->
+            val catalog = LibgenCatalog(
+                http = localHttpClient(),
+                downloadDir = folder.newFolder("dl-preserve-busy"),
+                disclaimerAccepted = { true },
+                mirrorBaseUrls = listOf(primaryUrl, "http://127.0.0.1:$deadPort"),
+                debug = silentSink,
+                enricher = null,
+                overloadRetryBackoffsMs = longArrayOf(0L),
+            )
+            val query = CatalogSearchQuery(CatalogSearchField.TITLE, "Busy", CatalogSearchValue.Text("Busy"))
+            catalog.search(query, null, "req-p1")
+            val edition = (catalog.resolveWork("933", "req-p2") as CatalogResult.Success).value.editions.single()
+            val loc = edition.acquirableLocations(userOwnershipAttested = true).single()
+
+            val result = catalog.acquire(loc) { _, _ -> }
+            assertTrue(result is CatalogResult.Failure)
+            assertEquals(
+                "Dead fallback mirror must not mask SERVER_BUSY from primary mirror",
+                CatalogErrorKind.SERVER_BUSY,
+                (result as CatalogResult.Failure).error.kind(),
+            )
+        }
+    }
+
     private data class HttpReply(
         val status: Int,
         val body: ByteArray,

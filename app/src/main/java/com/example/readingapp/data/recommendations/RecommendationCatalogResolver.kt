@@ -29,8 +29,43 @@ object RecommendationCatalogResolver {
     suspend fun resolve(
         recommendation: ExternalRecommendation,
         repository: CatalogRepository,
-        sourceId: CatalogSourceId = CatalogSourceId.LIBGEN,
+        sourceIds: List<CatalogSourceId> = listOf(
+            CatalogSourceId.LIBGEN,
+            CatalogSourceId.INTERNET_ARCHIVE,
+            CatalogSourceId.GUTENBERG,
+            CatalogSourceId.STANDARD_EBOOKS,
+        ),
         preferredLanguage: String? = "es",
+    ): RecommendationResolveResult {
+        val available = repository.sources().map { it.id }.toSet()
+        val orderedSources = sourceIds.filter { it in available }.distinct()
+        if (orderedSources.isEmpty()) return RecommendationResolveResult.NotFound
+
+        var lastError: CatalogErrorKind? = null
+        for (sourceId in orderedSources) {
+            when (val single = resolveSingleSource(recommendation, repository, sourceId, preferredLanguage)) {
+                is RecommendationResolveResult.Resolved -> return single
+                is RecommendationResolveResult.Error -> lastError = single.kind
+                RecommendationResolveResult.NotFound -> Unit
+            }
+        }
+        return if (lastError != null) RecommendationResolveResult.Error(lastError)
+        else RecommendationResolveResult.NotFound
+    }
+
+    /** Backwards-compatible single-source overload. */
+    suspend fun resolve(
+        recommendation: ExternalRecommendation,
+        repository: CatalogRepository,
+        sourceId: CatalogSourceId,
+        preferredLanguage: String? = "es",
+    ): RecommendationResolveResult = resolveSingleSource(recommendation, repository, sourceId, preferredLanguage)
+
+    private suspend fun resolveSingleSource(
+        recommendation: ExternalRecommendation,
+        repository: CatalogRepository,
+        sourceId: CatalogSourceId,
+        preferredLanguage: String?,
     ): RecommendationResolveResult {
         val cleanTitle = recommendation.title
             .substringBefore(':')

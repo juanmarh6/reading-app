@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -37,6 +38,8 @@ class LibgenCatalog internal constructor(
     private val enricher: OpenLibraryCatalogEnricher? = OpenLibraryCatalogEnricher(),
     private val coverHttp: CatalogHttpClient = http,
     private val coverDiskCache: CatalogCoverDiskCache? = CatalogCoverDiskCache(File(downloadDir, "catalog_covers")),
+    private val downloadHttp: CatalogHttpClient = http,
+    private val overloadRetryBackoffsMs: LongArray = DEFAULT_OVERLOAD_BACKOFFS_MS,
 ) : CatalogAdapter {
 
     constructor(
@@ -54,6 +57,7 @@ class LibgenCatalog internal constructor(
         enricher = OpenLibraryCatalogEnricher(),
         coverHttp = coverHttpClient(),
         coverDiskCache = CatalogCoverDiskCache(File(downloadDir, "catalog_covers")),
+        downloadHttp = downloadHttpClient(),
     )
 
     init {
@@ -291,64 +295,114 @@ class LibgenCatalog internal constructor(
         val requestId = CatalogDebug.newRequestId()
         val adsPath = "/ads.php?md5=${resolved.md5}"
         val orderedMirrors = orderedMirrorsStartingWith(resolved.mirrorBaseUrl)
-        var lastError: CatalogError = CatalogError.Network("no reachable LibGen mirror", NetworkFailure.CONNECTION)
+        var bestError: CatalogError? = null
+
+        val maxAttemptsPerMirror = 1 + overloadRetryBackoffsMs.size
 
         for (mirror in orderedMirrors) {
-            currentCoroutineContext().ensureActive()
-            val adsUrl = "${mirror.trimEnd('/')}$adsPath"
-            val adsResult = http.get(adsUrl, MAX_HTML_BYTES, requestId)
-            val adsHtml = when (adsResult) {
-                is CatalogResult.Success -> adsResult.value.body.toString(Charsets.UTF_8)
-                is CatalogResult.Failure -> {
-                    lastError = adsResult.error
-                    if (shouldFailover(adsResult.error)) continue else return adsResult
+            var mirrorDownloadRetries = 0
+            for (attempt in 0 until maxAttemptsPerMirror) {
+                currentCoroutineContext().ensureActive()
+                val adsUrl = "${mirror.trimEnd('/')}$adsPath"
+                val adsResult = http.get(adsUrl, MAX_HTML_BYTES, requestId)
+                val adsHtml = when (adsResult) {
+                    is CatalogResult.Success -> adsResult.value.body.toString(Charsets.UTF_8)
+                    is CatalogResult.Failure -> {
+                        bestError = preferMoreInformativeError(bestError, adsResult.error)
+                        val retryableAds = (adsResult.error is CatalogError.Http && adsResult.error.status in 500..599) ||
+                            (adsResult.error is CatalogError.Network && adsResult.error.failure == NetworkFailure.TIMEOUT)
+                        if (retryableAds && attempt < overloadRetryBackoffsMs.size) {
+                            delay(overloadRetryBackoffsMs[attempt])
+                            continue
+                        }
+                        if (shouldFailover(adsResult.error)) break else return adsResult
+                    }
                 }
-            }
 
-            val downloadUrl = LibgenHtmlParser.parseDownloadLink(adsHtml, mirror, resolved.md5)
-            if (downloadUrl == null) {
-                lastError = CatalogError.Parse("missing get.php download link on ads page")
-                continue
-            }
-
-            if (!downloadDir.exists()) downloadDir.mkdirs()
-            val ext = if (resolved.mediaType == CatalogFormats.PDF) "pdf" else "epub"
-            val tempFile = File(downloadDir, "libgen-${UUID.randomUUID()}.$ext")
-            val downloaded = try {
-                http.download(downloadUrl, tempFile, CatalogLimits.MAX_EPUB_BYTES, onProgress = onProgress)
-            } catch (c: CancellationException) {
-                tempFile.delete()
-                throw c
-            }
-
-            when (downloaded) {
-                is CatalogResult.Failure -> {
-                    tempFile.delete()
-                    lastError = downloaded.error
-                    if (shouldFailover(downloaded.error)) continue else return downloaded
-                }
-                is CatalogResult.Success -> {
-                    val fileResult = downloaded.value
-                    val contentType = fileResult.contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
-                    if (contentType == "text/html" || !isValidPayload(tempFile, resolved.mediaType)) {
-                        tempFile.delete()
-                        lastError = CatalogError.Parse("downloaded payload is not a valid $ext file")
+                if (isServerOverloadHtml(adsHtml)) {
+                    bestError = preferMoreInformativeError(bestError, CatalogError.Http(503, adsHtml.length))
+                    debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
+                        "phase" to "libgen_ads_overload",
+                        "requestId" to requestId,
+                        "attempt" to (attempt + 1),
+                    ))
+                    if (attempt < overloadRetryBackoffsMs.size) {
+                        delay(overloadRetryBackoffsMs[attempt])
                         continue
                     }
-                    rememberHealthyMirror(mirror)
-                    return CatalogResult.Success(
-                        AcquiredFile(
-                            file = tempFile,
-                            mediaType = resolved.mediaType,
-                            bytes = fileResult.bytes,
-                            hash = resolved.md5,
-                        ),
-                    )
+                    break
+                }
+
+                val downloadUrl = LibgenHtmlParser.parseDownloadLink(adsHtml, mirror, resolved.md5)
+                if (downloadUrl == null) {
+                    bestError = preferMoreInformativeError(bestError, CatalogError.Parse("missing get.php download link on ads page"))
+                    break
+                }
+
+                if (!downloadDir.exists()) downloadDir.mkdirs()
+                val ext = if (resolved.mediaType == CatalogFormats.PDF) "pdf" else "epub"
+                val tempFile = File(downloadDir, "libgen-${UUID.randomUUID()}.$ext")
+                val downloaded = try {
+                    downloadHttp.download(downloadUrl, tempFile, CatalogLimits.MAX_EPUB_BYTES, onProgress = onProgress)
+                } catch (c: CancellationException) {
+                    tempFile.delete()
+                    throw c
+                }
+
+                when (downloaded) {
+                    is CatalogResult.Failure -> {
+                        tempFile.delete()
+                        bestError = preferMoreInformativeError(bestError, downloaded.error)
+                        val retryableDownload = (downloaded.error is CatalogError.Http && downloaded.error.status in 500..599) ||
+                            (downloaded.error is CatalogError.Network && downloaded.error.failure != NetworkFailure.REDIRECT)
+                        if (retryableDownload && mirrorDownloadRetries == 0 && attempt < overloadRetryBackoffsMs.size) {
+                            mirrorDownloadRetries++
+                            delay(overloadRetryBackoffsMs[attempt])
+                            continue
+                        }
+                        if (shouldFailover(downloaded.error)) break else return downloaded
+                    }
+                    is CatalogResult.Success -> {
+                        val fileResult = downloaded.value
+                        val contentType = fileResult.contentType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+                        if (contentType == "text/html" || !isValidPayload(tempFile, resolved.mediaType)) {
+                            val snippet = runCatching {
+                                tempFile.inputStream().use { input ->
+                                    val buf = ByteArray(512)
+                                    val n = input.read(buf)
+                                    if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+                                }
+                            }.getOrDefault("")
+                            tempFile.delete()
+                            if (isServerOverloadHtml(snippet)) {
+                                bestError = preferMoreInformativeError(bestError, CatalogError.Http(503, snippet.length))
+                                if (mirrorDownloadRetries == 0 && attempt < overloadRetryBackoffsMs.size) {
+                                    mirrorDownloadRetries++
+                                    delay(overloadRetryBackoffsMs[attempt])
+                                    continue
+                                }
+                            } else {
+                                bestError = preferMoreInformativeError(bestError, CatalogError.Parse("downloaded payload is not a valid $ext file"))
+                            }
+                            break
+                        }
+                        rememberHealthyMirror(mirror)
+                        return CatalogResult.Success(
+                            AcquiredFile(
+                                file = tempFile,
+                                mediaType = resolved.mediaType,
+                                bytes = fileResult.bytes,
+                                hash = resolved.md5,
+                            ),
+                        )
+                    }
                 }
             }
         }
 
-        return CatalogResult.Failure(lastError)
+        return CatalogResult.Failure(
+            bestError ?: CatalogError.Network("no reachable LibGen mirror", NetworkFailure.CONNECTION),
+        )
     }
 
     /**
@@ -654,24 +708,63 @@ class LibgenCatalog internal constructor(
         preferredMirror: String?,
     ): CatalogResult<Pair<String, CatalogHttpClient.Response>> {
         val mirrors = orderedMirrorsStartingWith(preferredMirror)
-        var lastFailure: CatalogResult.Failure =
-            CatalogResult.Failure(CatalogError.Network("no reachable LibGen mirror", NetworkFailure.CONNECTION))
+        var bestError: CatalogError? = null
 
         for (mirror in mirrors) {
-            currentCoroutineContext().ensureActive()
-            val url = "${mirror.trimEnd('/')}$pathAndQuery"
-            when (val result = http.get(url, maxBytes, requestId)) {
-                is CatalogResult.Success -> {
-                    rememberHealthyMirror(mirror)
-                    return CatalogResult.Success(mirror to result.value)
-                }
-                is CatalogResult.Failure -> {
-                    lastFailure = result
-                    if (!shouldFailover(result.error)) return result
+            val maxSearchAttempts = if (overloadRetryBackoffsMs.isNotEmpty()) 2 else 1
+            for (attempt in 0 until maxSearchAttempts) {
+                currentCoroutineContext().ensureActive()
+                val url = "${mirror.trimEnd('/')}$pathAndQuery"
+                when (val result = http.get(url, maxBytes, requestId)) {
+                    is CatalogResult.Success -> {
+                        val preview = result.value.body.toString(Charsets.UTF_8)
+                        if (isServerOverloadHtml(preview)) {
+                            bestError = preferMoreInformativeError(bestError, CatalogError.Http(503, preview.length))
+                            if (attempt == 0 && overloadRetryBackoffsMs.isNotEmpty()) {
+                                delay(overloadRetryBackoffsMs[0])
+                                continue
+                            }
+                            break
+                        }
+                        rememberHealthyMirror(mirror)
+                        return CatalogResult.Success(mirror to result.value)
+                    }
+                    is CatalogResult.Failure -> {
+                        bestError = preferMoreInformativeError(bestError, result.error)
+                        if (!shouldFailover(result.error)) return result
+                        break
+                    }
                 }
             }
         }
-        return lastFailure
+        return CatalogResult.Failure(
+            bestError ?: CatalogError.Network("no reachable LibGen mirror", NetworkFailure.CONNECTION),
+        )
+    }
+
+    /**
+     * Prevents dead fallback mirrors (e.g. DNS-failing hosts) from overwriting a
+     * higher-signal error (such as HTTP 503 overload, timeout, or invalid file)
+     * already observed on a reachable mirror.
+     */
+    private fun preferMoreInformativeError(previous: CatalogError?, candidate: CatalogError): CatalogError {
+        if (previous == null) return candidate
+        return if (errorSignalPriority(candidate) >= errorSignalPriority(previous)) candidate else previous
+    }
+
+    private fun errorSignalPriority(error: CatalogError): Int = when (error) {
+        is CatalogError.Http,
+        is CatalogError.Parse,
+        is CatalogError.SizeExceeded,
+        is CatalogError.PolicyViolation,
+        is CatalogError.NotEligible -> 4
+        is CatalogError.Network -> when (error.failure) {
+            NetworkFailure.TIMEOUT -> 3
+            NetworkFailure.REDIRECT, NetworkFailure.OTHER -> 2
+            NetworkFailure.CONNECTION -> 1
+        }
+        is CatalogError.Io -> 2
+        else -> 1
     }
 
     private fun orderedMirrorsStartingWith(preferred: String?): List<String> {
@@ -827,6 +920,23 @@ class LibgenCatalog internal constructor(
 
         private val SPAM_TITLE_MARKERS = listOf("sampler", "summary", "resumen", "study guide", "guia de estudio")
 
+        private val DEFAULT_OVERLOAD_BACKOFFS_MS = longArrayOf(500L, 1_300L)
+
+        private val SERVER_OVERLOAD_MARKERS = listOf(
+            "max_user_connections",
+            "could not connect to the database",
+            "too many connections",
+            "error establishing a database connection",
+            "service temporarily unavailable",
+            "welcome to nginx!",
+        )
+
+        internal fun isServerOverloadHtml(html: String): Boolean {
+            if (html.isBlank()) return false
+            val sample = html.take(2048).lowercase(Locale.ROOT)
+            return SERVER_OVERLOAD_MARKERS.any { sample.contains(it) }
+        }
+
         /** Curated LibGen+ mirrors sharing the `/index.php`, `/json.php`, `/ads.php`, `/get.php` interface. */
         val DEFAULT_MIRRORS: List<String> = listOf(
             "https://libgen.vg",
@@ -887,6 +997,14 @@ class LibgenCatalog internal constructor(
         )
 
         fun httpClient(): CatalogHttpClient = CatalogHttpClient(networkConfig())
+
+        /** Dedicated download transport with a longer read timeout for slower LibGen CDN streams. */
+        fun downloadHttpClient(): CatalogHttpClient = CatalogHttpClient(
+            networkConfig().copy(
+                connectTimeoutMs = 10_000,
+                readTimeoutMs = 45_000,
+            ),
+        )
 
         /** Fast-failing HTTP client specifically for cover thumbnails so broken image mirrors fail quickly. */
         fun coverHttpClient(): CatalogHttpClient = CatalogHttpClient(

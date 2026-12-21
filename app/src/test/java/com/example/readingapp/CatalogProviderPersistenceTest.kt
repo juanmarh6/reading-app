@@ -44,14 +44,15 @@ class CatalogProviderPersistenceTest {
     }
 
     @Test
-    fun `fresh store resolves to empty defaults until libgen disclaimer is accepted`() = runBlocking {
+    fun `fresh store resolves to open catalog defaults until libgen disclaimer is accepted`() = runBlocking {
         val file = File(folder.root, "fresh.preferences_pb")
 
         val selection = withStore(file) { _, prefs -> prefs.catalogProviders.first() }
         val disclaimer = withStore(file) { _, prefs -> prefs.libgenDisclaimer.first() }
 
-        assertTrue(selection.desired.isEmpty())
-        assertTrue(selection.operational.isEmpty())
+        assertEquals(CatalogProviderRegistry.defaults(), selection.desired)
+        assertEquals(CatalogProviderRegistry.defaults(), selection.operational)
+        assertFalse(CatalogSourceId.LIBGEN in selection.desired)
         assertFalse(disclaimer.isAccepted)
     }
 
@@ -66,8 +67,9 @@ class CatalogProviderPersistenceTest {
 
         withStore(file) { _, prefs ->
             val selection = prefs.catalogProviders.first()
-            assertEquals(setOf(CatalogSourceId.LIBGEN), selection.desired)
-            assertEquals(setOf(CatalogSourceId.LIBGEN), selection.operational)
+            val expected = CatalogProviderRegistry.defaults() + CatalogSourceId.LIBGEN
+            assertEquals(expected, selection.desired)
+            assertEquals(expected, selection.operational)
             assertEquals(24f, prefs.fontSize.first())
         }
     }
@@ -83,8 +85,9 @@ class CatalogProviderPersistenceTest {
         val selection = withStore(file) { _, prefs -> prefs.catalogProviders.first() }
         val disclaimer = withStore(file) { _, prefs -> prefs.libgenDisclaimer.first() }
 
-        assertEquals(setOf(CatalogSourceId.LIBGEN), selection.desired)
-        assertEquals(setOf(CatalogSourceId.LIBGEN), selection.operational)
+        val expected = CatalogProviderRegistry.defaults() + CatalogSourceId.LIBGEN
+        assertEquals(expected, selection.desired)
+        assertEquals(expected, selection.operational)
         assertEquals(
             ProviderAvailability.OPERATIONAL,
             CatalogProviderRegistry.descriptor(CatalogSourceId.LIBGEN)?.availability,
@@ -139,9 +142,10 @@ class CatalogProviderPersistenceTest {
         }
 
         val selection = withStore(file) { _, prefs -> prefs.catalogProviders.first() }
+        val expected = CatalogProviderRegistry.defaults() + CatalogSourceId.LIBGEN
 
-        assertEquals(setOf(CatalogSourceId.LIBGEN), selection.desired)
-        assertEquals(setOf(CatalogSourceId.LIBGEN), selection.operational)
+        assertEquals(expected, selection.desired)
+        assertEquals(expected, selection.operational)
     }
 
     @Test

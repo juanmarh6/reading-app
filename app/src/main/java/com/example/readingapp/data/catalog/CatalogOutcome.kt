@@ -22,6 +22,7 @@ enum class CatalogErrorKind {
     NO_CONNECTION,
     TIMEOUT,
     HTTP,
+    SERVER_BUSY,
     RATE_LIMIT,
     PARSE,
     PROVIDER,
@@ -89,7 +90,11 @@ fun CatalogError.kind(): CatalogErrorKind = when (this) {
         NetworkFailure.REDIRECT -> CatalogErrorKind.PROVIDER
         NetworkFailure.OTHER -> CatalogErrorKind.UNKNOWN
     }
-    is CatalogError.Http -> if (status == 429) CatalogErrorKind.RATE_LIMIT else CatalogErrorKind.HTTP
+    is CatalogError.Http -> when (status) {
+        429 -> CatalogErrorKind.RATE_LIMIT
+        502, 503, 504 -> CatalogErrorKind.SERVER_BUSY
+        else -> CatalogErrorKind.HTTP
+    }
     is CatalogError.Parse -> CatalogErrorKind.PARSE
     is CatalogError.SizeExceeded -> CatalogErrorKind.PARSE
     is CatalogError.NotEligible -> CatalogErrorKind.PROVIDER

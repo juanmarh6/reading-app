@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
  * verbatim while [activeQuery] carries the canonical value sent to the provider.
  */
 data class CatalogSearchUiState(
+    val selectedSourceId: CatalogSourceId = CatalogSourceId.INTERNET_ARCHIVE,
     val submittedQuery: String = "",
     val selectedField: CatalogSearchField = CatalogSearchField.ALL,
     val selectedLanguage: String? = null,
@@ -73,20 +74,71 @@ data class CatalogSearchUiState(
 class CatalogSearchStateHolder(
     private val repository: CatalogRepository,
     private val scope: CoroutineScope,
-    private val sourceId: CatalogSourceId,
+    sourceId: CatalogSourceId,
     private val debug: CatalogDebug.Sink = CatalogDebug.AndroidLogSink,
     initialLanguage: String? = null,
 ) {
-    private val supportedFields: Set<CatalogSearchField> =
+    private var currentSourceId: CatalogSourceId = sourceId
+    private var supportedFields: Set<CatalogSearchField> =
         repository.capabilities(sourceId)?.searchFields?.supportedFields ?: emptySet()
 
     private val _state = MutableStateFlow(
         CatalogSearchUiState(
+            selectedSourceId = sourceId,
             supportedFields = supportedFields,
             selectedLanguage = initialLanguage?.let(CatalogSearchNormalization::normalizeLanguage),
         ),
     )
     val state: StateFlow<CatalogSearchUiState> = _state.asStateFlow()
+
+    /**
+     * Switches the active catalog provider, updating supported search criteria.
+     * If a valid search query is currently active and supported by the new provider,
+     * re-runs the search automatically against the new provider.
+     */
+    fun selectSource(newSourceId: CatalogSourceId) {
+        if (currentSourceId == newSourceId) return
+        val prior = _state.value.requestId
+        cancelActive()
+        currentSourceId = newSourceId
+        supportedFields = repository.capabilities(newSourceId)?.searchFields?.supportedFields ?: emptySet()
+        val prev = _state.value
+        val nextField = if (prev.selectedField in supportedFields) {
+            prev.selectedField
+        } else if (CatalogSearchField.ALL in supportedFields) {
+            CatalogSearchField.ALL
+        } else {
+            prev.selectedField
+        }
+        debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
+            "phase" to "state_source_changed",
+            "requestId" to (prior ?: "none"),
+            "provider" to newSourceId.value,
+        ))
+        val active = prev.activeQuery
+        _state.update {
+            it.copy(
+                selectedSourceId = newSourceId,
+                selectedField = nextField,
+                supportedFields = supportedFields,
+                works = emptyList(),
+                nextPage = null,
+                loading = false,
+                loadingMore = false,
+                errorKind = null,
+                pageError = false,
+                validationError = null,
+                unsupportedField = if (nextField in supportedFields) null else nextField,
+                requestId = null,
+            )
+        }
+        if (active != null && active.original.isNotBlank()) {
+            val revalidated = CatalogSearchNormalization.normalize(nextField, active.original, prev.selectedLanguage)
+            if (revalidated is CatalogSearchValidation.Valid && revalidated.query.field in supportedFields) {
+                startSearch(revalidated.query)
+            }
+        }
+    }
 
     private var activeJob: Job? = null
     private var latestRequestId: String? = null
@@ -128,7 +180,7 @@ class CatalogSearchStateHolder(
         debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
             "phase" to "state_field_changed",
             "requestId" to (prior ?: "none"),
-            "provider" to sourceId.value,
+            "provider" to currentSourceId.value,
             "field" to field.name,
         ))
         _state.update {
@@ -254,7 +306,7 @@ class CatalogSearchStateHolder(
         debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
             "phase" to "state_load_more",
             "requestId" to requestId,
-            "provider" to sourceId.value,
+            "provider" to currentSourceId.value,
             "field" to query.field.name,
             "page" to page.token,
         ))
@@ -266,7 +318,7 @@ class CatalogSearchStateHolder(
         cancelActive()
         debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
             "phase" to "state_invalid",
-            "provider" to sourceId.value,
+            "provider" to currentSourceId.value,
             "field" to error.field.name,
             "reason" to error.reason,
         ))
@@ -291,7 +343,7 @@ class CatalogSearchStateHolder(
         cancelActive()
         debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
             "phase" to "state_unsupported_field",
-            "provider" to sourceId.value,
+            "provider" to currentSourceId.value,
             "field" to field.name,
         ))
         _state.update {
@@ -319,7 +371,7 @@ class CatalogSearchStateHolder(
         debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
             "phase" to "state_submit",
             "requestId" to requestId,
-            "provider" to sourceId.value,
+            "provider" to currentSourceId.value,
             "field" to query.field.name,
             "query" to CatalogDebug.sanitizeQuery(query.original),
         ))
@@ -353,7 +405,7 @@ class CatalogSearchStateHolder(
     private suspend fun runSearch(query: CatalogSearchQuery, page: CatalogPage?, requestId: String) {
         val started = System.nanoTime()
         try {
-            val result = repository.search(sourceId, query, page, requestId)
+            val result = repository.search(currentSourceId, query, page, requestId)
             if (!isLatest(requestId)) return
             when (result) {
                 is CatalogResult.Success -> {

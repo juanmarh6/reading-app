@@ -543,4 +543,12 @@
     <string name="type_chip_long">Grandes</string>
     <string name="type_chip_epub">EPUB</string>
     <string name="type_chip_pdf">PDF</string>
+    <string name="download_phase_failed_server_busy">Servidor saturado · Toca Reintentar</string>
+    <string name="download_phase_failed_no_connection">Sin conexión o servidor bloqueado</string>
+    <string name="download_phase_failed_timeout">Tiempo de espera agotado · Reintenta</string>
+    <string name="download_phase_failed_invalid_file">Archivo no válido en este servidor</string>
+    <string name="download_phase_failed_http">Error del servidor al descargar</string>
+    <string name="download_phase_failed_provider">Proveedor o enlace no disponible</string>
+    <string name="catalog_error_server_busy">Este servidor está saturado ahora mismo. Reintenta en unos segundos o prueba otro proveedor.</string>
+    <string name="catalog_try_other_provider">Probar en %1$s</string>
 </resources>

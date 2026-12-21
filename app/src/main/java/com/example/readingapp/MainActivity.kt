@@ -69,9 +69,12 @@ import com.example.readingapp.data.catalog.CatalogSource
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.CatalogWorkDetail
 import com.example.readingapp.data.catalog.DefaultCatalogRepository
+import com.example.readingapp.data.catalog.GutenbergCatalog
 import com.example.readingapp.data.catalog.IdentifierScheme
+import com.example.readingapp.data.catalog.InternetArchiveCatalog
 import com.example.readingapp.data.catalog.LibgenCatalog
 import com.example.readingapp.data.catalog.LibgenDisclaimer
+import com.example.readingapp.data.catalog.StandardEbooksCatalog
 import com.example.readingapp.data.recommendations.BookRating
 import com.example.readingapp.data.recommendations.ExternalRecommendation
 import com.example.readingapp.data.recommendations.RecommendationStateHolder
@@ -161,6 +164,18 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
     val catalogRepository: CatalogRepository = LazyCatalogRepository {
         DefaultCatalogRepository(
             listOf(
+                InternetArchiveCatalog(
+                    http = InternetArchiveCatalog.httpClient(),
+                    downloadDir = appContext.cacheDir,
+                ),
+                GutenbergCatalog(
+                    http = GutenbergCatalog.httpClient(),
+                    downloadDir = appContext.cacheDir,
+                ),
+                StandardEbooksCatalog(
+                    http = StandardEbooksCatalog.httpClient(),
+                    downloadDir = appContext.cacheDir,
+                ),
                 LibgenCatalog(
                     http = LibgenCatalog.httpClient(),
                     downloadDir = appContext.cacheDir,
@@ -171,10 +186,15 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     val discoverSearchHolder: CatalogSearchStateHolder by lazy {
+        val initialSource = if (libgenAccepted.get()) {
+            CatalogSourceId.LIBGEN
+        } else {
+            CatalogSourceId.INTERNET_ARCHIVE
+        }
         CatalogSearchStateHolder(
             repository = catalogRepository,
             scope = viewModelScope,
-            sourceId = CatalogSourceId.LIBGEN,
+            sourceId = initialSource,
             initialLanguage = "es",
         )
     }
@@ -621,12 +641,10 @@ private fun AppRoot(
                         onSearchInCatalog = {
                             selectedExternalRec = null
                             destination = Destination.DISCOVER
-                            if (libgenDisclaimer.isAccepted) {
-                                catalogVm.discoverSearchHolder.submitInField(
-                                    CatalogSearchField.ALL,
-                                    recommendationCatalogQuery(recItem),
-                                )
-                            }
+                            catalogVm.discoverSearchHolder.submitInField(
+                                CatalogSearchField.ALL,
+                                recommendationCatalogQuery(recItem),
+                            )
                         },
                         onBack = { selectedExternalRec = null },
                     )

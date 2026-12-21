@@ -65,18 +65,22 @@ fun RecommendedBookDownloadScreen(
         mutableStateOf<RecommendationResolveResult?>(null)
     }
 
-    LaunchedEffect(recommendation.candidateKey, libgenDisclaimerAccepted, retryToken) {
-        if (!libgenDisclaimerAccepted) {
-            loading = false
-            resolveResult = null
-            return@LaunchedEffect
+    val targetSources = remember(libgenDisclaimerAccepted) {
+        buildList {
+            if (libgenDisclaimerAccepted) add(CatalogSourceId.LIBGEN)
+            add(CatalogSourceId.INTERNET_ARCHIVE)
+            add(CatalogSourceId.GUTENBERG)
+            add(CatalogSourceId.STANDARD_EBOOKS)
         }
+    }
+
+    LaunchedEffect(recommendation.candidateKey, targetSources, retryToken) {
         loading = true
         resolveResult = null
         resolveResult = RecommendationCatalogResolver.resolve(
             recommendation = recommendation,
             repository = repository,
-            sourceId = CatalogSourceId.LIBGEN,
+            sourceIds = targetSources,
             preferredLanguage = preferredLanguage,
         )
         loading = false
@@ -265,28 +269,6 @@ fun RecommendedBookDownloadScreen(
                 }
 
                 when {
-                    !libgenDisclaimerAccepted -> {
-                        Spacer(Modifier.height(18.dp))
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                        ) {
-                            Column(Modifier.padding(16.dp)) {
-                                Text(
-                                    stringResource(R.string.libgen_disclaimer_required_prompt),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(12.dp))
-                                Button(
-                                    onClick = { showDisclaimerDialog = true },
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                ) {
-                                    Text(stringResource(R.string.libgen_disclaimer_review_action))
-                                }
-                            }
-                        }
-                    }
                     loading -> Column(
                         Modifier.fillMaxWidth().padding(vertical = 28.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -351,7 +333,16 @@ fun RecommendedBookDownloadScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             textAlign = TextAlign.Center,
                         )
-                        Spacer(Modifier.height(12.dp))
+                        if (!libgenDisclaimerAccepted) {
+                            Spacer(Modifier.height(12.dp))
+                            Button(
+                                onClick = { showDisclaimerDialog = true },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.libgen_disclaimer_review_action))
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
                         OutlinedButton(
                             onClick = onSearchInCatalog,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),

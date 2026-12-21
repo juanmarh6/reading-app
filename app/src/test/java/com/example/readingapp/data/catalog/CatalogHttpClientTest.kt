@@ -117,6 +117,35 @@ class CatalogHttpClientTest {
         }
     }
 
+    @Test fun downloadBodyReadTimeoutClassifiesAsNetworkTimeout() {
+        val sink = RecordingSink()
+        val slowClient = CatalogHttpClient(
+            config = CatalogNetworkConfig(
+                urlPolicy = UrlPolicy(allowedSchemes = setOf("http"), allowedHosts = setOf("127.0.0.1")),
+                readTimeoutMs = 200,
+                retryPolicy = CatalogRetryPolicy(maxAttempts = 1, backoffMs = 0),
+            ),
+            debug = sink,
+        )
+        withConnections(1) { _, _, socket, _ ->
+            val out = socket.getOutputStream()
+            // Send valid headers claiming 100 bytes, send only 5 bytes, then stall past readTimeoutMs.
+            out.write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello".toByteArray())
+            out.flush()
+            Thread.sleep(600)
+        }.use { server ->
+            runBlocking {
+                val target = File.createTempFile("catalog-timeout", ".part")
+                val result = slowClient.download("http://127.0.0.1:${server.port}/stalled", target, maxBytes = 1000)
+                target.delete()
+                assertTrue(result is CatalogResult.Failure)
+                val err = (result as CatalogResult.Failure).error
+                assertTrue("Expected CatalogError.Network, got $err", err is CatalogError.Network)
+                assertEquals(NetworkFailure.TIMEOUT, (err as CatalogError.Network).failure)
+            }
+        }
+    }
+
     @Test fun timeoutRetrySucceedsOnSecondAttempt() {
         val sink = RecordingSink()
         val logging = retryClient(sink)

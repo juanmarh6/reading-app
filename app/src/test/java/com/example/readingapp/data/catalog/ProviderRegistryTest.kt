@@ -9,22 +9,39 @@ import org.junit.Test
 class ProviderRegistryTest {
 
     @Test
-    fun `registry exposes only libgen in stable order`() {
+    fun `registry exposes open catalogs and libgen in stable order`() {
         assertEquals(
-            listOf(CatalogSourceId.LIBGEN),
+            listOf(
+                CatalogSourceId.INTERNET_ARCHIVE,
+                CatalogSourceId.GUTENBERG,
+                CatalogSourceId.STANDARD_EBOOKS,
+                CatalogSourceId.LIBGEN,
+            ),
             CatalogProviderRegistry.providers.map { it.id },
         )
     }
 
     @Test
-    fun `libgen is operational, requires disclaimer, and is not selected by default`() {
-        val descriptor = CatalogProviderRegistry.descriptor(CatalogSourceId.LIBGEN)
-
-        assertEquals(ProviderAvailability.OPERATIONAL, descriptor?.availability)
-        assertFalse(descriptor?.selectedByDefault ?: true)
-        assertTrue(descriptor?.requiresDisclaimer == true)
-        assertTrue(CatalogProviderRegistry.defaults().isEmpty())
+    fun `open catalogs are selected by default while libgen requires disclaimer`() {
+        val libgen = CatalogProviderRegistry.descriptor(CatalogSourceId.LIBGEN)
+        assertEquals(ProviderAvailability.OPERATIONAL, libgen?.availability)
+        assertFalse(libgen?.selectedByDefault ?: true)
+        assertTrue(libgen?.requiresDisclaimer == true)
         assertTrue(CatalogProviderRegistry.isOperational(CatalogSourceId.LIBGEN))
+
+        assertEquals(
+            setOf(
+                CatalogSourceId.INTERNET_ARCHIVE,
+                CatalogSourceId.GUTENBERG,
+                CatalogSourceId.STANDARD_EBOOKS,
+            ),
+            CatalogProviderRegistry.defaults(),
+        )
+        CatalogProviderRegistry.defaults().forEach { id ->
+            val desc = CatalogProviderRegistry.descriptor(id)
+            assertEquals(ProviderAvailability.OPERATIONAL, desc?.availability)
+            assertFalse(desc?.requiresDisclaimer ?: true)
+        }
     }
 
     @Test
@@ -34,19 +51,19 @@ class ProviderRegistryTest {
     }
 
     @Test
-    fun `absent stored preference resolves to registry defaults`() {
+    fun `absent stored preference resolves to open catalog defaults`() {
         val selection = CatalogProviderRegistry.decode(null)
 
-        assertTrue(selection.desired.isEmpty())
-        assertTrue(selection.operational.isEmpty())
+        assertEquals(CatalogProviderRegistry.defaults(), selection.desired)
+        assertEquals(CatalogProviderRegistry.defaults(), selection.operational)
     }
 
     @Test
-    fun `stored selection preserves libgen and drops removed or unknown providers`() {
-        val selection = CatalogProviderRegistry.decode("gutendex,libgen")
+    fun `stored selection preserves known providers and drops removed or unknown providers`() {
+        val selection = CatalogProviderRegistry.decode("gutendex,libgen,gutenberg")
 
-        assertEquals(setOf(CatalogSourceId.LIBGEN), selection.desired)
-        assertEquals(setOf(CatalogSourceId.LIBGEN), selection.operational)
+        assertEquals(setOf(CatalogSourceId.GUTENBERG, CatalogSourceId.LIBGEN), selection.desired)
+        assertEquals(setOf(CatalogSourceId.GUTENBERG, CatalogSourceId.LIBGEN), selection.operational)
     }
 
     @Test
@@ -56,9 +73,9 @@ class ProviderRegistryTest {
 
     @Test
     fun `unknown and malformed stored identities are dropped`() {
-        val selection = CatalogProviderRegistry.decode(" libgen , bogus ,LibGen, ,")
+        val selection = CatalogProviderRegistry.decode(" libgen , bogus ,LibGen, internet_archive ,")
 
-        assertEquals(setOf(CatalogSourceId.LIBGEN), selection.desired)
+        assertEquals(setOf(CatalogSourceId.INTERNET_ARCHIVE, CatalogSourceId.LIBGEN), selection.desired)
     }
 
     @Test
@@ -68,14 +85,19 @@ class ProviderRegistryTest {
 
     @Test
     fun `encoding is deterministic in registry order and drops unknown identities`() {
-        assertEquals("libgen", CatalogProviderRegistry.encode(setOf(CatalogSourceId.LIBGEN)))
+        assertEquals(
+            "internet_archive,gutenberg,libgen",
+            CatalogProviderRegistry.encode(
+                setOf(CatalogSourceId.LIBGEN, CatalogSourceId.GUTENBERG, CatalogSourceId.INTERNET_ARCHIVE),
+            ),
+        )
         assertEquals("", CatalogProviderRegistry.encode(emptySet()))
         assertEquals("", CatalogProviderRegistry.encode(setOf(CatalogSourceId("bogus"))))
     }
 
     @Test
     fun `decode and encode round trip the desired selection`() {
-        val desired = setOf(CatalogSourceId.LIBGEN)
+        val desired = setOf(CatalogSourceId.INTERNET_ARCHIVE, CatalogSourceId.STANDARD_EBOOKS, CatalogSourceId.LIBGEN)
 
         assertEquals(desired, CatalogProviderRegistry.decode(CatalogProviderRegistry.encode(desired)).desired)
     }

@@ -12,11 +12,13 @@ import java.io.FileOutputStream
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.NoRouteToHostException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import javax.net.ssl.SSLException
 
 /**
  * Centralized HTTPS transport for all catalog traffic.
@@ -172,10 +174,33 @@ class CatalogHttpClient(
                         val buffer = ByteArray(8 * 1024)
                         report(0, total)
                         FileOutputStream(destination).use { out ->
-                            conn.inputStream.use { input ->
+                            val input = try {
+                                conn.inputStream
+                            } catch (e: java.io.IOException) {
+                                debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
+                                    "phase" to "http_io_error", "requestId" to requestId,
+                                    "url" to CatalogDebug.sanitizeUrl(conn.url.toString()),
+                                    "exception" to CatalogDebug.describeThrowable(e),
+                                ))
+                                return@withContext CatalogResult.Failure(
+                                    CatalogError.Network(e.message ?: "download failed", classifyNetworkFailure(e)),
+                                )
+                            }
+                            input.use { stream ->
                                 while (true) {
                                     currentCoroutineContext().ensureActive()
-                                    val count = input.read(buffer)
+                                    val count = try {
+                                        stream.read(buffer)
+                                    } catch (e: java.io.IOException) {
+                                        debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
+                                            "phase" to "http_io_error", "requestId" to requestId,
+                                            "url" to CatalogDebug.sanitizeUrl(conn.url.toString()),
+                                            "exception" to CatalogDebug.describeThrowable(e),
+                                        ))
+                                        return@withContext CatalogResult.Failure(
+                                            CatalogError.Network(e.message ?: "download interrupted", classifyNetworkFailure(e)),
+                                        )
+                                    }
                                     if (count < 0) break
                                     received += count
                                     if (received > maxBytes) return@withContext CatalogResult.Failure(CatalogError.SizeExceeded(maxBytes))
@@ -195,7 +220,7 @@ class CatalogHttpClient(
                         }
                         CatalogResult.Success(Downloaded(destination, received, conn.contentType, sha256))
                     } catch (e: java.io.IOException) {
-                        CatalogResult.Failure(CatalogError.Io(e.message ?: "download failed"))
+                        CatalogResult.Failure(CatalogError.Io(e.message ?: "download write failed"))
                     } finally {
                         conn.disconnect()
                     }
@@ -319,7 +344,9 @@ internal fun classifyNetworkFailure(e: java.io.IOException): NetworkFailure = wh
     is SocketTimeoutException -> NetworkFailure.TIMEOUT
     is ConnectException,
     is UnknownHostException,
-    is NoRouteToHostException -> NetworkFailure.CONNECTION
+    is NoRouteToHostException,
+    is SocketException,
+    is SSLException -> NetworkFailure.CONNECTION
     else -> NetworkFailure.OTHER
 }
 
