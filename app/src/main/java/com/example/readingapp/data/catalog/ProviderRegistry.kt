@@ -29,6 +29,27 @@ object CatalogProviderRegistry {
 
     val providers: List<CatalogProviderDescriptor> = listOf(
         CatalogProviderDescriptor(
+            id = CatalogSourceId.INTERNET_ARCHIVE,
+            displayName = "Internet Archive",
+            availability = ProviderAvailability.OPERATIONAL,
+            selectedByDefault = true,
+            requiresDisclaimer = false,
+        ),
+        CatalogProviderDescriptor(
+            id = CatalogSourceId.GUTENBERG,
+            displayName = "Project Gutenberg",
+            availability = ProviderAvailability.OPERATIONAL,
+            selectedByDefault = true,
+            requiresDisclaimer = false,
+        ),
+        CatalogProviderDescriptor(
+            id = CatalogSourceId.STANDARD_EBOOKS,
+            displayName = "Standard Ebooks",
+            availability = ProviderAvailability.OPERATIONAL,
+            selectedByDefault = true,
+            requiresDisclaimer = false,
+        ),
+        CatalogProviderDescriptor(
             id = CatalogSourceId.LIBGEN,
             displayName = "LibGen",
             availability = ProviderAvailability.OPERATIONAL,

@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.readingapp.Book
 import com.example.readingapp.R
+import com.example.readingapp.data.catalog.CatalogErrorKind
 import kotlinx.coroutines.delay
 
 /** Human-readable, jargon-free status line for any download phase. */
@@ -57,7 +58,15 @@ fun downloadPhaseLabel(task: CatalogDownloadTask): String = when (task.phase) {
     }
     CatalogDownloadPhase.IMPORTING -> stringResource(R.string.download_phase_importing)
     CatalogDownloadPhase.COMPLETED -> stringResource(R.string.download_phase_completed)
-    CatalogDownloadPhase.FAILED -> stringResource(R.string.download_phase_failed)
+    CatalogDownloadPhase.FAILED -> when (task.errorKind) {
+        CatalogErrorKind.SERVER_BUSY, CatalogErrorKind.RATE_LIMIT -> stringResource(R.string.download_phase_failed_server_busy)
+        CatalogErrorKind.NO_CONNECTION -> stringResource(R.string.download_phase_failed_no_connection)
+        CatalogErrorKind.TIMEOUT -> stringResource(R.string.download_phase_failed_timeout)
+        CatalogErrorKind.PARSE -> stringResource(R.string.download_phase_failed_invalid_file)
+        CatalogErrorKind.HTTP -> stringResource(R.string.download_phase_failed_http)
+        CatalogErrorKind.PROVIDER -> stringResource(R.string.download_phase_failed_provider)
+        else -> stringResource(R.string.download_phase_failed)
+    }
 }
 
 /**
@@ -189,6 +198,15 @@ fun GlobalDownloadStatusBar(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (task.status == CatalogDownloadStatus.FAILED && !task.errorDetail.isNullOrBlank()) {
+                            Text(
+                                text = task.errorDetail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = contentColor.copy(alpha = 0.72f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
 
                     when (task.status) {
@@ -431,8 +449,22 @@ private fun DownloadSheetRow(
                 Text(
                     text = downloadPhaseLabel(task),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (task.status == CatalogDownloadStatus.FAILED) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                 )
+                if (task.status == CatalogDownloadStatus.FAILED && !task.errorDetail.isNullOrBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = task.errorDetail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             when (task.status) {
                 CatalogDownloadStatus.DOWNLOADING -> IconButton(onClick = onCancel, modifier = Modifier.size(40.dp)) {

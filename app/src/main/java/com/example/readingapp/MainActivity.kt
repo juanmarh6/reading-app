@@ -69,9 +69,12 @@ import com.example.readingapp.data.catalog.CatalogSource
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.CatalogWorkDetail
 import com.example.readingapp.data.catalog.DefaultCatalogRepository
+import com.example.readingapp.data.catalog.GutenbergCatalog
 import com.example.readingapp.data.catalog.IdentifierScheme
+import com.example.readingapp.data.catalog.InternetArchiveCatalog
 import com.example.readingapp.data.catalog.LibgenCatalog
 import com.example.readingapp.data.catalog.LibgenDisclaimer
+import com.example.readingapp.data.catalog.StandardEbooksCatalog
 import com.example.readingapp.data.catalog.ZLibraryAuthClient
 import com.example.readingapp.data.catalog.ZLibraryCatalog
 import com.example.readingapp.data.catalog.ZLibraryParser
@@ -100,17 +103,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -170,13 +169,21 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
     private val zlibrarySession = AtomicReference(ZLibrarySession.EMPTY)
     private val zlibraryAuthClient by lazy { ZLibraryAuthClient() }
 
-    private val _selectedDiscoverSource = MutableStateFlow(CatalogSourceId.LIBGEN)
-    val selectedDiscoverSource: StateFlow<CatalogSourceId> = _selectedDiscoverSource.asStateFlow()
-    private var userManuallySelectedSource = false
-
     val catalogRepository: CatalogRepository = LazyCatalogRepository {
         DefaultCatalogRepository(
             listOf(
+                InternetArchiveCatalog(
+                    http = InternetArchiveCatalog.httpClient(),
+                    downloadDir = appContext.cacheDir,
+                ),
+                GutenbergCatalog(
+                    http = GutenbergCatalog.httpClient(),
+                    downloadDir = appContext.cacheDir,
+                ),
+                StandardEbooksCatalog(
+                    http = StandardEbooksCatalog.httpClient(),
+                    downloadDir = appContext.cacheDir,
+                ),
                 LibgenCatalog(
                     http = LibgenCatalog.httpClient(),
                     downloadDir = appContext.cacheDir,
@@ -192,35 +199,18 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
-    private val searchHolders = ConcurrentHashMap<CatalogSourceId, CatalogSearchStateHolder>()
-
-    fun searchHolderFor(sourceId: CatalogSourceId): CatalogSearchStateHolder =
-        searchHolders.computeIfAbsent(sourceId) { id ->
-            CatalogSearchStateHolder(
-                repository = catalogRepository,
-                scope = viewModelScope,
-                sourceId = id,
-                initialLanguage = "es",
-            )
+    val discoverSearchHolder: CatalogSearchStateHolder by lazy {
+        val initialSource = when {
+            zlibrarySession.get().isAuthenticated -> CatalogSourceId.ZLIBRARY
+            libgenAccepted.get() -> CatalogSourceId.LIBGEN
+            else -> CatalogSourceId.INTERNET_ARCHIVE
         }
-
-    val discoverSearchHolder: CatalogSearchStateHolder
-        get() = searchHolderFor(_selectedDiscoverSource.value)
-
-    fun selectDiscoverSource(sourceId: CatalogSourceId) {
-        userManuallySelectedSource = true
-        _selectedDiscoverSource.value = sourceId
-    }
-
-    fun syncPreferredDiscoverSource(libgenReady: Boolean, zlibraryReady: Boolean) {
-        if (userManuallySelectedSource) return
-        val current = _selectedDiscoverSource.value
-        when {
-            current == CatalogSourceId.LIBGEN && !libgenReady && zlibraryReady ->
-                _selectedDiscoverSource.value = CatalogSourceId.ZLIBRARY
-            current == CatalogSourceId.ZLIBRARY && !zlibraryReady && libgenReady ->
-                _selectedDiscoverSource.value = CatalogSourceId.LIBGEN
-        }
+        CatalogSearchStateHolder(
+            repository = catalogRepository,
+            scope = viewModelScope,
+            sourceId = initialSource,
+            initialLanguage = "es",
+        )
     }
 
     private fun refreshZLibraryQuota() {
@@ -327,15 +317,10 @@ private fun AppRoot(
     val providerSelection by preferences.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
     val libgenDisclaimer by preferences.libgenDisclaimer.collectAsState(initial = LibgenDisclaimer.NOT_ACCEPTED)
     val zlibrarySession by preferences.zlibrarySession.collectAsState(initial = ZLibrarySession.EMPTY)
-    val selectedDiscoverSource by catalogVm.selectedDiscoverSource.collectAsState()
     val zlibraryReady = zlibrarySession.isAuthenticated
     SideEffect {
         catalogVm.setLibgenAccepted(libgenDisclaimer.isAccepted)
         catalogVm.setZLibrarySession(zlibrarySession)
-        catalogVm.syncPreferredDiscoverSource(
-            libgenReady = libgenDisclaimer.isAccepted,
-            zlibraryReady = zlibraryReady,
-        )
     }
     var settingsInitialSection by rememberSaveable { mutableStateOf<String?>(null) }
     val service = remember(context) { OpenLibraryMetadata(context) }
@@ -572,9 +557,6 @@ private fun AppRoot(
                             settingsInitialSection = "providers"
                             destination = Destination.SETTINGS
                         },
-                        activeSourceId = selectedDiscoverSource,
-                        onSelectSource = { catalogVm.selectDiscoverSource(it) },
-                        searchHolderProvider = { catalogVm.searchHolderFor(it) },
                         onOpenBook = { book ->
                             destination = Destination.LIBRARY
                             selected = book
@@ -686,7 +668,6 @@ private fun AppRoot(
                         repository = catalogRepository,
                         libgenDisclaimerAccepted = libgenDisclaimer.isAccepted,
                         zlibraryAuthenticated = zlibraryReady,
-                        preferredSourceId = selectedDiscoverSource,
                         existingLibraryBook = existingMatch,
                         downloadManager = downloadManager,
                         downloadTasks = downloadTasks,
@@ -712,12 +693,21 @@ private fun AppRoot(
                         onSearchInCatalog = {
                             selectedExternalRec = null
                             destination = Destination.DISCOVER
-                            if (libgenDisclaimer.isAccepted || zlibraryReady) {
-                                catalogVm.discoverSearchHolder.submitInField(
-                                    CatalogSearchField.ALL,
-                                    recommendationCatalogQuery(recItem),
-                                )
+                            val currentSource = catalogVm.discoverSearchHolder.state.value.selectedSourceId
+                            val currentBlocked = (currentSource == CatalogSourceId.LIBGEN && !libgenDisclaimer.isAccepted) ||
+                                (currentSource == CatalogSourceId.ZLIBRARY && !zlibraryReady)
+                            if (currentBlocked) {
+                                val fallback = when {
+                                    zlibraryReady -> CatalogSourceId.ZLIBRARY
+                                    libgenDisclaimer.isAccepted -> CatalogSourceId.LIBGEN
+                                    else -> CatalogSourceId.INTERNET_ARCHIVE
+                                }
+                                catalogVm.discoverSearchHolder.selectSource(fallback, autoSearch = false)
                             }
+                            catalogVm.discoverSearchHolder.submitInField(
+                                CatalogSearchField.ALL,
+                                recommendationCatalogQuery(recItem),
+                            )
                         },
                         onBack = { selectedExternalRec = null },
                     )

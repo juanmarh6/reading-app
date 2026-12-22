@@ -68,28 +68,23 @@ fun RecommendedBookDownloadScreen(
         mutableStateOf<RecommendationResolveResult?>(null)
     }
 
-    val activeSourceId = remember(preferredSourceId, libgenDisclaimerAccepted, zlibraryAuthenticated) {
-        when {
-            preferredSourceId == CatalogSourceId.ZLIBRARY && zlibraryAuthenticated -> CatalogSourceId.ZLIBRARY
-            preferredSourceId == CatalogSourceId.LIBGEN && libgenDisclaimerAccepted -> CatalogSourceId.LIBGEN
-            zlibraryAuthenticated -> CatalogSourceId.ZLIBRARY
-            libgenDisclaimerAccepted -> CatalogSourceId.LIBGEN
-            else -> null
+    val targetSources = remember(libgenDisclaimerAccepted, zlibraryAuthenticated) {
+        buildList {
+            if (zlibraryAuthenticated) add(CatalogSourceId.ZLIBRARY)
+            if (libgenDisclaimerAccepted) add(CatalogSourceId.LIBGEN)
+            add(CatalogSourceId.INTERNET_ARCHIVE)
+            add(CatalogSourceId.GUTENBERG)
+            add(CatalogSourceId.STANDARD_EBOOKS)
         }
     }
 
-    LaunchedEffect(recommendation.candidateKey, activeSourceId, retryToken) {
-        if (activeSourceId == null) {
-            loading = false
-            resolveResult = null
-            return@LaunchedEffect
-        }
+    LaunchedEffect(recommendation.candidateKey, targetSources, retryToken) {
         loading = true
         resolveResult = null
         resolveResult = RecommendationCatalogResolver.resolve(
             recommendation = recommendation,
             repository = repository,
-            sourceId = activeSourceId,
+            sourceIds = targetSources,
             preferredLanguage = preferredLanguage,
         )
         loading = false
@@ -278,35 +273,6 @@ fun RecommendedBookDownloadScreen(
                 }
 
                 when {
-                    activeSourceId == null -> {
-                        Spacer(Modifier.height(18.dp))
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                        ) {
-                            Column(Modifier.padding(16.dp)) {
-                                Text(
-                                    stringResource(R.string.libgen_disclaimer_required_prompt),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(12.dp))
-                                Button(
-                                    onClick = { showDisclaimerDialog = true },
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                ) {
-                                    Text(stringResource(R.string.libgen_disclaimer_review_action))
-                                }
-                                Spacer(Modifier.height(8.dp))
-                                OutlinedButton(
-                                    onClick = onOpenProviderSettings,
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                ) {
-                                    Text(stringResource(R.string.zlibrary_configure_account_action))
-                                }
-                            }
-                        }
-                    }
                     loading -> Column(
                         Modifier.fillMaxWidth().padding(vertical = 28.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -372,7 +338,25 @@ fun RecommendedBookDownloadScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             textAlign = TextAlign.Center,
                         )
-                        Spacer(Modifier.height(12.dp))
+                        if (!libgenDisclaimerAccepted) {
+                            Spacer(Modifier.height(12.dp))
+                            Button(
+                                onClick = { showDisclaimerDialog = true },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.libgen_disclaimer_review_action))
+                            }
+                        }
+                        if (!zlibraryAuthenticated) {
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = onOpenProviderSettings,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) {
+                                Text(stringResource(R.string.zlibrary_configure_account_action))
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
                         OutlinedButton(
                             onClick = onSearchInCatalog,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),

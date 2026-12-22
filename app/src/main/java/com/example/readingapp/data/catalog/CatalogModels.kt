@@ -25,6 +25,9 @@ import java.io.File
 /** Stable identifier for an external catalog source. */
 data class CatalogSourceId(val value: String) {
     companion object {
+        val INTERNET_ARCHIVE = CatalogSourceId("internet_archive")
+        val GUTENBERG = CatalogSourceId("gutenberg")
+        val STANDARD_EBOOKS = CatalogSourceId("standard_ebooks")
         val LIBGEN = CatalogSourceId("libgen")
         val ZLIBRARY = CatalogSourceId("zlibrary")
     }

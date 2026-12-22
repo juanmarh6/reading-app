@@ -2,13 +2,18 @@ package com.example.readingapp.ui.catalog
 
 import com.example.readingapp.Book
 import com.example.readingapp.data.catalog.AcquiredFile
+import com.example.readingapp.data.catalog.CatalogDebug
 import com.example.readingapp.data.catalog.CatalogEdition
+import com.example.readingapp.data.catalog.CatalogError
+import com.example.readingapp.data.catalog.CatalogErrorKind
 import com.example.readingapp.data.catalog.CatalogFormats
 import com.example.readingapp.data.catalog.CatalogLocation
 import com.example.readingapp.data.catalog.CatalogRepository
 import com.example.readingapp.data.catalog.CatalogResult
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.CatalogWork
+import com.example.readingapp.data.catalog.NetworkFailure
+import com.example.readingapp.data.catalog.kind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -37,6 +42,8 @@ data class CatalogDownloadTask(
     val bytesReceived: Long = 0L,
     val totalBytes: Long? = null,
     val importedBook: Book? = null,
+    val errorKind: CatalogErrorKind? = null,
+    val errorDetail: String? = null,
     val bannerDismissed: Boolean = false,
     val updatedAtMs: Long = System.currentTimeMillis(),
 )
@@ -134,6 +141,8 @@ class CatalogDownloadManager(
                                     status = CatalogDownloadStatus.FAILED,
                                     phase = CatalogDownloadPhase.FAILED,
                                     progress = null,
+                                    errorKind = CatalogErrorKind.PARSE,
+                                    errorDetail = "No se pudo importar el archivo descargado a la biblioteca",
                                     bannerDismissed = false,
                                     updatedAtMs = System.currentTimeMillis(),
                                 ))
@@ -141,12 +150,16 @@ class CatalogDownloadManager(
                         }
                     }
                     is CatalogResult.Failure -> {
+                        val failureKind = result.error.kind()
+                        val failureDetail = describeDownloadError(result.error)
                         _tasks.update { current ->
                             val prev = current[key] ?: initialTask
                             current + (key to prev.copy(
                                 status = CatalogDownloadStatus.FAILED,
                                 phase = CatalogDownloadPhase.FAILED,
                                 progress = null,
+                                errorKind = failureKind,
+                                errorDetail = failureDetail,
                                 bannerDismissed = false,
                                 updatedAtMs = System.currentTimeMillis(),
                             ))
@@ -156,13 +169,16 @@ class CatalogDownloadManager(
             } catch (c: CancellationException) {
                 _tasks.update { it - key }
                 throw c
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                val safeMsg = e.message?.let { CatalogDebug.sanitizeMessage(it) }?.takeIf(String::isNotBlank)?.take(90)
                 _tasks.update { current ->
                     val prev = current[key] ?: initialTask
                     current + (key to prev.copy(
                         status = CatalogDownloadStatus.FAILED,
                         phase = CatalogDownloadPhase.FAILED,
                         progress = null,
+                        errorKind = CatalogErrorKind.UNKNOWN,
+                        errorDetail = safeMsg ?: e::class.java.simpleName,
                         bannerDismissed = false,
                         updatedAtMs = System.currentTimeMillis(),
                     ))
@@ -230,6 +246,50 @@ class CatalogDownloadManager(
             if (kb < 1024.0) return String.format(Locale.getDefault(), "%.0f KB", kb)
             val mb = kb / 1024.0
             return String.format(Locale.getDefault(), "%.1f MB", mb)
+        }
+
+        /** Produces a concise, sanitized cause string so the user sees why a download failed. */
+        internal fun describeDownloadError(error: CatalogError): String? = when (error) {
+            is CatalogError.Http -> when (error.status) {
+                503 -> "HTTP 503 (servidor saturado o sin conexiones libres)"
+                429 -> "HTTP 429 (límite de peticiones alcanzado)"
+                404 -> "HTTP 404 (archivo no encontrado en el servidor)"
+                else -> "HTTP ${error.status}"
+            }
+            is CatalogError.Network -> {
+                val msg = CatalogDebug.sanitizeMessage(error.message).take(90)
+                when {
+                    error.failure == NetworkFailure.TIMEOUT ->
+                        if (msg.isNotBlank()) "Timeout: $msg" else "El servidor tardó demasiado en responder"
+                    error.failure == NetworkFailure.REDIRECT ->
+                        if (msg.isNotBlank()) "Redirección inválida: $msg" else "Demasiadas redirecciones"
+                    msg.contains("unable to resolve host", ignoreCase = true) ||
+                        msg.contains("nodename", ignoreCase = true) ||
+                        msg.contains("name or service not known", ignoreCase = true) ->
+                        "DNS no resuelto ($msg)"
+                    msg.contains("connection reset", ignoreCase = true) ||
+                        msg.contains("handshake", ignoreCase = true) ||
+                        msg.contains("ssl", ignoreCase = true) ->
+                        "Conexión cortada por el servidor o la red ($msg)"
+                    msg.isNotBlank() -> msg
+                    else -> null
+                }
+            }
+            is CatalogError.PolicyViolation ->
+                "Host no permitido: ${CatalogDebug.sanitizeUrl(error.url).take(80)}"
+            is CatalogError.Parse ->
+                CatalogDebug.sanitizeMessage(error.message).takeIf(String::isNotBlank)?.take(90)
+            is CatalogError.SizeExceeded ->
+                "Supera el límite máximo (${formatBytes(error.limitBytes)})"
+            is CatalogError.Io ->
+                "Error de almacenamiento: ${CatalogDebug.sanitizeMessage(error.message).take(70)}"
+            is CatalogError.NotEligible ->
+                CatalogDebug.sanitizeMessage(error.reason).takeIf(String::isNotBlank)?.take(90)
+            is CatalogError.UnresolvedLocation ->
+                "Enlace de descarga caducado; vuelve a abrir la ficha"
+            is CatalogError.Unsupported ->
+                "El proveedor no admite esta operación"
+            else -> null
         }
     }
 }
