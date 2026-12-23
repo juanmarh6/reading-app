@@ -237,4 +237,17 @@ class CatalogProviderPersistenceTest {
         assertEquals("", cleared.userId)
         assertEquals("", cleared.userKey)
     }
+
+    @Test
+    fun `catalog DoH preference defaults to true and persists across store reopens`() = runBlocking {
+        val file = File(folder.root, "doh.preferences_pb")
+
+        assertTrue(withStore(file) { _, prefs -> prefs.catalogDohEnabled.first() })
+
+        withStore(file) { _, prefs -> prefs.setCatalogDohEnabled(false) }
+        assertFalse(withStore(file) { _, prefs -> prefs.catalogDohEnabled.first() })
+
+        withStore(file) { _, prefs -> prefs.setCatalogDohEnabled(true) }
+        assertTrue(withStore(file) { _, prefs -> prefs.catalogDohEnabled.first() })
+    }
 }

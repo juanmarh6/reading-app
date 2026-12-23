@@ -285,6 +285,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     private val zlibraryDomainKey = stringPreferencesKey("zlibrary_domain")
     private val zlibraryDownloadsTodayKey = intPreferencesKey("zlibrary_downloads_today")
     private val zlibraryDownloadsLimitKey = intPreferencesKey("zlibrary_downloads_limit")
+    private val catalogDohEnabledKey = booleanPreferencesKey("catalog_doh_enabled")
     val appTheme = dataStore.data.map { it[appThemeKey] ?: "system" }.distinctUntilChanged()
     val highContrast = dataStore.data.map { it[highContrastKey] ?: false }.distinctUntilChanged()
     val reduceMotion = dataStore.data.map { it[reduceMotionKey] ?: false }.distinctUntilChanged()
@@ -298,6 +299,7 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
     val pdfNightMode = dataStore.data.map { it[pdfNightModeKey] ?: false }.distinctUntilChanged()
     val pdfHorizontal = dataStore.data.map { it[pdfHorizontalKey] ?: false }.distinctUntilChanged()
     val catalogProviders = dataStore.data.map { CatalogProviderRegistry.decode(it[catalogProvidersKey]) }.distinctUntilChanged()
+    val catalogDohEnabled = dataStore.data.map { it[catalogDohEnabledKey] ?: true }.distinctUntilChanged()
     val libgenDisclaimer: Flow<LibgenDisclaimer.Acceptance> = dataStore.data.map { prefs ->
         val version = prefs[libgenDisclaimerVersionKey] ?: 0
         val timestamp = prefs[libgenDisclaimerAcceptedAtKey]
@@ -454,6 +456,12 @@ class ReaderPreferences internal constructor(private val dataStore: DataStore<Pr
                 this[zlibraryDownloadsTodayKey] = downloadsToday
                 this[zlibraryDownloadsLimitKey] = downloadsLimit
             }
+        }
+    }
+
+    suspend fun setCatalogDohEnabled(enabled: Boolean) {
+        dataStore.updateData { stored ->
+            stored.toMutablePreferences().apply { this[catalogDohEnabledKey] = enabled }
         }
     }
 

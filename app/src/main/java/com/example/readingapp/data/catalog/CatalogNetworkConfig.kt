@@ -1,5 +1,7 @@
 package com.example.readingapp.data.catalog
 
+import okhttp3.Dns
+
 /**
  * Bounded retry policy for idempotent catalog GETs.
  *
@@ -48,6 +50,7 @@ data class CatalogNetworkConfig(
     val urlPolicy: UrlPolicy = UrlPolicy(),
     val retryPolicy: CatalogRetryPolicy = CatalogRetryPolicy(),
     val acceptHeader: String = DEFAULT_ACCEPT_HEADER,
+    val dns: Dns = CatalogDohDns.global,
 ) {
     companion object {
         const val DEFAULT_ACCEPT_HEADER = "application/json, application/epub+zip, image/*, */*"

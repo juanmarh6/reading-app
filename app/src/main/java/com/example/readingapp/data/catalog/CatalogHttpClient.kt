@@ -2,15 +2,21 @@ package com.example.readingapp.data.catalog
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.ConnectException
-import java.net.HttpURLConnection
 import java.net.NoRouteToHostException
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -19,25 +25,24 @@ import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
 /**
  * Centralized HTTPS transport for all catalog traffic.
  *
- * Responsibilities: connect/read timeouts, User-Agent and extra headers, a
- * URL/redirect policy (scheme, credentials, host/port allow-list, redirect cap),
- * cancellation via the coroutine context, progress reporting, a hard size bound
- * on every body, and a bounded retry for idempotent JSON GETs that fail as
- * [NetworkFailure.TIMEOUT] (any `SocketTimeoutException`, whether raised while
- * awaiting response headers or reading the body; the observed occurrence was a
- * response-header timeout).
+ * Responsibilities: connect/read timeouts, pluggable DNS (including DoH via
+ * [CatalogDohDns] while preserving real-hostname TLS SNI & certificate checks),
+ * User-Agent and extra headers, a URL/redirect policy (scheme, credentials,
+ * host/port allow-list, redirect cap), cancellation via the coroutine context,
+ * progress reporting, a hard size bound on every body, and a bounded retry for
+ * idempotent GETs that fail as [NetworkFailure.TIMEOUT].
  *
  * Configuration is injected per provider via [CatalogNetworkConfig]; no timeout,
- * header, or retry behavior is hard-coded here. All blocking [HttpURLConnection]
- * work (connect, read, write) runs on [Dispatchers.IO] so callers may invoke
- * these suspend functions from any dispatcher, including the UI thread.
- * Cancellation propagates as [CancellationException] and is checked between
- * network reads and before every retry, so a cancelled request is never retried.
+ * header, DNS, or retry behavior is hard-coded here. All blocking network I/O
+ * runs on [Dispatchers.IO] and hooks coroutine cancellation directly to OkHttp
+ * [Call.cancel] so cancelled requests terminate sockets immediately and are
+ * never retried.
  */
 class CatalogHttpClient(
     private val config: CatalogNetworkConfig = CatalogNetworkConfig(),
@@ -46,14 +51,31 @@ class CatalogHttpClient(
     data class Response(val status: Int, val contentType: String?, val body: ByteArray, val finalUrl: String)
     data class Downloaded(val file: File, val bytes: Long, val contentType: String?, val sha256: String?)
 
+    private data class OpenResponse(
+        val call: Call,
+        val response: okhttp3.Response,
+        val finalUrl: String,
+    )
+
+    private val okHttpClient: OkHttpClient by lazy {
+        sharedBaseClient.newBuilder()
+            .connectTimeout(config.connectTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(config.readTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .writeTimeout(config.readTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .dns(config.dns)
+            .build()
+    }
+
     /**
-     * Fetch a bounded in-memory body (for JSON endpoints). This is the idempotent
-     * GET path that carries the bounded timeout retry: when the request fails as
-     * [NetworkFailure.TIMEOUT] (a `SocketTimeoutException`, whether raised while
-     * awaiting response headers or reading the body) it is attempted up to
+     * Fetch a bounded in-memory body (for JSON/HTML endpoints). This is the
+     * idempotent GET path that carries the bounded timeout retry: when the
+     * request fails as [NetworkFailure.TIMEOUT] it is attempted up to
      * [CatalogRetryPolicy.maxAttempts] times with a short backoff. Any other
-     * failure (status, policy, size, connection, parse is handled by the caller)
-     * is returned immediately. Cancellation is never retried.
+     * failure (status, policy, size, connection, parse) is returned immediately.
+     * Cancellation is never retried.
      */
     suspend fun get(
         url: String,
@@ -146,7 +168,7 @@ class CatalogHttpClient(
                 "url" to CatalogDebug.sanitizeUrl(url),
             ))
             val result = when (
-                val connection = openConnection(
+                val opened = openConnection(
                     url = url,
                     maxBytes = maxBytes,
                     requestId = requestId,
@@ -157,18 +179,20 @@ class CatalogHttpClient(
                     acceptClientErrorBody = acceptClientErrorBody,
                 )
             ) {
-                is CatalogResult.Failure -> connection
+                is CatalogResult.Failure -> opened
                 is CatalogResult.Success -> {
-                    val conn = connection.value
-                    var keepAliveReusable = false
+                    val (call, response, finalUrl) = opened.value
+                    val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                        if (cause is CancellationException) call.cancel()
+                    }
                     try {
-                        val status = conn.responseCode
-                        val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+                        val status = response.code
                         val readCap = if (status in 200..299) maxBytes else minOf(maxBytes, MAX_ERROR_BODY_BYTES.toLong())
                         val out = ByteArrayOutputStream(minOf(readCap, 16L * 1024).toInt().coerceAtLeast(64))
                         val buffer = ByteArray(8 * 1024)
                         var total = 0L
                         var exceeded = false
+                        val stream = response.body?.byteStream()
                         if (stream != null) {
                             stream.use { input ->
                                 while (true) {
@@ -181,17 +205,27 @@ class CatalogHttpClient(
                                 }
                             }
                         }
-                        if (exceeded && status in 200..299) CatalogResult.Failure(CatalogError.SizeExceeded(maxBytes))
-                        else {
-                            keepAliveReusable = !exceeded
-                            CatalogResult.Success(Response(status, conn.contentType, out.toByteArray(), conn.url.toString()))
+                        if (exceeded && status in 200..299) {
+                            CatalogResult.Failure(CatalogError.SizeExceeded(maxBytes))
+                        } else {
+                            CatalogResult.Success(
+                                Response(
+                                    status = status,
+                                    contentType = response.header("Content-Type"),
+                                    body = out.toByteArray(),
+                                    finalUrl = finalUrl,
+                                ),
+                            )
                         }
-                    } catch (e: java.io.IOException) {
+                    } catch (c: CancellationException) {
+                        call.cancel()
+                        throw c
+                    } catch (e: IOException) {
+                        currentCoroutineContext().ensureActive()
                         CatalogResult.Failure(CatalogError.Network(e.message ?: "network error", classifyNetworkFailure(e)))
                     } finally {
-                        if (!keepAliveReusable) {
-                            conn.disconnect()
-                        }
+                        cancelHandle?.dispose()
+                        response.close()
                     }
                 }
             }
@@ -239,45 +273,39 @@ class CatalogHttpClient(
         val requestId = CatalogDebug.newRequestId()
         return withContext(Dispatchers.IO) {
             when (
-                val connection = openConnection(
+                val opened = openConnection(
                     url = url,
                     maxBytes = maxBytes,
                     requestId = requestId,
                     extraHeaders = extraHeaders,
                 )
             ) {
-                is CatalogResult.Failure -> connection
+                is CatalogResult.Failure -> opened
                 is CatalogResult.Success -> {
-                    val conn = connection.value
+                    val (call, response, finalUrl) = opened.value
+                    val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                        if (cause is CancellationException) call.cancel()
+                    }
                     val digest = expectedSha256?.let { MessageDigest.getInstance("SHA-256") }
                     try {
-                        val total = conn.contentLengthLong.takeIf { it >= 0 }
+                        val body = response.body
+                            ?: return@withContext CatalogResult.Failure(CatalogError.Network("empty response body", NetworkFailure.OTHER))
+                        val total = body.contentLength().takeIf { it >= 0 }
                         var received = 0L
                         var lastReported = 0L
                         val buffer = ByteArray(8 * 1024)
                         report(0, total)
                         FileOutputStream(destination).use { out ->
-                            val input = try {
-                                conn.inputStream
-                            } catch (e: java.io.IOException) {
-                                debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
-                                    "phase" to "http_io_error", "requestId" to requestId,
-                                    "url" to CatalogDebug.sanitizeUrl(conn.url.toString()),
-                                    "exception" to CatalogDebug.describeThrowable(e),
-                                ))
-                                return@withContext CatalogResult.Failure(
-                                    CatalogError.Network(e.message ?: "download failed", classifyNetworkFailure(e)),
-                                )
-                            }
-                            input.use { stream ->
+                            body.byteStream().use { stream ->
                                 while (true) {
                                     currentCoroutineContext().ensureActive()
                                     val count = try {
                                         stream.read(buffer)
-                                    } catch (e: java.io.IOException) {
+                                    } catch (e: IOException) {
+                                        currentCoroutineContext().ensureActive()
                                         debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
                                             "phase" to "http_io_error", "requestId" to requestId,
-                                            "url" to CatalogDebug.sanitizeUrl(conn.url.toString()),
+                                            "url" to CatalogDebug.sanitizeUrl(finalUrl),
                                             "exception" to CatalogDebug.describeThrowable(e),
                                         ))
                                         return@withContext CatalogResult.Failure(
@@ -286,7 +314,9 @@ class CatalogHttpClient(
                                     }
                                     if (count < 0) break
                                     received += count
-                                    if (received > maxBytes) return@withContext CatalogResult.Failure(CatalogError.SizeExceeded(maxBytes))
+                                    if (received > maxBytes) {
+                                        return@withContext CatalogResult.Failure(CatalogError.SizeExceeded(maxBytes))
+                                    }
                                     out.write(buffer, 0, count)
                                     digest?.update(buffer, 0, count)
                                     if (received - lastReported >= PROGRESS_INTERVAL_BYTES) {
@@ -301,11 +331,22 @@ class CatalogHttpClient(
                         if (expectedSha256 != null && sha256 != expectedSha256) {
                             return@withContext CatalogResult.Failure(CatalogError.Network("hash mismatch"))
                         }
-                        CatalogResult.Success(Downloaded(destination, received, conn.contentType, sha256))
-                    } catch (e: java.io.IOException) {
+                        CatalogResult.Success(
+                            Downloaded(
+                                file = destination,
+                                bytes = received,
+                                contentType = response.header("Content-Type"),
+                                sha256 = sha256,
+                            ),
+                        )
+                    } catch (c: CancellationException) {
+                        call.cancel()
+                        throw c
+                    } catch (e: IOException) {
                         CatalogResult.Failure(CatalogError.Io(e.message ?: "download write failed"))
                     } finally {
-                        conn.disconnect()
+                        cancelHandle?.dispose()
+                        response.close()
                     }
                 }
             }
@@ -321,13 +362,14 @@ class CatalogHttpClient(
         bodyContentType: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
         acceptClientErrorBody: Boolean = false,
-    ): CatalogResult<HttpURLConnection> {
+    ): CatalogResult<OpenResponse> {
         var current = url
         var currentMethod = method
         var currentBody = bodyBytes
         var currentContentType = bodyContentType
         val initialHost = runCatching { URI(url).host?.lowercase() }.getOrNull()
-        var opened: HttpURLConnection? = null
+        var activeCall: Call? = null
+        var openedResponse: okhttp3.Response? = null
         try {
             for (hop in 0..config.urlPolicy.maxRedirects) {
                 currentCoroutineContext().ensureActive()
@@ -339,42 +381,53 @@ class CatalogHttpClient(
                     ))
                     return CatalogResult.Failure(CatalogError.PolicyViolation(current))
                 }
-                val connection = URL(current).openConnection() as HttpURLConnection
-                opened = connection
-                connection.requestMethod = currentMethod
-                connection.instanceFollowRedirects = false
-                connection.connectTimeout = config.connectTimeoutMs
-                connection.readTimeout = config.readTimeoutMs
-                config.headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
+
+                val requestBuilder = Request.Builder().url(current)
+                config.headers.forEach { (name, value) -> requestBuilder.header(name, value) }
                 // Forward caller-supplied headers (e.g. session tokens/cookies) only to the initial host
                 // so a cross-host redirect cannot leak auth headers to a third-party CDN.
                 val currentHost = runCatching { URI(current).host?.lowercase() }.getOrNull()
                 if (extraHeaders.isNotEmpty() && initialHost != null && currentHost == initialHost) {
-                    extraHeaders.forEach { (name, value) -> connection.setRequestProperty(name, value) }
+                    extraHeaders.forEach { (name, value) -> requestBuilder.header(name, value) }
                 }
-                connection.setRequestProperty("User-Agent", config.userAgent)
-                connection.setRequestProperty("Accept", config.acceptHeader)
+                requestBuilder.header("User-Agent", config.userAgent)
+                requestBuilder.header("Accept", config.acceptHeader)
+
                 if (currentBody != null) {
-                    connection.doOutput = true
-                    if (!currentContentType.isNullOrBlank()) {
-                        connection.setRequestProperty("Content-Type", currentContentType)
-                    }
-                    connection.setFixedLengthStreamingMode(currentBody.size)
-                    connection.outputStream.use { out -> out.write(currentBody) }
+                    val mediaType = currentContentType?.takeIf(String::isNotBlank)?.toMediaTypeOrNull()
+                    requestBuilder.method(currentMethod, currentBody.toRequestBody(mediaType))
+                } else {
+                    requestBuilder.method(currentMethod, null)
                 }
-                val status = connection.responseCode
+
+                val call = okHttpClient.newCall(requestBuilder.build())
+                activeCall = call
+                val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                    if (cause is CancellationException) call.cancel()
+                }
+                val response = try {
+                    call.execute()
+                } finally {
+                    cancelHandle?.dispose()
+                }
+                openedResponse = response
+
+                val status = response.code
                 when {
                     status in 300..399 -> {
-                        val location = connection.getHeaderField("Location")
+                        val location = response.header("Location")
                         debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
                             "phase" to "http_redirect", "requestId" to requestId,
                             "status" to status,
                             "url" to CatalogDebug.sanitizeUrl(current),
                             "location" to CatalogDebug.sanitizeUrl(location),
                         ))
-                        connection.disconnect()
-                        opened = null
-                        if (location == null) return CatalogResult.Failure(CatalogError.Network("redirect missing Location", NetworkFailure.REDIRECT))
+                        response.close()
+                        openedResponse = null
+                        activeCall = null
+                        if (location == null) {
+                            return CatalogResult.Failure(CatalogError.Network("redirect missing Location", NetworkFailure.REDIRECT))
+                        }
                         current = URL(URL(current), location).toString()
                         if (status == 301 || status == 302 || status == 303) {
                             currentMethod = "GET"
@@ -383,26 +436,28 @@ class CatalogHttpClient(
                         }
                     }
                     acceptClientErrorBody && status in 400..499 && status != 429 -> {
-                        return CatalogResult.Success(connection)
+                        return CatalogResult.Success(OpenResponse(call, response, current))
                     }
                     status !in 200..299 -> {
-                        val bodyBytesRead = readErrorBodyBytes(connection)
+                        val bodyBytesRead = readErrorBodyBytes(response)
                         debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
                             "phase" to "http_status_error", "requestId" to requestId,
                             "status" to status,
                             "url" to CatalogDebug.sanitizeUrl(current),
                             "bodyBytes" to bodyBytesRead,
                         ))
-                        connection.disconnect()
-                        opened = null
+                        response.close()
+                        openedResponse = null
+                        activeCall = null
                         return CatalogResult.Failure(CatalogError.Http(status, bodyBytesRead))
                     }
-                    connection.contentLengthLong > maxBytes -> {
-                        connection.disconnect()
-                        opened = null
+                    (response.body?.contentLength() ?: -1L) > maxBytes -> {
+                        response.close()
+                        openedResponse = null
+                        activeCall = null
                         return CatalogResult.Failure(CatalogError.SizeExceeded(maxBytes))
                     }
-                    else -> return CatalogResult.Success(connection)
+                    else -> return CatalogResult.Success(OpenResponse(call, response, current))
                 }
             }
             debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
@@ -411,16 +466,25 @@ class CatalogHttpClient(
             return CatalogResult.Failure(CatalogError.Network("too many redirects", NetworkFailure.REDIRECT))
         } catch (c: CancellationException) {
             debug.log(CatalogDebug.Level.INFO, CatalogDebug.event("phase" to "http_cancel", "requestId" to requestId))
-            opened?.disconnect()
+            activeCall?.cancel()
+            openedResponse?.close()
             throw c
-        } catch (e: java.io.IOException) {
+        } catch (e: IOException) {
+            // If coroutine cancellation triggered call.cancel(), propagate CancellationException rather than Network error.
+            try {
+                currentCoroutineContext().ensureActive()
+            } catch (c: CancellationException) {
+                debug.log(CatalogDebug.Level.INFO, CatalogDebug.event("phase" to "http_cancel", "requestId" to requestId))
+                openedResponse?.close()
+                throw c
+            }
             debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
                 "phase" to "http_io_error", "requestId" to requestId,
                 "url" to CatalogDebug.sanitizeUrl(current),
                 "exception" to CatalogDebug.describeThrowable(e),
                 "stack" to CatalogDebug.stackTrace(e),
             ))
-            opened?.disconnect()
+            openedResponse?.close()
             return CatalogResult.Failure(CatalogError.Network(e.message ?: "network error", classifyNetworkFailure(e)))
         }
     }
@@ -431,8 +495,8 @@ class CatalogHttpClient(
      * hostile or secret-bearing provider error payload cannot leak through either
      * the typed error or any log line.
      */
-    private fun readErrorBodyBytes(connection: HttpURLConnection): Int {
-        val stream = connection.errorStream ?: return 0
+    private fun readErrorBodyBytes(response: okhttp3.Response): Int {
+        val stream = response.body?.byteStream() ?: return 0
         return try {
             stream.use { input ->
                 val buffer = ByteArray(minOf(MAX_ERROR_BODY_BYTES, 4 * 1024))
@@ -444,7 +508,7 @@ class CatalogHttpClient(
                 }
                 total
             }
-        } catch (_: java.io.IOException) {
+        } catch (_: IOException) {
             0
         }
     }
@@ -455,11 +519,19 @@ class CatalogHttpClient(
 
         /** Report download progress at most once per this many bytes. */
         const val PROGRESS_INTERVAL_BYTES = 128L * 1024
+
+        private val sharedBaseClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(false)
+                .build()
+        }
     }
 }
 
 /** Classifies an [java.io.IOException] into a UI-relevant transport failure category. */
-internal fun classifyNetworkFailure(e: java.io.IOException): NetworkFailure = when (e) {
+internal fun classifyNetworkFailure(e: IOException): NetworkFailure = when (e) {
     is SocketTimeoutException -> NetworkFailure.TIMEOUT
     is ConnectException,
     is UnknownHostException,

@@ -68,6 +68,7 @@ fun SettingsScreen(
     val hideFinished by prefs.hideFinished.collectAsState(initial = false)
     val sortRecent by prefs.sortRecent.collectAsState(initial = true)
     val providers by prefs.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
+    val catalogDohEnabled by prefs.catalogDohEnabled.collectAsState(initial = true)
     val libgenDisclaimer by prefs.libgenDisclaimer.collectAsState(initial = LibgenDisclaimer.NOT_ACCEPTED)
     val zlibrarySession by prefs.zlibrarySession.collectAsState(initial = ZLibrarySession.EMPTY)
     val zlibraryAuthClient = remember { ZLibraryAuthClient() }
@@ -340,6 +341,16 @@ fun SettingsScreen(
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                     }
+                    Spacer(Modifier.height(14.dp))
+                    SettingSectionTitle(stringResource(R.string.providers_network_section))
+                    SettingSwitch(
+                        title = stringResource(R.string.providers_doh_title),
+                        summary = stringResource(R.string.providers_doh_description),
+                        checked = catalogDohEnabled,
+                    ) { enabled ->
+                        scope.launch { prefs.setCatalogDohEnabled(enabled) }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                     Text(
                         stringResource(R.string.providers_pending_note),
                         style = MaterialTheme.typography.bodySmall,

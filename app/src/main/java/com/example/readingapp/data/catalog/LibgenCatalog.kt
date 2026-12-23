@@ -166,34 +166,22 @@ class LibgenCatalog internal constructor(
         for (pageScan in 0 until maxPagesToScan) {
             val path = currentPath ?: break
             currentCoroutineContext().ensureActive()
-            val responseWithMirror = fetchWithMirrorFailover(
+            val parsedWithMirror = fetchSearchPageWithMirrorFailover(
                 pathAndQuery = path,
                 maxBytes = MAX_HTML_BYTES,
                 requestId = requestId,
                 preferredMirror = activeMirror,
+                startedNanos = started,
             )
-            when (responseWithMirror) {
+            when (parsedWithMirror) {
                 is CatalogResult.Failure -> {
                     if (collected.isNotEmpty()) break
                     popularityHintsDeferred?.cancel()
-                    return@coroutineScope responseWithMirror
+                    return@coroutineScope parsedWithMirror
                 }
                 is CatalogResult.Success -> {
-                    val (mirror, response) = responseWithMirror.value
+                    val (mirror, parsed) = parsedWithMirror.value
                     activeMirror = mirror
-                    val html = response.body.toString(Charsets.UTF_8)
-                    val parsed = try {
-                        LibgenHtmlParser.parseSearchPage(html)
-                    } catch (e: LibgenHtmlParser.LibgenParseException) {
-                        if (collected.isNotEmpty()) break
-                        popularityHintsDeferred?.cancel()
-                        debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
-                            "phase" to "libgen_parse_error", "requestId" to requestId,
-                            "reason" to CatalogDebug.sanitizeMessage(e.message ?: "parse error"),
-                            "durationMs" to ((System.nanoTime() - started) / 1_000_000),
-                        ))
-                        return@coroutineScope CatalogResult.Failure(CatalogError.Parse(e.message ?: "invalid libgen search HTML"))
-                    }
 
                     val matching = if (langFilter == null) {
                         parsed.items
@@ -355,7 +343,7 @@ class LibgenCatalog internal constructor(
                         bestError = preferMoreInformativeError(bestError, downloaded.error)
                         val retryableDownload = (downloaded.error is CatalogError.Http && downloaded.error.status in 500..599) ||
                             (downloaded.error is CatalogError.Network && downloaded.error.failure != NetworkFailure.REDIRECT)
-                        if (retryableDownload && mirrorDownloadRetries == 0 && attempt < overloadRetryBackoffsMs.size) {
+                        if (retryableDownload && mirrorDownloadRetries < overloadRetryBackoffsMs.size && attempt < overloadRetryBackoffsMs.size) {
                             mirrorDownloadRetries++
                             delay(overloadRetryBackoffsMs[attempt])
                             continue
@@ -701,46 +689,87 @@ class LibgenCatalog internal constructor(
             .replace(Regex("[^a-z0-9]+"), " ")
             .trim()
 
-    private suspend fun fetchWithMirrorFailover(
+    private suspend fun fetchSearchPageWithMirrorFailover(
         pathAndQuery: String,
         maxBytes: Long,
         requestId: String,
         preferredMirror: String?,
-    ): CatalogResult<Pair<String, CatalogHttpClient.Response>> {
+        startedNanos: Long,
+    ): CatalogResult<Pair<String, LibgenHtmlParser.LibgenSearchPage>> {
         val mirrors = orderedMirrorsStartingWith(preferredMirror)
         var bestError: CatalogError? = null
+        val transientRetryMirrors = LinkedHashSet<String>()
 
-        for (mirror in mirrors) {
-            val maxSearchAttempts = if (overloadRetryBackoffsMs.isNotEmpty()) 2 else 1
-            for (attempt in 0 until maxSearchAttempts) {
-                currentCoroutineContext().ensureActive()
-                val url = "${mirror.trimEnd('/')}$pathAndQuery"
-                when (val result = http.get(url, maxBytes, requestId)) {
-                    is CatalogResult.Success -> {
-                        val preview = result.value.body.toString(Charsets.UTF_8)
-                        if (isServerOverloadHtml(preview)) {
-                            bestError = preferMoreInformativeError(bestError, CatalogError.Http(503, preview.length))
-                            if (attempt == 0 && overloadRetryBackoffsMs.isNotEmpty()) {
-                                delay(overloadRetryBackoffsMs[0])
-                                continue
-                            }
-                            break
+        suspend fun attemptMirror(mirror: String): CatalogResult<LibgenHtmlParser.LibgenSearchPage>? {
+            currentCoroutineContext().ensureActive()
+            val url = "${mirror.trimEnd('/')}$pathAndQuery"
+            return when (val result = http.get(url, maxBytes, requestId)) {
+                is CatalogResult.Success -> {
+                    val html = result.value.body.toString(Charsets.UTF_8)
+                    if (isServerOverloadHtml(html)) {
+                        bestError = preferMoreInformativeError(bestError, CatalogError.Http(503, html.length))
+                        transientRetryMirrors.add(mirror)
+                        null
+                    } else {
+                        try {
+                            val parsed = LibgenHtmlParser.parseSearchPage(html)
+                            rememberHealthyMirror(mirror)
+                            CatalogResult.Success(parsed)
+                        } catch (e: LibgenHtmlParser.LibgenParseException) {
+                            debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
+                                "phase" to "libgen_parse_error", "requestId" to requestId,
+                                "reason" to CatalogDebug.sanitizeMessage(e.message ?: "parse error"),
+                                "durationMs" to ((System.nanoTime() - startedNanos) / 1_000_000),
+                            ))
+                            bestError = preferMoreInformativeError(
+                                bestError,
+                                CatalogError.Parse(e.message ?: "invalid libgen search HTML"),
+                            )
+                            null
                         }
-                        rememberHealthyMirror(mirror)
-                        return CatalogResult.Success(mirror to result.value)
                     }
-                    is CatalogResult.Failure -> {
-                        bestError = preferMoreInformativeError(bestError, result.error)
-                        if (!shouldFailover(result.error)) return result
-                        break
+                }
+                is CatalogResult.Failure -> {
+                    bestError = preferMoreInformativeError(bestError, result.error)
+                    if (isTransientRetryableError(result.error)) {
+                        transientRetryMirrors.add(mirror)
                     }
+                    if (!shouldFailover(result.error)) result else null
                 }
             }
         }
+
+        // Pass 1: fast failover across every mirror so a healthy mirror answers without delay.
+        for (mirror in mirrors) {
+            when (val outcome = attemptMirror(mirror)) {
+                is CatalogResult.Success -> return CatalogResult.Success(mirror to outcome.value)
+                is CatalogResult.Failure -> return outcome
+                null -> Unit
+            }
+        }
+
+        // Pass 2: if all mirrors failed, retry only mirrors that returned a transient
+        // 5xx / timeout / MySQL overload once after a short backoff.
+        if (transientRetryMirrors.isNotEmpty() && overloadRetryBackoffsMs.isNotEmpty()) {
+            delay(overloadRetryBackoffsMs[0])
+            val retryList = transientRetryMirrors.toList()
+            for (mirror in retryList) {
+                when (val outcome = attemptMirror(mirror)) {
+                    is CatalogResult.Success -> return CatalogResult.Success(mirror to outcome.value)
+                    is CatalogResult.Failure -> return outcome
+                    null -> Unit
+                }
+            }
+        }
+
         return CatalogResult.Failure(
             bestError ?: CatalogError.Network("no reachable LibGen mirror", NetworkFailure.CONNECTION),
         )
     }
+
+    private fun isTransientRetryableError(error: CatalogError): Boolean =
+        (error is CatalogError.Http && error.status in 500..599) ||
+            (error is CatalogError.Network && error.failure == NetworkFailure.TIMEOUT)
 
     /**
      * Prevents dead fallback mirrors (e.g. DNS-failing hosts) from overwriting a
@@ -786,7 +815,7 @@ class LibgenCatalog internal constructor(
 
     private fun shouldFailover(error: CatalogError): Boolean = when (error) {
         is CatalogError.Network -> true
-        is CatalogError.Http -> error.status in 500..599
+        is CatalogError.Http -> error.status in 500..599 || error.status == 403 || error.status == 429
         else -> false
     }
 
@@ -941,9 +970,8 @@ class LibgenCatalog internal constructor(
         val DEFAULT_MIRRORS: List<String> = listOf(
             "https://libgen.vg",
             "https://libgen.li",
-            "https://libgen.gs",
-            "https://libgen.la",
             "https://libgen.bz",
+            "https://libgen.la",
         )
 
         /**
@@ -956,9 +984,8 @@ class LibgenCatalog internal constructor(
             allowedHosts = setOf(
                 "libgen.vg",
                 "libgen.li",
-                "libgen.gs",
-                "libgen.la",
                 "libgen.bz",
+                "libgen.la",
                 "booksdl.lc",
                 "booksdl.org",
                 "booksdl.bz",
@@ -970,9 +997,8 @@ class LibgenCatalog internal constructor(
                 ".booksdl.bz",
                 ".libgen.vg",
                 ".libgen.li",
-                ".libgen.gs",
-                ".libgen.la",
                 ".libgen.bz",
+                ".libgen.la",
             ),
             allowedPorts = setOf(443),
             maxRedirects = 5,

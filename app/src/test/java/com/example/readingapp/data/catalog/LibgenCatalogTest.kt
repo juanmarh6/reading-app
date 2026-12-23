@@ -802,6 +802,143 @@ class LibgenCatalogTest {
         }
     }
 
+    @Test
+    fun `default mirror list excludes dead libgen gs domain`() {
+        assertTrue(LibgenCatalog.DEFAULT_MIRRORS.contains("https://libgen.vg"))
+        assertTrue(LibgenCatalog.DEFAULT_MIRRORS.contains("https://libgen.li"))
+        assertTrue(LibgenCatalog.DEFAULT_MIRRORS.contains("https://libgen.bz"))
+        assertTrue(LibgenCatalog.DEFAULT_MIRRORS.contains("https://libgen.la"))
+        assertTrue("Dead libgen.gs mirror must be removed", LibgenCatalog.DEFAULT_MIRRORS.none { it.contains("libgen.gs") })
+    }
+
+    @Test
+    fun `search fails over when primary mirror returns challenge or broken HTML instead of aborting with Parse`() = runBlocking {
+        val badHits = AtomicInteger(0)
+        val healthyHits = AtomicInteger(0)
+        withLocalServer({ _ ->
+            badHits.incrementAndGet()
+            HttpReply(
+                status = 200,
+                body = "<html><head><title>Just a moment...</title></head><body>cf-browser-verification</body></html>".toByteArray(Charsets.UTF_8),
+                headers = listOf("Content-Type" to "text/html; charset=utf-8"),
+            )
+        }) { challengeUrl ->
+            withLocalServer({ _ ->
+                healthyHits.incrementAndGet()
+                val html = """
+                    <html><head><title>Library Genesis</title></head><body>
+                    <table id="tablelibgen">
+                      <tr><th>ID</th><th>A</th><th>P</th><th>Y</th><th>L</th><th>Pg</th><th>S</th><th>E</th><th>M</th></tr>
+                      <tr>
+                        <td><a href="edition.php?id=301">Recovered Book</a></td>
+                        <td>Author</td><td>Pub</td><td>2024</td><td>Spanish</td><td>250</td>
+                        <td><a href="/file.php?id=3001">1 MB</a></td><td>epub</td>
+                        <td><a href="/ads.php?md5=5f4bd0b00db4564bdbc63740d7ab9092">1</a></td>
+                      </tr>
+                    </table></body></html>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                HttpReply(200, html, listOf("Content-Type" to "text/html; charset=utf-8"))
+            }) { healthyUrl ->
+                val catalog = LibgenCatalog(
+                    http = localHttpClient(),
+                    downloadDir = folder.newFolder("dl-parse-failover"),
+                    disclaimerAccepted = { true },
+                    mirrorBaseUrls = listOf(challengeUrl, healthyUrl),
+                    debug = silentSink,
+                    enricher = null,
+                )
+
+                val query = CatalogSearchQuery(CatalogSearchField.TITLE, "Recovered", CatalogSearchValue.Text("Recovered"))
+                val res = catalog.search(query, null, "req-pf") as CatalogResult.Success
+                assertEquals(listOf("3001"), res.value.works.map { it.id })
+                assertEquals(1, badHits.get())
+                assertEquals(1, healthyHits.get())
+            }
+        }
+    }
+
+    @Test
+    fun `search retries transient HTTP 503 on sole reachable mirror after fallback mirrors fail`() = runBlocking {
+        val primaryHits = AtomicInteger(0)
+        val deadPort = ServerSocket(0).use { it.localPort }
+        withLocalServer({ _ ->
+            if (primaryHits.incrementAndGet() == 1) {
+                HttpReply(503, "busy".toByteArray(Charsets.UTF_8))
+            } else {
+                val html = """
+                    <html><head><title>Library Genesis</title></head><body>
+                    <table id="tablelibgen">
+                      <tr><th>ID</th><th>A</th><th>P</th><th>Y</th><th>L</th><th>Pg</th><th>S</th><th>E</th><th>M</th></tr>
+                      <tr>
+                        <td><a href="edition.php?id=401">Retry Success Book</a></td>
+                        <td>Author</td><td>Pub</td><td>2024</td><td>Spanish</td><td>300</td>
+                        <td><a href="/file.php?id=4001">1 MB</a></td><td>epub</td>
+                        <td><a href="/ads.php?md5=5f4bd0b00db4564bdbc63740d7ab9092">1</a></td>
+                      </tr>
+                    </table></body></html>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                HttpReply(200, html, listOf("Content-Type" to "text/html; charset=utf-8"))
+            }
+        }) { primaryUrl ->
+            val catalog = LibgenCatalog(
+                http = localHttpClient(),
+                downloadDir = folder.newFolder("dl-search-retry"),
+                disclaimerAccepted = { true },
+                mirrorBaseUrls = listOf(primaryUrl, "http://127.0.0.1:$deadPort"),
+                debug = silentSink,
+                enricher = null,
+                overloadRetryBackoffsMs = longArrayOf(0L),
+            )
+
+            val query = CatalogSearchQuery(CatalogSearchField.TITLE, "Retry", CatalogSearchValue.Text("Retry"))
+            val res = catalog.search(query, null, "req-sr") as CatalogResult.Success
+            assertEquals(listOf("4001"), res.value.works.map { it.id })
+            assertEquals(2, primaryHits.get())
+        }
+    }
+
+    @Test
+    fun `search fails over on HTTP 403 WAF block to healthy mirror`() = runBlocking {
+        val blockedHits = AtomicInteger(0)
+        val healthyHits = AtomicInteger(0)
+        withLocalServer({ _ ->
+            blockedHits.incrementAndGet()
+            HttpReply(403, "Forbidden".toByteArray(Charsets.UTF_8))
+        }) { wafUrl ->
+            withLocalServer({ _ ->
+                healthyHits.incrementAndGet()
+                val html = """
+                    <html><head><title>Library Genesis</title></head><body>
+                    <table id="tablelibgen">
+                      <tr><th>ID</th><th>A</th><th>P</th><th>Y</th><th>L</th><th>Pg</th><th>S</th><th>E</th><th>M</th></tr>
+                      <tr>
+                        <td><a href="edition.php?id=501">WAF Bypassed Book</a></td>
+                        <td>Author</td><td>Pub</td><td>2024</td><td>Spanish</td><td>320</td>
+                        <td><a href="/file.php?id=5001">1 MB</a></td><td>epub</td>
+                        <td><a href="/ads.php?md5=5f4bd0b00db4564bdbc63740d7ab9092">1</a></td>
+                      </tr>
+                    </table></body></html>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                HttpReply(200, html, listOf("Content-Type" to "text/html; charset=utf-8"))
+            }) { healthyUrl ->
+                val catalog = LibgenCatalog(
+                    http = localHttpClient(),
+                    downloadDir = folder.newFolder("dl-403-failover"),
+                    disclaimerAccepted = { true },
+                    mirrorBaseUrls = listOf(wafUrl, healthyUrl),
+                    debug = silentSink,
+                    enricher = null,
+                )
+
+                val query = CatalogSearchQuery(CatalogSearchField.TITLE, "WAF", CatalogSearchValue.Text("WAF"))
+                val res = catalog.search(query, null, "req-403") as CatalogResult.Success
+                assertEquals(listOf("5001"), res.value.works.map { it.id })
+                assertEquals(1, blockedHits.get())
+                assertEquals(1, healthyHits.get())
+            }
+        }
+    }
+
     private data class HttpReply(
         val status: Int,
         val body: ByteArray,

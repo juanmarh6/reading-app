@@ -64,6 +64,7 @@ import com.example.readingapp.data.catalog.CatalogProviderRegistry
 import com.example.readingapp.data.catalog.CatalogRepository
 import com.example.readingapp.data.catalog.CatalogResult
 import com.example.readingapp.data.catalog.CatalogSearchField
+import com.example.readingapp.data.catalog.CatalogDohDns
 import com.example.readingapp.data.catalog.CatalogSearchQuery
 import com.example.readingapp.data.catalog.CatalogSource
 import com.example.readingapp.data.catalog.CatalogSourceId
@@ -317,10 +318,12 @@ private fun AppRoot(
     val providerSelection by preferences.catalogProviders.collectAsState(initial = CatalogProviderRegistry.decode(null))
     val libgenDisclaimer by preferences.libgenDisclaimer.collectAsState(initial = LibgenDisclaimer.NOT_ACCEPTED)
     val zlibrarySession by preferences.zlibrarySession.collectAsState(initial = ZLibrarySession.EMPTY)
+    val catalogDohEnabled by preferences.catalogDohEnabled.collectAsState(initial = true)
     val zlibraryReady = zlibrarySession.isAuthenticated
     SideEffect {
         catalogVm.setLibgenAccepted(libgenDisclaimer.isAccepted)
         catalogVm.setZLibrarySession(zlibrarySession)
+        CatalogDohDns.setGlobalEnabled(catalogDohEnabled)
     }
     var settingsInitialSection by rememberSaveable { mutableStateOf<String?>(null) }
     val service = remember(context) { OpenLibraryMetadata(context) }

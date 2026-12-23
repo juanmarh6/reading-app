@@ -580,4 +580,7 @@
     <string name="download_phase_failed_provider">Proveedor o enlace no disponible</string>
     <string name="catalog_error_server_busy">Este servidor está saturado ahora mismo. Reintenta en unos segundos o prueba otro proveedor.</string>
     <string name="catalog_try_other_provider">Probar en %1$s</string>
+    <string name="providers_network_section">Conexión</string>
+    <string name="providers_doh_title">DNS cifrado (DoH)</string>
+    <string name="providers_doh_description">Resuelve los mirrors de catálogos mediante Cloudflare y Google (DoH) para evitar bloqueos DNS del operador.</string>
 </resources>
