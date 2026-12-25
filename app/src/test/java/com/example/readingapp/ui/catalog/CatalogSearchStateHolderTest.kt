@@ -334,6 +334,204 @@ class CatalogSearchStateHolderTest {
         assertFalse(holder.state.value.loading)
     }
 
+    @Test fun orderProvidersPlacesZLibraryFirstUnlessOutOfQuota() {
+        val mixed = listOf(
+            CatalogSourceId.INTERNET_ARCHIVE,
+            CatalogSourceId.GUTENBERG,
+            CatalogSourceId.LIBGEN,
+            CatalogSourceId.ZLIBRARY,
+            CatalogSourceId.STANDARD_EBOOKS,
+        )
+
+        assertEquals(
+            listOf(
+                CatalogSourceId.ZLIBRARY,
+                CatalogSourceId.LIBGEN,
+                CatalogSourceId.STANDARD_EBOOKS,
+                CatalogSourceId.GUTENBERG,
+                CatalogSourceId.INTERNET_ARCHIVE,
+            ),
+            orderProvidersForMultiSearch(mixed, zlibraryQuotaExhausted = false),
+        )
+
+        assertEquals(
+            listOf(
+                CatalogSourceId.LIBGEN,
+                CatalogSourceId.STANDARD_EBOOKS,
+                CatalogSourceId.GUTENBERG,
+                CatalogSourceId.INTERNET_ARCHIVE,
+                CatalogSourceId.ZLIBRARY,
+            ),
+            orderProvidersForMultiSearch(mixed, zlibraryQuotaExhausted = true),
+        )
+    }
+
+    @Test fun multiProviderStreamsFastProviderImmediatelyWhileSlowLoads() {
+        val zlibGate = CompletableDeferred<CatalogResult<CatalogPageResult>>()
+        val libgenGate = CompletableDeferred<CatalogResult<CatalogPageResult>>()
+        val repo = MultiFakeRepo(
+            handlers = mapOf(
+                CatalogSourceId.ZLIBRARY to { _, _ -> zlibGate.await() },
+                CatalogSourceId.LIBGEN to { _, _ -> libgenGate.await() },
+            ),
+        )
+        val holder = CatalogSearchStateHolder(
+            repository = repo,
+            scope = testScope(),
+            sourceId = CatalogSourceId.ZLIBRARY,
+            initialSearchAll = true,
+            initialMultiSearchSources = listOf(CatalogSourceId.ZLIBRARY, CatalogSourceId.LIBGEN),
+        )
+
+        holder.submit("dune")
+        assertTrue(holder.state.value.searchAllProviders)
+        assertTrue(holder.state.value.loading)
+        assertEquals(2, holder.state.value.providerSections.size)
+        assertTrue(holder.state.value.providerSections.all { it.loading })
+
+        // Z-Library finishes first while LibGen is still in flight.
+        zlibGate.complete(
+            CatalogResult.Success(
+                CatalogPageResult(
+                    works = listOf(CatalogWork(CatalogSourceId.ZLIBRARY, "z1", "Dune (Z-Lib)", emptyList())),
+                    nextPage = CatalogPage("z-p2"),
+                ),
+            ),
+        )
+        val midState = holder.state.value
+        assertTrue("top-level loading stays true until all providers finish", midState.loading)
+        assertFalse(midState.providerSections[0].loading)
+        assertEquals(listOf("Dune (Z-Lib)"), midState.providerSections[0].works.map { it.title })
+        assertTrue(midState.providerSections[1].loading)
+
+        // LibGen finishes next.
+        libgenGate.complete(
+            CatalogResult.Success(
+                CatalogPageResult(
+                    works = listOf(CatalogWork(CatalogSourceId.LIBGEN, "l1", "Dune (LibGen)", emptyList())),
+                    nextPage = null,
+                ),
+            ),
+        )
+        val doneState = holder.state.value
+        assertFalse(doneState.loading)
+        assertFalse(doneState.providerSections[1].loading)
+        assertEquals(listOf("Dune (LibGen)"), doneState.providerSections[1].works.map { it.title })
+    }
+
+    @Test fun multiProviderIsolatesFailureAndRetriesSingleProviderOnly() {
+        var libgenAttempts = 0
+        var zlibAttempts = 0
+        val repo = MultiFakeRepo(
+            handlers = mapOf(
+                CatalogSourceId.ZLIBRARY to { _, _ ->
+                    zlibAttempts++
+                    CatalogResult.Success(
+                        CatalogPageResult(listOf(CatalogWork(CatalogSourceId.ZLIBRARY, "z1", "Quijote", emptyList())), null),
+                    )
+                },
+                CatalogSourceId.LIBGEN to { _, _ ->
+                    libgenAttempts++
+                    if (libgenAttempts == 1) {
+                        CatalogResult.Failure(CatalogError.Network("timeout", NetworkFailure.TIMEOUT))
+                    } else {
+                        CatalogResult.Success(
+                            CatalogPageResult(listOf(CatalogWork(CatalogSourceId.LIBGEN, "l1", "Quijote LG", emptyList())), null),
+                        )
+                    }
+                },
+            ),
+        )
+        val holder = CatalogSearchStateHolder(
+            repository = repo,
+            scope = testScope(),
+            sourceId = CatalogSourceId.ZLIBRARY,
+            initialSearchAll = true,
+            initialMultiSearchSources = listOf(CatalogSourceId.ZLIBRARY, CatalogSourceId.LIBGEN),
+        )
+
+        holder.submit("quijote")
+        assertEquals(1, zlibAttempts)
+        assertEquals(1, libgenAttempts)
+        assertEquals(listOf("Quijote"), holder.state.value.providerSections[0].works.map { it.title })
+        assertEquals(CatalogErrorKind.TIMEOUT, holder.state.value.providerSections[1].errorKind)
+
+        holder.retryProvider(CatalogSourceId.LIBGEN)
+        assertEquals("healthy provider must not be re-fetched", 1, zlibAttempts)
+        assertEquals(2, libgenAttempts)
+        assertNull(holder.state.value.providerSections[1].errorKind)
+        assertEquals(listOf("Quijote LG"), holder.state.value.providerSections[1].works.map { it.title })
+    }
+
+    @Test fun multiProviderDrillDownReusesCachedResultsAndQuotaReorderUpdatesSections() {
+        var zlibHits = 0
+        var libgenHits = 0
+        val repo = MultiFakeRepo(
+            handlers = mapOf(
+                CatalogSourceId.ZLIBRARY to { _, _ ->
+                    zlibHits++
+                    CatalogResult.Success(
+                        CatalogPageResult(
+                            listOf(CatalogWork(CatalogSourceId.ZLIBRARY, "z1", "Z Book", emptyList())),
+                            CatalogPage("z-next"),
+                        ),
+                    )
+                },
+                CatalogSourceId.LIBGEN to { _, _ ->
+                    libgenHits++
+                    CatalogResult.Success(
+                        CatalogPageResult(
+                            listOf(CatalogWork(CatalogSourceId.LIBGEN, "l1", "LG Book", emptyList())),
+                            CatalogPage("lg-next"),
+                        ),
+                    )
+                },
+            ),
+        )
+        val holder = CatalogSearchStateHolder(
+            repository = repo,
+            scope = testScope(),
+            sourceId = CatalogSourceId.ZLIBRARY,
+            initialSearchAll = true,
+            initialMultiSearchSources = listOf(CatalogSourceId.ZLIBRARY, CatalogSourceId.LIBGEN),
+        )
+
+        holder.submit("book")
+        assertEquals(listOf(CatalogSourceId.ZLIBRARY, CatalogSourceId.LIBGEN), holder.state.value.providerSections.map { it.sourceId })
+
+        // Quota exhausted -> updateMultiSearchSources reorders sections immediately with zero extra calls.
+        holder.updateMultiSearchSources(listOf(CatalogSourceId.LIBGEN, CatalogSourceId.ZLIBRARY))
+        assertEquals(listOf(CatalogSourceId.LIBGEN, CatalogSourceId.ZLIBRARY), holder.state.value.providerSections.map { it.sourceId })
+        assertEquals(1, zlibHits)
+        assertEquals(1, libgenHits)
+
+        // Drilling down into LibGen reuses cached works + nextPage with zero extra calls.
+        holder.selectSource(CatalogSourceId.LIBGEN)
+        assertFalse(holder.state.value.searchAllProviders)
+        assertEquals(CatalogSourceId.LIBGEN, holder.state.value.selectedSourceId)
+        assertEquals(listOf("LG Book"), holder.state.value.works.map { it.title })
+        assertEquals(CatalogPage("lg-next"), holder.state.value.nextPage)
+        assertEquals("drill-down must reuse cached results", 1, libgenHits)
+    }
+
+    private class MultiFakeRepo(
+        private val handlers: Map<CatalogSourceId, suspend (CatalogSearchQuery, String?) -> CatalogResult<CatalogPageResult>>,
+        private val fieldsBySource: Map<CatalogSourceId, Set<CatalogSearchField>> = emptyMap(),
+    ) : CatalogRepository {
+        override fun sources(): List<CatalogSource> = handlers.keys.map { CatalogSource(it, it.value) }
+        override fun capabilities(sourceId: CatalogSourceId): CatalogCapabilities = CatalogCapabilities(
+            search = true,
+            searchFields = CatalogSearchCapabilities(fieldsBySource[sourceId] ?: setOf(CatalogSearchField.ALL, CatalogSearchField.TITLE)),
+        )
+        override suspend fun search(sourceId: CatalogSourceId, query: CatalogSearchQuery, page: CatalogPage?, requestId: String): CatalogResult<CatalogPageResult> =
+            handlers[sourceId]?.invoke(query, page?.token)
+                ?: CatalogResult.Failure(CatalogError.Unsupported("search", sourceId))
+        override suspend fun resolveWork(sourceId: CatalogSourceId, workId: String, requestId: String) =
+            CatalogResult.Success(CatalogWorkDetail(CatalogWork(sourceId, workId, workId, emptyList()), emptyList()))
+        override suspend fun acquire(sourceId: CatalogSourceId, location: CatalogLocation, onProgress: (Long, Long?) -> Unit) =
+            CatalogResult.Success(AcquiredFile(File("x"), "epub", 0, null))
+    }
+
     private class RecordingSink : CatalogDebug.Sink {
         val events = mutableListOf<String>()
         override fun log(level: CatalogDebug.Level, event: String) { events += event }

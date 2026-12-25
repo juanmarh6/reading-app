@@ -583,4 +583,9 @@
     <string name="providers_network_section">Conexión</string>
     <string name="providers_doh_title">DNS cifrado (DoH)</string>
     <string name="providers_doh_description">Resuelve los mirrors de catálogos mediante Cloudflare y Google (DoH) para evitar bloqueos DNS del operador.</string>
+    <string name="catalog_source_all">Todos</string>
+    <string name="catalog_section_see_all">Ver todos</string>
+    <string name="catalog_section_searching">Buscando en %1$s…</string>
+    <string name="catalog_section_empty_providers">Sin resultados en: %1$s</string>
+    <string name="catalog_zlibrary_no_quota_badge">Sin cuota hoy</string>
 </resources>

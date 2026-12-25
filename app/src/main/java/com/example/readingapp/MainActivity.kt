@@ -87,6 +87,7 @@ import com.example.readingapp.data.recommendations.SubjectNormalizer
 import com.example.readingapp.ui.catalog.CatalogDownloadManager
 import com.example.readingapp.ui.catalog.CatalogSearchStateHolder
 import com.example.readingapp.ui.catalog.DiscoverScreen
+import com.example.readingapp.ui.catalog.orderProvidersForMultiSearch
 import com.example.readingapp.ui.catalog.GlobalDownloadStatusBar
 import com.example.readingapp.ui.catalog.RecommendedBookDownloadScreen
 import com.example.readingapp.ui.catalog.recommendationCatalogQuery
@@ -168,6 +169,7 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
     private val metadataService = OpenLibraryMetadata(appContext)
     private val libgenAccepted = AtomicBoolean(false)
     private val zlibrarySession = AtomicReference(ZLibrarySession.EMPTY)
+    private val enabledProviders = AtomicReference(CatalogProviderRegistry.defaults())
     private val zlibraryAuthClient by lazy { ZLibraryAuthClient() }
 
     val catalogRepository: CatalogRepository = LazyCatalogRepository {
@@ -201,8 +203,21 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     val discoverSearchHolder: CatalogSearchStateHolder by lazy {
-        val initialSource = when {
-            zlibrarySession.get().isAuthenticated -> CatalogSourceId.ZLIBRARY
+        val session = zlibrarySession.get()
+        val quotaExhausted = session.downloadsRemaining == 0
+        val desired = enabledProviders.get()
+        val ready = catalogRepository.sources()
+            .map { it.id }
+            .filter { id ->
+                id in desired && when (id) {
+                    CatalogSourceId.LIBGEN -> libgenAccepted.get()
+                    CatalogSourceId.ZLIBRARY -> session.isAuthenticated
+                    else -> true
+                }
+            }
+        val orderedReady = orderProvidersForMultiSearch(ready, quotaExhausted)
+        val initialSource = orderedReady.firstOrNull() ?: when {
+            session.isAuthenticated && !quotaExhausted -> CatalogSourceId.ZLIBRARY
             libgenAccepted.get() -> CatalogSourceId.LIBGEN
             else -> CatalogSourceId.INTERNET_ARCHIVE
         }
@@ -211,6 +226,8 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
             scope = viewModelScope,
             sourceId = initialSource,
             initialLanguage = "es",
+            initialSearchAll = orderedReady.size > 1,
+            initialMultiSearchSources = orderedReady,
         )
     }
 
@@ -272,6 +289,10 @@ class AppCatalogViewModel(application: Application) : AndroidViewModel(applicati
     fun setZLibrarySession(session: ZLibrarySession) {
         zlibrarySession.set(session)
     }
+
+    fun setEnabledProviders(providers: Set<CatalogSourceId>) {
+        enabledProviders.set(providers)
+    }
 }
 
 private enum class Destination { HOME, LIBRARY, DISCOVER, SETTINGS }
@@ -320,9 +341,11 @@ private fun AppRoot(
     val zlibrarySession by preferences.zlibrarySession.collectAsState(initial = ZLibrarySession.EMPTY)
     val catalogDohEnabled by preferences.catalogDohEnabled.collectAsState(initial = true)
     val zlibraryReady = zlibrarySession.isAuthenticated
+    val zlibraryQuotaExhausted = zlibrarySession.downloadsRemaining == 0
     SideEffect {
         catalogVm.setLibgenAccepted(libgenDisclaimer.isAccepted)
         catalogVm.setZLibrarySession(zlibrarySession)
+        catalogVm.setEnabledProviders(providerSelection.desired)
         CatalogDohDns.setGlobalEnabled(catalogDohEnabled)
     }
     var settingsInitialSection by rememberSaveable { mutableStateOf<String?>(null) }
@@ -556,6 +579,7 @@ private fun AppRoot(
                             }
                         },
                         zlibraryAuthenticated = zlibraryReady,
+                        zlibraryQuotaExhausted = zlibraryQuotaExhausted,
                         onOpenProviderSettings = {
                             settingsInitialSection = "providers"
                             destination = Destination.SETTINGS

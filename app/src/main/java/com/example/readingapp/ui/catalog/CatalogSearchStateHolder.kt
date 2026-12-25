@@ -12,7 +12,6 @@ import com.example.readingapp.data.catalog.CatalogSearchFieldError
 import com.example.readingapp.data.catalog.CatalogSearchNormalization
 import com.example.readingapp.data.catalog.CatalogSearchQuery
 import com.example.readingapp.data.catalog.CatalogSearchValidation
-import com.example.readingapp.data.catalog.CatalogSearchValue
 import com.example.readingapp.data.catalog.CatalogSourceId
 import com.example.readingapp.data.catalog.CatalogWork
 import com.example.readingapp.data.catalog.kind
@@ -26,16 +25,56 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
+ * Per-provider state slice rendered inside multi-provider ("Todos") search mode.
+ * Each section resolves independently so fast providers render immediately while
+ * slower or failing providers never block the rest of the screen.
+ */
+data class ProviderSearchSection(
+    val sourceId: CatalogSourceId,
+    val works: List<CatalogWork> = emptyList(),
+    val nextPage: CatalogPage? = null,
+    val loading: Boolean = false,
+    val errorKind: CatalogErrorKind? = null,
+    val unsupportedField: Boolean = false,
+)
+
+/**
+ * Deterministic priority ordering for multi-provider search and provider chips:
+ * Z-Library is always first unless its daily download quota is exhausted
+ * (`downloadsRemaining == 0`), in which case it moves behind LibGen and the
+ * open catalogs so immediately downloadable providers stay on top.
+ */
+fun orderProvidersForMultiSearch(
+    sourceIds: List<CatalogSourceId>,
+    zlibraryQuotaExhausted: Boolean,
+): List<CatalogSourceId> {
+    val distinct = sourceIds.distinct()
+    fun priority(id: CatalogSourceId): Int = when (id) {
+        CatalogSourceId.ZLIBRARY -> if (zlibraryQuotaExhausted) 50 else 0
+        CatalogSourceId.LIBGEN -> 10
+        CatalogSourceId.STANDARD_EBOOKS -> 20
+        CatalogSourceId.GUTENBERG -> 30
+        CatalogSourceId.INTERNET_ARCHIVE -> 40
+        else -> 45
+    }
+    return distinct.sortedWith(compareBy<CatalogSourceId> { priority(it) }.thenBy { distinct.indexOf(it) })
+}
+
+/**
  * Immutable snapshot of the discovery search state rendered by [DiscoverScreen].
  *
  * [selectedField] is the criterion the user picked, [supportedFields] the fields
- * the selected provider actually honors, and [activeQuery] the validated query
- * that produced the current results (null before a successful submission and
- * after any criteria change). [submittedQuery] keeps the user's display input
- * verbatim while [activeQuery] carries the canonical value sent to the provider.
+ * the selected provider (or union of ready providers in multi-search mode)
+ * actually honors, and [activeQuery] the validated query that produced the
+ * current results (null before a successful submission and after any criteria
+ * change). [submittedQuery] keeps the user's display input verbatim while
+ * [activeQuery] carries the canonical value sent to the provider.
  */
 data class CatalogSearchUiState(
     val selectedSourceId: CatalogSourceId = CatalogSourceId.INTERNET_ARCHIVE,
+    /** True when searching across all ready providers in parallel ("Todos" mode). */
+    val searchAllProviders: Boolean = false,
+    val providerSections: List<ProviderSearchSection> = emptyList(),
     val submittedQuery: String = "",
     val selectedField: CatalogSearchField = CatalogSearchField.ALL,
     val selectedLanguage: String? = null,
@@ -56,7 +95,8 @@ data class CatalogSearchUiState(
 )
 
 /**
- * Owns the single in-flight search job for one catalog source. Every submission
+ * Owns in-flight search jobs for either one catalog source or all ready sources
+ * in parallel ([CatalogSearchUiState.searchAllProviders]). Every submission
  * generates a fresh request id and cancels/supersedes prior work, so an old
  * completion can never overwrite a newer query or clear. [CatalogSearchUiState.loading]
  * is cleared on every success, failure, and cancellation; cancellation is never
@@ -77,32 +117,144 @@ class CatalogSearchStateHolder(
     sourceId: CatalogSourceId,
     private val debug: CatalogDebug.Sink = CatalogDebug.AndroidLogSink,
     initialLanguage: String? = null,
+    initialSearchAll: Boolean = false,
+    initialMultiSearchSources: List<CatalogSourceId> = emptyList(),
 ) {
     private var currentSourceId: CatalogSourceId = sourceId
+    private var multiSearchSources: List<CatalogSourceId> = initialMultiSearchSources.distinct()
     private var supportedFields: Set<CatalogSearchField> =
-        repository.capabilities(sourceId)?.searchFields?.supportedFields ?: emptySet()
+        computeSupportedFields(initialSearchAll, sourceId, multiSearchSources)
 
     private val _state = MutableStateFlow(
         CatalogSearchUiState(
             selectedSourceId = sourceId,
+            searchAllProviders = initialSearchAll,
             supportedFields = supportedFields,
             selectedLanguage = initialLanguage?.let(CatalogSearchNormalization::normalizeLanguage),
         ),
     )
     val state: StateFlow<CatalogSearchUiState> = _state.asStateFlow()
 
+    private var activeJob: Job? = null
+    private var latestRequestId: String? = null
+    private val providerRetryJobs = HashMap<CatalogSourceId, Job>()
+
+    private fun computeSupportedFields(
+        searchAll: Boolean,
+        singleSource: CatalogSourceId,
+        multiSources: List<CatalogSourceId>,
+    ): Set<CatalogSearchField> {
+        if (!searchAll) {
+            return repository.capabilities(singleSource)?.searchFields?.supportedFields ?: emptySet()
+        }
+        val targets = multiSources.ifEmpty { listOf(singleSource) }
+        val union = LinkedHashSet<CatalogSearchField>()
+        for (id in targets) {
+            repository.capabilities(id)?.searchFields?.supportedFields?.let(union::addAll)
+        }
+        return union
+    }
+
     /**
-     * Switches the active catalog provider, updating supported search criteria.
-     * If a valid search query is currently active and supported by the new provider,
-     * re-runs the search automatically against the new provider.
+     * Updates the ordered list of ready providers used in multi-provider ("Todos")
+     * mode. If multi-search results are already visible, reorders sections immediately
+     * (e.g. when Z-Library's daily quota runs out after a download) without forcing
+     * a redundant network reload.
+     */
+    fun updateMultiSearchSources(sourceIds: List<CatalogSourceId>) {
+        val cleaned = sourceIds.distinct()
+        if (cleaned == multiSearchSources) return
+        multiSearchSources = cleaned
+        val prev = _state.value
+        if (!prev.searchAllProviders) return
+        supportedFields = computeSupportedFields(true, currentSourceId, multiSearchSources)
+        val existingById = prev.providerSections.associateBy { it.sourceId }
+        val reorderedSections = if (prev.providerSections.isEmpty()) {
+            emptyList()
+        } else {
+            val ordered = multiSearchSources.mapNotNull { existingById[it] }
+            val extras = prev.providerSections.filter { sec -> multiSearchSources.none { it == sec.sourceId } }
+            ordered + extras
+        }
+        _state.update {
+            it.copy(
+                supportedFields = supportedFields,
+                providerSections = reorderedSections,
+                unsupportedField = if (it.selectedField in supportedFields) null else it.selectedField,
+            )
+        }
+    }
+
+    /**
+     * Switches to multi-provider ("Todos") search mode across [sourceIds].
+     * If a valid search query is currently active, runs it in parallel across all
+     * eligible providers right away.
+     */
+    fun selectAllSources(sourceIds: List<CatalogSourceId>, autoSearch: Boolean = true) {
+        val cleaned = sourceIds.distinct()
+        val prev = _state.value
+        if (prev.searchAllProviders && cleaned == multiSearchSources) return
+        val prior = prev.requestId
+        cancelActive()
+        multiSearchSources = cleaned
+        supportedFields = computeSupportedFields(true, currentSourceId, multiSearchSources)
+        val nextField = if (prev.selectedField in supportedFields) {
+            prev.selectedField
+        } else if (CatalogSearchField.ALL in supportedFields) {
+            CatalogSearchField.ALL
+        } else {
+            prev.selectedField
+        }
+        debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
+            "phase" to "state_source_changed",
+            "requestId" to (prior ?: "none"),
+            "provider" to "all",
+            "count" to multiSearchSources.size,
+        ))
+        val active = prev.activeQuery
+        _state.update {
+            it.copy(
+                searchAllProviders = true,
+                providerSections = emptyList(),
+                selectedField = nextField,
+                supportedFields = supportedFields,
+                works = emptyList(),
+                nextPage = null,
+                loading = false,
+                loadingMore = false,
+                errorKind = null,
+                pageError = false,
+                validationError = null,
+                unsupportedField = if (nextField in supportedFields) null else nextField,
+                requestId = null,
+            )
+        }
+        if (autoSearch && active != null && active.original.isNotBlank() && multiSearchSources.isNotEmpty()) {
+            val revalidated = CatalogSearchNormalization.normalize(nextField, active.original, prev.selectedLanguage)
+            if (revalidated is CatalogSearchValidation.Valid && revalidated.query.field in supportedFields) {
+                startMultiSearch(revalidated.query)
+            }
+        }
+    }
+
+    /**
+     * Switches to a single catalog provider, updating supported search criteria.
+     * When drilling down from multi-provider ("Todos") mode into a provider whose
+     * section already completed for the current query, reuses those results and
+     * continuation token immediately without issuing a duplicate search request.
      */
     fun selectSource(newSourceId: CatalogSourceId, autoSearch: Boolean = true) {
-        if (currentSourceId == newSourceId) return
-        val prior = _state.value.requestId
+        val prev = _state.value
+        if (!prev.searchAllProviders && currentSourceId == newSourceId) return
+        val prior = prev.requestId
+        val cachedSection = if (prev.searchAllProviders) {
+            prev.providerSections.firstOrNull { sec ->
+                sec.sourceId == newSourceId && !sec.loading && sec.errorKind == null && !sec.unsupportedField
+            }
+        } else null
         cancelActive()
         currentSourceId = newSourceId
-        supportedFields = repository.capabilities(newSourceId)?.searchFields?.supportedFields ?: emptySet()
-        val prev = _state.value
+        supportedFields = computeSupportedFields(false, newSourceId, multiSearchSources)
         val nextField = if (prev.selectedField in supportedFields) {
             prev.selectedField
         } else if (CatalogSearchField.ALL in supportedFields) {
@@ -116,9 +268,34 @@ class CatalogSearchStateHolder(
             "provider" to newSourceId.value,
         ))
         val active = prev.activeQuery
+        if (cachedSection != null && active != null && nextField == prev.selectedField && nextField in supportedFields) {
+            _state.update {
+                it.copy(
+                    selectedSourceId = newSourceId,
+                    searchAllProviders = false,
+                    providerSections = emptyList(),
+                    selectedField = nextField,
+                    supportedFields = supportedFields,
+                    submittedQuery = active.original,
+                    activeQuery = active,
+                    works = cachedSection.works,
+                    nextPage = cachedSection.nextPage,
+                    loading = false,
+                    loadingMore = false,
+                    errorKind = null,
+                    pageError = false,
+                    validationError = null,
+                    unsupportedField = null,
+                    requestId = null,
+                )
+            }
+            return
+        }
         _state.update {
             it.copy(
                 selectedSourceId = newSourceId,
+                searchAllProviders = false,
+                providerSections = emptyList(),
                 selectedField = nextField,
                 supportedFields = supportedFields,
                 works = emptyList(),
@@ -140,9 +317,6 @@ class CatalogSearchStateHolder(
         }
     }
 
-    private var activeJob: Job? = null
-    private var latestRequestId: String? = null
-
     /**
      * Validates [rawQuery] for the selected field, then either reports a typed
      * validation error, reports an unsupported criterion, or starts the search.
@@ -151,14 +325,17 @@ class CatalogSearchStateHolder(
      */
     fun submit(rawQuery: String) {
         val display = rawQuery.trim()
-        val field = _state.value.selectedField
+        val current = _state.value
+        val field = current.selectedField
         if (display.isBlank() && field.isTextLike()) { clear(); return }
-        when (val validation = CatalogSearchNormalization.normalize(field, display, _state.value.selectedLanguage)) {
+        when (val validation = CatalogSearchNormalization.normalize(field, display, current.selectedLanguage)) {
             is CatalogSearchValidation.Invalid -> rejectInvalid(validation.error)
             is CatalogSearchValidation.Valid -> {
                 val query = validation.query
                 if (!supportedFields.contains(query.field)) {
                     rejectUnsupported(query.field)
+                } else if (current.searchAllProviders && multiSearchSources.isNotEmpty()) {
+                    startMultiSearch(query)
                 } else {
                     startSearch(query)
                 }
@@ -180,7 +357,7 @@ class CatalogSearchStateHolder(
         debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
             "phase" to "state_field_changed",
             "requestId" to (prior ?: "none"),
-            "provider" to currentSourceId.value,
+            "provider" to if (_state.value.searchAllProviders) "all" else currentSourceId.value,
             "field" to field.name,
         ))
         _state.update {
@@ -189,6 +366,7 @@ class CatalogSearchStateHolder(
                 submittedQuery = "",
                 activeQuery = null,
                 works = emptyList(),
+                providerSections = emptyList(),
                 nextPage = null,
                 loading = false,
                 loadingMore = false,
@@ -219,19 +397,37 @@ class CatalogSearchStateHolder(
         val active = current.activeQuery
         if (active != null && supportedFields.contains(active.field)) {
             _state.update { it.copy(selectedLanguage = normalized) }
-            startSearch(active.copy(languageFilter = normalized))
+            val updatedQuery = active.copy(languageFilter = normalized)
+            if (current.searchAllProviders && multiSearchSources.isNotEmpty()) {
+                startMultiSearch(updatedQuery)
+            } else {
+                startSearch(updatedQuery)
+            }
         } else {
             _state.update { it.copy(selectedLanguage = normalized) }
         }
     }
 
     /**
-     * Retries the failed operation: a page-continuation failure re-requests the
-     * retained continuation (never page one), while an ordinary initial-search
-     * failure resubmits the retained structured query.
+     * Retries the failed operation: in single-provider mode a page-continuation
+     * failure re-requests the retained continuation while an initial failure
+     * resubmits the query; in multi-provider mode retries failed provider sections.
      */
     fun retry() {
         val current = _state.value
+        if (current.searchAllProviders) {
+            val failedSources = current.providerSections.filter { it.errorKind != null }.map { it.sourceId }
+            if (failedSources.isNotEmpty()) {
+                failedSources.forEach(::retryProvider)
+            } else {
+                current.activeQuery?.let { query ->
+                    if (supportedFields.contains(query.field) && multiSearchSources.isNotEmpty()) {
+                        startMultiSearch(query)
+                    }
+                }
+            }
+            return
+        }
         if (current.pageError) {
             loadMore()
             return
@@ -241,12 +437,31 @@ class CatalogSearchStateHolder(
         }
     }
 
+    /** Retries a single failed provider section in multi-provider mode without touching other sections. */
+    fun retryProvider(sourceId: CatalogSourceId) {
+        val current = _state.value
+        if (!current.searchAllProviders) return
+        val query = current.activeQuery ?: return
+        val requestId = latestRequestId ?: return
+        if (repository.capabilities(sourceId)?.searchFields?.supports(query.field) != true) return
+
+        providerRetryJobs.remove(sourceId)?.cancel()
+        updateSection(requestId, sourceId) {
+            it.copy(loading = true, errorKind = null, unsupportedField = false)
+        }
+        providerRetryJobs[sourceId] = scope.launch {
+            runProviderSearch(sourceId, query, requestId)
+        }
+    }
+
     fun clear() {
         val prior = _state.value.requestId
         cancelActive()
         debug.log(CatalogDebug.Level.INFO, CatalogDebug.event("phase" to "state_clear", "requestId" to (prior ?: "none")))
         _state.update {
             CatalogSearchUiState(
+                selectedSourceId = it.selectedSourceId,
+                searchAllProviders = it.searchAllProviders,
                 selectedField = it.selectedField,
                 selectedLanguage = it.selectedLanguage,
                 supportedFields = supportedFields,
@@ -280,6 +495,7 @@ class CatalogSearchStateHolder(
                     submittedQuery = "",
                     activeQuery = null,
                     works = emptyList(),
+                    providerSections = emptyList(),
                     nextPage = null,
                     loading = false,
                     loadingMore = false,
@@ -296,6 +512,7 @@ class CatalogSearchStateHolder(
 
     fun loadMore() {
         val current = _state.value
+        if (current.searchAllProviders) return
         val page = current.nextPage ?: return
         val query = current.activeQuery ?: return
         if (current.loading || current.loadingMore) return
@@ -318,7 +535,7 @@ class CatalogSearchStateHolder(
         cancelActive()
         debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
             "phase" to "state_invalid",
-            "provider" to currentSourceId.value,
+            "provider" to if (_state.value.searchAllProviders) "all" else currentSourceId.value,
             "field" to error.field.name,
             "reason" to error.reason,
         ))
@@ -327,6 +544,7 @@ class CatalogSearchStateHolder(
                 submittedQuery = "",
                 activeQuery = null,
                 works = emptyList(),
+                providerSections = emptyList(),
                 nextPage = null,
                 loading = false,
                 loadingMore = false,
@@ -343,7 +561,7 @@ class CatalogSearchStateHolder(
         cancelActive()
         debug.log(CatalogDebug.Level.WARN, CatalogDebug.event(
             "phase" to "state_unsupported_field",
-            "provider" to currentSourceId.value,
+            "provider" to if (_state.value.searchAllProviders) "all" else currentSourceId.value,
             "field" to field.name,
         ))
         _state.update {
@@ -351,6 +569,7 @@ class CatalogSearchStateHolder(
                 submittedQuery = "",
                 activeQuery = null,
                 works = emptyList(),
+                providerSections = emptyList(),
                 nextPage = null,
                 loading = false,
                 loadingMore = false,
@@ -365,8 +584,7 @@ class CatalogSearchStateHolder(
 
     private fun startSearch(query: CatalogSearchQuery) {
         val requestId = CatalogDebug.newRequestId()
-        activeJob?.cancel()
-        activeJob = null
+        cancelActive()
         latestRequestId = requestId
         debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
             "phase" to "state_submit",
@@ -381,6 +599,7 @@ class CatalogSearchStateHolder(
                 selectedField = query.field,
                 activeQuery = query,
                 works = emptyList(),
+                providerSections = emptyList(),
                 nextPage = null,
                 loading = true,
                 loadingMore = false,
@@ -394,9 +613,131 @@ class CatalogSearchStateHolder(
         activeJob = scope.launch { runSearch(query, null, requestId) }
     }
 
+    private fun startMultiSearch(query: CatalogSearchQuery) {
+        val targets = multiSearchSources.ifEmpty { listOf(currentSourceId) }
+        val requestId = CatalogDebug.newRequestId()
+        cancelActive()
+        latestRequestId = requestId
+        debug.log(CatalogDebug.Level.INFO, CatalogDebug.event(
+            "phase" to "state_submit_multi",
+            "requestId" to requestId,
+            "providers" to targets.joinToString(",") { it.value },
+            "field" to query.field.name,
+            "query" to CatalogDebug.sanitizeQuery(query.original),
+        ))
+
+        val initialSections = targets.map { id ->
+            val supportsField = repository.capabilities(id)?.searchFields?.supports(query.field) == true
+            ProviderSearchSection(
+                sourceId = id,
+                loading = supportsField,
+                unsupportedField = !supportsField,
+            )
+        }
+
+        _state.update {
+            it.copy(
+                searchAllProviders = true,
+                submittedQuery = query.original,
+                selectedField = query.field,
+                activeQuery = query,
+                works = emptyList(),
+                providerSections = initialSections,
+                nextPage = null,
+                loading = initialSections.any { sec -> sec.loading },
+                loadingMore = false,
+                errorKind = null,
+                pageError = false,
+                validationError = null,
+                unsupportedField = null,
+                requestId = requestId,
+            )
+        }
+
+        val eligible = initialSections.filter { it.loading }.map { it.sourceId }
+        if (eligible.isEmpty()) return
+
+        activeJob = scope.launch {
+            for (sourceId in eligible) {
+                launch {
+                    runProviderSearch(sourceId, query, requestId)
+                }
+            }
+        }
+    }
+
+    private suspend fun runProviderSearch(
+        sourceId: CatalogSourceId,
+        query: CatalogSearchQuery,
+        requestId: String,
+    ) {
+        val started = System.nanoTime()
+        val providerRequestId = "$requestId:${sourceId.value}"
+        try {
+            val result = repository.search(sourceId, query, null, providerRequestId)
+            if (!isLatest(requestId)) return
+            when (result) {
+                is CatalogResult.Success -> {
+                    updateSection(requestId, sourceId) {
+                        it.copy(
+                            works = dedup(result.value.works),
+                            nextPage = result.value.nextPage,
+                            loading = false,
+                            errorKind = null,
+                        )
+                    }
+                    debug.log(CatalogDebug.Level.INFO, finishEvent(providerRequestId, CatalogDebug.resultLabel(result), null, started))
+                }
+                is CatalogResult.Failure -> {
+                    updateSection(requestId, sourceId) {
+                        it.copy(
+                            loading = false,
+                            errorKind = result.error.kind(),
+                        )
+                    }
+                    debug.log(CatalogDebug.Level.WARN, finishEvent(providerRequestId, CatalogDebug.resultLabel(result), result.error, started))
+                }
+            }
+        } catch (c: CancellationException) {
+            debug.log(CatalogDebug.Level.INFO, CatalogDebug.event("phase" to "state_cancel", "requestId" to providerRequestId))
+            throw c
+        } catch (e: Exception) {
+            if (isLatest(requestId)) {
+                updateSection(requestId, sourceId) {
+                    it.copy(loading = false, errorKind = CatalogErrorKind.UNKNOWN)
+                }
+                debug.log(CatalogDebug.Level.ERROR, CatalogDebug.event(
+                    "phase" to "state_error", "requestId" to providerRequestId,
+                    "exception" to CatalogDebug.describeThrowable(e),
+                    "stack" to CatalogDebug.stackTrace(e),
+                ))
+            }
+        }
+    }
+
+    private fun updateSection(
+        requestId: String,
+        sourceId: CatalogSourceId,
+        transform: (ProviderSearchSection) -> ProviderSearchSection,
+    ) {
+        if (!isLatest(requestId)) return
+        _state.update { current ->
+            if (current.requestId != requestId) return@update current
+            val updated = current.providerSections.map { sec ->
+                if (sec.sourceId == sourceId) transform(sec) else sec
+            }
+            current.copy(
+                providerSections = updated,
+                loading = updated.any { it.loading },
+            )
+        }
+    }
+
     private fun cancelActive() {
         activeJob?.cancel()
         activeJob = null
+        providerRetryJobs.values.forEach { it.cancel() }
+        providerRetryJobs.clear()
         latestRequestId = null
     }
 

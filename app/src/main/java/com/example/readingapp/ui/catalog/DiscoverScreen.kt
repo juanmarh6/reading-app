@@ -56,6 +56,7 @@ import com.example.readingapp.ui.components.ExternalRecommendationsSection
 import kotlinx.coroutines.launch
 
 private const val DEFAULT_DISCOVER_LANGUAGE = "es"
+private const val MULTI_SECTION_PREVIEW_LIMIT = 4
 
 /**
  * External catalog discovery, preview, and acquisition flow backed by LibGen.
@@ -77,6 +78,7 @@ fun DiscoverScreen(
     libgenDisclaimerAccepted: Boolean = false,
     onAcceptLibgenDisclaimer: () -> Unit = {},
     zlibraryAuthenticated: Boolean = false,
+    zlibraryQuotaExhausted: Boolean = false,
     onOpenProviderSettings: () -> Unit = {},
     onOpenBook: (Book) -> Unit = {},
     onReadNow: (Book) -> Unit = onOpenBook,
@@ -91,22 +93,30 @@ fun DiscoverScreen(
     onRefreshExternalRecommendations: () -> Unit = {},
 ) {
     val allSources = remember(repository) { repository.sources() }
-    val visibleSources = remember(allSources, enabledProviders) {
+    val sourceById = remember(allSources) { allSources.associateBy { it.id } }
+    val sourceNamesById = remember(allSources) { allSources.associate { it.id to it.displayName } }
+    val visibleSources = remember(allSources, enabledProviders, zlibraryQuotaExhausted) {
         val enabled = allSources.filter {
             it.id in enabledProviders ||
                 it.id == CatalogSourceId.LIBGEN ||
                 it.id == CatalogSourceId.ZLIBRARY
         }
-        if (enabled.isNotEmpty()) enabled else allSources
+        val base = if (enabled.isNotEmpty()) enabled else allSources
+        orderProvidersForMultiSearch(base.map { it.id }, zlibraryQuotaExhausted)
+            .mapNotNull { sourceById[it] }
+    }
+    fun isSourceReady(id: CatalogSourceId): Boolean = when (id) {
+        CatalogSourceId.LIBGEN -> libgenDisclaimerAccepted
+        CatalogSourceId.ZLIBRARY -> zlibraryAuthenticated
+        else -> true
+    }
+    val readyMultiSearchIds = remember(visibleSources, enabledProviders, libgenDisclaimerAccepted, zlibraryAuthenticated) {
+        val preferred = visibleSources.filter { it.id in enabledProviders && isSourceReady(it.id) }
+        val fallback = visibleSources.filter { isSourceReady(it.id) }
+        (if (preferred.isNotEmpty()) preferred else fallback).map { it.id }
     }
     val defaultSource = remember(visibleSources, libgenDisclaimerAccepted, zlibraryAuthenticated) {
-        visibleSources.firstOrNull { src ->
-            when (src.id) {
-                CatalogSourceId.LIBGEN -> libgenDisclaimerAccepted
-                CatalogSourceId.ZLIBRARY -> zlibraryAuthenticated
-                else -> true
-            }
-        } ?: visibleSources.firstOrNull()
+        visibleSources.firstOrNull { isSourceReady(it.id) } ?: visibleSources.firstOrNull()
     }
 
     var showLibgenDisclaimer by remember { mutableStateOf(false) }
@@ -118,7 +128,12 @@ fun DiscoverScreen(
             scope = scope,
             sourceId = defaultSource?.id ?: CatalogSourceId.INTERNET_ARCHIVE,
             initialLanguage = DEFAULT_DISCOVER_LANGUAGE,
+            initialSearchAll = readyMultiSearchIds.size > 1,
+            initialMultiSearchSources = readyMultiSearchIds,
         )
+    }
+    LaunchedEffect(readyMultiSearchIds) {
+        holder.updateMultiSearchSources(readyMultiSearchIds)
     }
     val activeDownloadManager = remember(downloadManager, repository) {
         downloadManager ?: CatalogDownloadManager(repository, scope, onImport)
@@ -128,13 +143,11 @@ fun DiscoverScreen(
     val activeSourceId = state.selectedSourceId
     val fallbackSources = remember(visibleSources, activeSourceId, libgenDisclaimerAccepted, zlibraryAuthenticated) {
         visibleSources.filter { src ->
-            src.id != activeSourceId &&
-                (src.id != CatalogSourceId.LIBGEN || libgenDisclaimerAccepted) &&
-                (src.id != CatalogSourceId.ZLIBRARY || zlibraryAuthenticated)
+            src.id != activeSourceId && isSourceReady(src.id)
         }
     }
     var query by rememberSaveable { mutableStateOf(state.submittedQuery) }
-    LaunchedEffect(activeSourceId, state.submittedQuery) {
+    LaunchedEffect(activeSourceId, state.searchAllProviders, state.submittedQuery) {
         if (state.submittedQuery.isNotBlank() && query != state.submittedQuery) {
             query = state.submittedQuery
         }
@@ -154,14 +167,8 @@ fun DiscoverScreen(
 
     BackHandler(enabled = selectedWork != null) { selectedWork = null }
 
-    fun isSourceReady(id: CatalogSourceId): Boolean = when (id) {
-        CatalogSourceId.LIBGEN -> libgenDisclaimerAccepted
-        CatalogSourceId.ZLIBRARY -> zlibraryAuthenticated
-        else -> true
-    }
-
-    val libgenBlocked = activeSourceId == CatalogSourceId.LIBGEN && !libgenDisclaimerAccepted
-    val zlibraryBlocked = activeSourceId == CatalogSourceId.ZLIBRARY && !zlibraryAuthenticated
+    val libgenBlocked = !state.searchAllProviders && activeSourceId == CatalogSourceId.LIBGEN && !libgenDisclaimerAccepted
+    val zlibraryBlocked = !state.searchAllProviders && activeSourceId == CatalogSourceId.ZLIBRARY && !zlibraryAuthenticated
     val sourceBlocked = libgenBlocked || zlibraryBlocked
 
     if (showLibgenDisclaimer) {
@@ -223,7 +230,11 @@ fun DiscoverScreen(
     val activeGenrePreset = remember(state.selectedField, state.submittedQuery) {
         if (state.selectedField == CatalogSearchField.GENRE) LibgenGenres.match(state.submittedQuery) else null
     }
-    val isBrowsingShowcase = state.submittedQuery.isBlank() && !state.loading && state.works.isEmpty() && state.errorKind == null
+    val isBrowsingShowcase = state.submittedQuery.isBlank() &&
+        !state.loading &&
+        state.works.isEmpty() &&
+        state.providerSections.isEmpty() &&
+        state.errorKind == null
 
     Surface(
         modifier = Modifier.fillMaxSize().then(modifier),
@@ -278,8 +289,36 @@ fun DiscoverScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (readyMultiSearchIds.size > 1) {
+                        item(key = "all_providers") {
+                            val selected = state.searchAllProviders
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    dismissKeyboard()
+                                    selectedWork = null
+                                    holder.selectAllSources(readyMultiSearchIds, autoSearch = true)
+                                },
+                                label = {
+                                    Text(
+                                        text = stringResource(R.string.catalog_source_all),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                leadingIcon = if (selected) {
+                                    { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else null,
+                            )
+                        }
+                    }
                     items(visibleSources, key = { it.id.value }) { src ->
-                        val selected = src.id == activeSourceId
+                        val selected = !state.searchAllProviders && src.id == activeSourceId
+                        val chipLabel = if (src.id == CatalogSourceId.ZLIBRARY && zlibraryQuotaExhausted) {
+                            "${src.displayName} · ${stringResource(R.string.catalog_zlibrary_no_quota_badge)}"
+                        } else {
+                            src.displayName
+                        }
                         FilterChip(
                             selected = selected,
                             onClick = {
@@ -289,7 +328,7 @@ fun DiscoverScreen(
                             },
                             label = {
                                 Text(
-                                    text = src.displayName,
+                                    text = chipLabel,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -505,6 +544,23 @@ fun DiscoverScreen(
                 Spacer(Modifier.height(6.dp))
 
                 when {
+                    state.searchAllProviders && state.providerSections.isNotEmpty() -> MultiProviderSearchResults(
+                        sections = state.providerSections,
+                        sourceNames = sourceNamesById,
+                        repository = repository,
+                        libraryIndex = libraryIndex,
+                        downloadTasks = downloadTasks,
+                        selectedLanguage = state.selectedLanguage,
+                        zlibraryQuotaExhausted = zlibraryQuotaExhausted,
+                        onSelectWork = { selectedWork = it },
+                        onSeeAllInProvider = { sourceId ->
+                            dismissKeyboard()
+                            holder.selectSource(sourceId)
+                        },
+                        onRetryProvider = { sourceId -> holder.retryProvider(sourceId) },
+                        onTryAllLanguages = { holder.selectLanguage(null) },
+                        modifier = Modifier.weight(1f),
+                    )
                     state.loading -> Column(
                         Modifier.fillMaxWidth().weight(1f),
                         verticalArrangement = Arrangement.Center,
@@ -705,6 +761,223 @@ internal fun recommendationCatalogQuery(rec: ExternalRecommendation): String {
     val cleanTitle = rec.title.substringBefore(':').substringBefore('(').trim().ifBlank { rec.title.trim() }
     val cleanAuthor = rec.author.trim()
     return if (cleanAuthor.isBlank()) cleanTitle else "$cleanTitle $cleanAuthor"
+}
+
+/**
+ * Renders progressive per-provider result sections for multi-provider ("Todos") search.
+ * Fast providers paint immediately while slower ones display an inline spinner; failed
+ * providers stay isolated with a per-section retry action and zero-result providers
+ * collapse into a quiet footer line so vertical space stays focused on real matches.
+ */
+@Composable
+private fun MultiProviderSearchResults(
+    sections: List<ProviderSearchSection>,
+    sourceNames: Map<CatalogSourceId, String>,
+    repository: CatalogRepository,
+    libraryIndex: Map<String, Book>,
+    downloadTasks: Map<String, CatalogDownloadTask>,
+    selectedLanguage: String?,
+    zlibraryQuotaExhausted: Boolean,
+    onSelectWork: (CatalogWork) -> Unit,
+    onSeeAllInProvider: (CatalogSourceId) -> Unit,
+    onRetryProvider: (CatalogSourceId) -> Unit,
+    onTryAllLanguages: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val activeSections = remember(sections) {
+        sections.filter { it.loading || it.works.isNotEmpty() || it.errorKind != null }
+    }
+    val emptyFinishedSections = remember(sections) {
+        sections.filter { !it.loading && it.works.isEmpty() && it.errorKind == null && !it.unsupportedField }
+    }
+
+    if (activeSections.isEmpty()) {
+        Column(
+            modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            val emptyMsg = if (selectedLanguage != null) {
+                stringResource(R.string.catalog_no_results_in_language, languageLabel(selectedLanguage))
+            } else {
+                stringResource(R.string.catalog_no_results)
+            }
+            Text(
+                text = emptyMsg,
+                color = MaterialTheme.colorScheme.onBackground,
+                textAlign = TextAlign.Center,
+            )
+            if (selectedLanguage != null) {
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = onTryAllLanguages,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.catalog_try_all_languages))
+                }
+            }
+        }
+        return
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
+    ) {
+        activeSections.forEachIndexed { sectionIndex, section ->
+            val providerName = sourceNames[section.sourceId] ?: section.sourceId.value
+            val isZlibNoQuota = section.sourceId == CatalogSourceId.ZLIBRARY && zlibraryQuotaExhausted
+            val hasMore = section.works.size > MULTI_SECTION_PREVIEW_LIMIT || section.nextPage != null
+
+            item(key = "section-header:${section.sourceId.value}") {
+                if (sectionIndex > 0) {
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.padding(top = 10.dp, bottom = 6.dp),
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = providerName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (section.works.isNotEmpty()) {
+                            val countText = if (section.nextPage != null) "${section.works.size}+" else "${section.works.size}"
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                            ) {
+                                Text(
+                                    text = countText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        if (isZlibNoQuota) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.catalog_zlibrary_no_quota_badge),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                    if (!section.loading && hasMore) {
+                        TextButton(
+                            onClick = { onSeeAllInProvider(section.sourceId) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.heightIn(min = 36.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.catalog_section_see_all),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (section.loading && section.works.isEmpty()) {
+                item(key = "section-loading:${section.sourceId.value}") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Text(
+                            text = stringResource(R.string.catalog_section_searching, providerName),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            } else if (section.errorKind != null && section.works.isEmpty()) {
+                item(key = "section-error:${section.sourceId.value}") {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = catalogErrorMessage(section.errorKind),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { onRetryProvider(section.sourceId) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(stringResource(R.string.retry))
+                            }
+                        }
+                    }
+                }
+            } else {
+                val previewWorks = section.works.take(MULTI_SECTION_PREVIEW_LIMIT)
+                items(previewWorks, key = { it.identityKey }) { work ->
+                    val inLibrary = libraryIndex.containsKey(normalizeLibraryMatchKey(work.title))
+                    val workDownload = downloadTasks.values.firstOrNull {
+                        it.sourceId == work.sourceId && it.workId == work.id
+                    }
+                    CatalogWorkRow(
+                        work = work,
+                        repository = repository,
+                        inLibrary = inLibrary,
+                        downloadTask = workDownload,
+                    ) { onSelectWork(work) }
+                }
+            }
+        }
+
+        if (emptyFinishedSections.isNotEmpty()) {
+            item(key = "section-empty-footer") {
+                val names = emptyFinishedSections.joinToString(", ") { sec ->
+                    sourceNames[sec.sourceId] ?: sec.sourceId.value
+                }
+                Text(
+                    text = stringResource(R.string.catalog_section_empty_providers, names),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 14.dp, bottom = 6.dp),
+                )
+            }
+        }
+    }
 }
 
 /** 2-column editorial genre showcase displayed when the user opens Discover before searching. */
