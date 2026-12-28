@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Lectura</string>
+    <string name="app_name">MyReader</string>
     <string name="app_tagline">Un espacio tranquilo para leer</string>
     <string name="nav_home">Inicio</string>
     <string name="nav_library">Biblioteca</string>
@@ -75,7 +75,7 @@
     <string name="reading_description">Tipografía, ritmo y apariencia del lector.</string>
     <string name="accessibility_description">Opciones para facilitar la lectura y navegación.</string>
     <string name="library_description">Preferencias para organizar tu catálogo.</string>
-    <string name="about_description">Información de Lectura.</string>
+    <string name="about_description">Versión e información de la app.</string>
     <string name="app_theme">Tema de la aplicación</string>
     <string name="theme_dark_app">Oscuro</string>
     <string name="theme_amoled_app">Negro AMOLED</string>
@@ -588,4 +588,9 @@
     <string name="catalog_section_searching">Buscando en %1$s…</string>
     <string name="catalog_section_empty_providers">Sin resultados en: %1$s</string>
     <string name="catalog_zlibrary_no_quota_badge">Sin cuota hoy</string>
+    <string name="settings_about_version_title">Versión</string>
+    <string name="settings_about_build_title">Compilación</string>
+    <string name="settings_about_storage_title">Almacenamiento</string>
+    <string name="settings_about_storage_value">Local en este dispositivo</string>
+    <string name="settings_footer_version">%1$s · v%2$s (%3$d)</string>
 </resources>
